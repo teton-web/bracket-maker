@@ -128,19 +128,26 @@ describe('two signed-in tabs', () => {
 /**
  * `api` that runs `hook` once while the first `method` request is in flight: after the
  * server answered but before the answer arrives, or (`beforeServer`) before the server reads.
+ * The hook gets the record id of a get or put.
  */
-function whileFirst(api: SyncApi, method: 'list' | 'put', hook: () => Promise<void> | void, beforeServer = false): SyncApi {
+function whileFirst(
+  api: SyncApi,
+  method: 'list' | 'get' | 'put',
+  hook: (id?: string) => Promise<void> | void,
+  beforeServer = false
+): SyncApi {
   let done = false;
-  const around = async <T,>(request: () => Promise<T>): Promise<T> => {
+  const around = async <T,>(request: () => Promise<T>, id?: string): Promise<T> => {
     const first = !done;
     done = true;
-    if (first && beforeServer) await hook();
+    if (first && beforeServer) await hook(id);
     const result = await request();
-    if (first && !beforeServer) await hook();
+    if (first && !beforeServer) await hook(id);
     return result;
   };
   if (method === 'list') return { ...api, list: (collection) => around(() => api.list(collection)) };
-  return { ...api, put: (...args) => around(() => api.put(...args)) };
+  if (method === 'get') return { ...api, get: (collection, id) => around(() => api.get(collection, id), id) };
+  return { ...api, put: (...args) => around(() => api.put(...args), args[1]) };
 }
 
 const nameOf = (data: unknown) => (data as { name?: string } | undefined)?.name;
@@ -268,6 +275,154 @@ describe('local changes noted while a pass is in flight (Codex PR #7 review)', (
     expect(await runSyncPass(t)).toBe('synced');
     expect(store.rows.size).toBe(0);
     expect(loadSyncMeta(b.storage, 'alice').collections.tournaments).toEqual(emptyCollectionState());
+  });
+});
+
+/** Save an edit to `id` from another device of `user`, made at the clock's time. */
+async function editElsewhere(store: ReturnType<typeof createMemorySyncStore>, id: string, name: string, user = 'alice') {
+  const row = await store.get('tournaments', user, id);
+  const write = { id, name: 'x', data: tournamentData(id, name), editedAt: new Date(clock.now) };
+  expect(await store.update('tournaments', user, write, row!)).not.toBeNull();
+}
+
+describe('edits made after a pass planned its actions (Codex PR #7 second review)', () => {
+  test('a record edited while an earlier download is in flight is not overwritten by its own download', async () => {
+    const store = createMemorySyncStore(() => new Date(clock.now));
+    const b = browser();
+    const t = tab(b, store);
+    b.tournaments.set('t1', tournamentData('t1', 'original'));
+    b.tournaments.set('t2', tournamentData('t2', 'original'));
+    recordLocalChange(t, 'tournaments');
+    expect(await runSyncPass(t)).toBe('synced');
+
+    // Another device edits both, so this tab's next pass plans two downloads
+    clock.now += 1000;
+    await editElsewhere(store, 't1', 'other device');
+    await editElsewhere(store, 't2', 'other device (older)');
+
+    // While the first download is in flight the user edits the other record here, later
+    clock.now += 1000;
+    let edited = '';
+    const racing = {
+      ...t,
+      api: whileFirst(t.api, 'get', (first) => {
+        edited = first === 't1' ? 't2' : 't1';
+        b.tournaments.set(edited, tournamentData(edited, 'edited during a download (newer)'));
+        recordLocalChange(t, 'tournaments');
+      }),
+    };
+    expect(await runSyncPass(racing)).toBe('synced');
+    expect(nameOf(b.tournaments.get(edited))).toBe('edited during a download (newer)');
+
+    // The edit's own pass uploads it: it is the latest edit
+    clock.now += 1000;
+    expect(await runSyncPass(t)).toBe('synced');
+    expect(nameOf((await store.get('tournaments', 'alice', edited))?.data)).toBe('edited during a download (newer)');
+    expect(nameOf(b.tournaments.get(edited))).toBe('edited during a download (newer)');
+  });
+
+  test('a record edited again before its planned upload competes with the latest edit time', async () => {
+    const store = createMemorySyncStore(() => new Date(clock.now));
+    const b = browser();
+    const t = tab(b, store);
+    b.tournaments.set('t1', tournamentData('t1', 'original'));
+    b.tournaments.set('t2', tournamentData('t2', 'original'));
+    recordLocalChange(t, 'tournaments');
+    expect(await runSyncPass(t)).toBe('synced');
+
+    // t2 is edited here (an upload is planned); t1 changes elsewhere (a download comes first)
+    clock.now += 1000;
+    b.tournaments.set('t2', tournamentData('t2', 'edit 1 (oldest)'));
+    recordLocalChange(t, 'tournaments');
+    clock.now += 1000;
+    await editElsewhere(store, 't1', 'other device');
+
+    // During that download another device saves t2, then the user edits t2 here again (latest)
+    clock.now += 1000;
+    const racing = {
+      ...t,
+      api: whileFirst(t.api, 'get', async () => {
+        await editElsewhere(store, 't2', 'other device (middle)');
+        clock.now += 1000;
+        b.tournaments.set('t2', tournamentData('t2', 'edit 2 (latest)'));
+        recordLocalChange(t, 'tournaments');
+      }),
+    };
+    expect(await runSyncPass(racing)).toBe('synced');
+    expect(nameOf(b.tournaments.get('t2'))).toBe('edit 2 (latest)');
+    expect(nameOf((await store.get('tournaments', 'alice', 't2'))?.data)).toBe('edit 2 (latest)');
+    expect(loadSyncMeta(b.storage, 'alice').collections.tournaments.changes).toEqual({});
+  });
+});
+
+describe('accounts whose records share ids on one browser (Codex PR #7 second review)', () => {
+  /** Both accounts hold t1 (say both restored the same backup), each with its own content. */
+  async function collidingAccounts() {
+    const store = createMemorySyncStore(() => new Date(clock.now));
+    await store.insert('tournaments', 'alice', { id: 't1', name: 'x', data: tournamentData('t1', "Alice's copy") });
+    await store.insert('tournaments', 'bob', { id: 't1', name: 'x', data: tournamentData('t1', "Bob's copy") });
+    return { store, b: browser() };
+  }
+  const serverName = async (store: ReturnType<typeof createMemorySyncStore>, user: string) =>
+    nameOf((await store.get('tournaments', user, 't1'))?.data);
+
+  test("switching accounts A → B → A never uploads B's download into A's row", async () => {
+    const { store, b } = await collidingAccounts();
+    expect(await runSyncPass(tab(b, store, 'alice'))).toBe('synced');
+    expect(nameOf(b.tournaments.get('t1'))).toBe("Alice's copy");
+
+    // Alice signs out, Bob signs in: his copy is downloaded over hers (hers is in her account)
+    clock.now += 1000;
+    expect(await runSyncPass(tab(b, store, 'bob'))).toBe('synced');
+    expect(nameOf(b.tournaments.get('t1'))).toBe("Bob's copy");
+
+    // Alice signs in again; a change event notes local changes before her pass
+    clock.now += 1000;
+    const alice = tab(b, store, 'alice');
+    b.tournaments.set('a2', tournamentData('a2', 'made by Alice'));
+    recordLocalChange(alice, 'tournaments');
+    expect(loadSyncMeta(b.storage, 'alice').collections.tournaments.changes).toEqual({});
+    expect(await runSyncPass(alice)).toBe('synced');
+    expect(await serverName(store, 'alice')).toBe("Alice's copy");
+    expect((await store.get('tournaments', 'alice', 't1'))?.version).toBe(1);
+    // Her own copy is downloaded back over Bob's
+    expect(nameOf(b.tournaments.get('t1'))).toBe("Alice's copy");
+
+    // And Bob's next sign-in gets his back the same way
+    clock.now += 1000;
+    expect(await runSyncPass(tab(b, store, 'bob'))).toBe('synced');
+    expect(nameOf(b.tournaments.get('t1'))).toBe("Bob's copy");
+    expect(await serverName(store, 'bob')).toBe("Bob's copy");
+    expect((await store.get('tournaments', 'bob', 't1'))?.version).toBe(1);
+    expect(await serverName(store, 'alice')).toBe("Alice's copy");
+    expect(await store.get('tournaments', 'bob', 'a2')).toBeNull();
+  });
+
+  test("an account's edit that hasn't uploaded yet is not downloaded over by the next account", async () => {
+    const { store, b } = await collidingAccounts();
+    const alice = tab(b, store, 'alice');
+    expect(await runSyncPass(alice)).toBe('synced');
+
+    // Alice edits t1 while offline and signs out before it uploads
+    clock.now += 1000;
+    b.tournaments.set('t1', tournamentData('t1', "Alice's offline edit"));
+    recordLocalChange(alice, 'tournaments');
+
+    // Bob's pass leaves her edit alone (and never uploads it)
+    clock.now += 1000;
+    expect(await runSyncPass(tab(b, store, 'bob'))).toBe('synced');
+    expect(nameOf(b.tournaments.get('t1'))).toBe("Alice's offline edit");
+    expect(await serverName(store, 'bob')).toBe("Bob's copy");
+
+    // Alice's next sign-in uploads it; Bob's then downloads his own copy
+    clock.now += 1000;
+    expect(await runSyncPass(tab(b, store, 'alice'))).toBe('synced');
+    expect(await serverName(store, 'alice')).toBe("Alice's offline edit");
+    clock.now += 1000;
+    expect(await runSyncPass(tab(b, store, 'bob'))).toBe('synced');
+    expect(nameOf(b.tournaments.get('t1'))).toBe("Bob's copy");
+    expect(await serverName(store, 'bob')).toBe("Bob's copy");
+    expect((await store.get('tournaments', 'bob', 't1'))?.version).toBe(1);
   });
 });
 

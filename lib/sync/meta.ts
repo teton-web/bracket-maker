@@ -1,4 +1,4 @@
-import { emptyCollectionState, type CollectionSyncState } from '@/lib/sync/engine';
+import { emptyCollectionState, type CollectionSyncState, type ForeignContent } from '@/lib/sync/engine';
 import { SYNC_COLLECTIONS, type SyncCollection } from '@/lib/sync/types';
 
 /**
@@ -103,17 +103,39 @@ export function saveSyncMeta(storage: MetaStorage, userId: string, meta: SyncMet
   storage.setItem(syncMetaKey(userId), JSON.stringify(meta));
 }
 
+/** The bookkeeping of every other account that has synced on this browser. */
+function otherUsersStates(storage: MetaStorage, userId: string, collection: SyncCollection): CollectionSyncState[] {
+  const states: CollectionSyncState[] = [];
+  const own = syncMetaKey(userId);
+  for (let i = 0; i < storage.length; i++) {
+    const key = storage.key(i);
+    if (!key || !key.startsWith(SYNC_META_PREFIX) || key === own) continue;
+    states.push(parseSyncMeta(storage.getItem(key)).collections[collection]);
+  }
+  return states;
+}
+
 /**
  * Ids another account on this browser has synced. They're cached here too (local data is
  * shared), but this user must never import or upload them.
  */
 export function idsSyncedByOtherUsers(storage: MetaStorage, userId: string, collection: SyncCollection): Set<string> {
-  const ids = new Set<string>();
-  const own = syncMetaKey(userId);
-  for (let i = 0; i < storage.length; i++) {
-    const key = storage.key(i);
-    if (!key || !key.startsWith(SYNC_META_PREFIX) || key === own) continue;
-    for (const id of Object.keys(parseSyncMeta(storage.getItem(key)).collections[collection].tracked)) ids.add(id);
+  return new Set(otherUsersStates(storage, userId, collection).flatMap((state) => Object.keys(state.tracked)));
+}
+
+/**
+ * Content other accounts on this browser hold, by record id: what each last agreed with
+ * its server, and its edits not uploaded yet. Two accounts can hold the same id (both
+ * restored the same backup); when one signs in after the other, the local copy is the
+ * other account's, not an edit of its own.
+ */
+export function contentHeldByOtherUsers(storage: MetaStorage, userId: string, collection: SyncCollection): ForeignContent {
+  const synced = new Set<string>();
+  const unsynced = new Set<string>();
+  const key = (id: string, hash: string) => `${id}\u0000${hash}`;
+  for (const state of otherUsersStates(storage, userId, collection)) {
+    for (const [id, tracked] of Object.entries(state.tracked)) synced.add(key(id, tracked.hash));
+    for (const [id, change] of Object.entries(state.changes)) if (change.hash) unsynced.add(key(id, change.hash));
   }
-  return ids;
+  return (id, hash) => (unsynced.has(key(id, hash)) ? 'unsynced' : synced.has(key(id, hash)) ? 'synced' : null);
 }

@@ -9,10 +9,18 @@ import {
   notePendingCreates,
   planSync,
   type CollectionSyncState,
+  type ForeignContent,
 } from '@/lib/sync/engine';
 import { canonicalJson, hashRecord } from '@/lib/sync/hash';
 import { createMemorySyncStore } from '@/lib/sync/memory-store';
-import { emptySyncMeta, idsSyncedByOtherUsers, parseSyncMeta, syncMetaKey, type MetaStorage } from '@/lib/sync/meta';
+import {
+  contentHeldByOtherUsers,
+  emptySyncMeta,
+  idsSyncedByOtherUsers,
+  parseSyncMeta,
+  syncMetaKey,
+  type MetaStorage,
+} from '@/lib/sync/meta';
 import { syncCollection, type LocalCollection, type SyncApi } from '@/lib/sync/runner';
 import { serializeTournament, tournamentsFromRecords } from '@/lib/sync/local-data';
 import type { SyncSummary } from '@/lib/sync/types';
@@ -84,6 +92,19 @@ describe('noteLocalChanges', () => {
     state = noteLocalChanges(state, [{ id: 'n1', data: {} }], T0);
     expect(state.pending).toEqual(['n1']);
     expect(noteLocalDeletes(state, ['n1'], T0).pending).toEqual([]);
+  });
+
+  test("another account's copy of a shared id is not noted as an edit (Codex PR #7 second review)", () => {
+    const data = tournamentData('t');
+    const theirs = { ...data, name: "another account's copy" };
+    const foreign: ForeignContent = (id, hash) => (id === 't' && hash === hashRecord(theirs) ? 'synced' : null);
+    const state = tracked({ t: { version: 1, data } });
+    expect(noteLocalChanges(state, [{ id: 't', data: theirs }], T0, foreign).changes).toEqual({});
+    // Anything else is still an edit here, and so is this account's own earlier note of that content
+    const edited = { ...data, name: 'edited' };
+    expect(noteLocalChanges(state, [{ id: 't', data: edited }], T0, foreign).changes).toEqual({ t: { at: T0, hash: hashRecord(edited) } });
+    const own = { ...state, changes: { t: { at: T0 - 5, hash: hashRecord(theirs) } } };
+    expect(noteLocalChanges(own, [{ id: 't', data: theirs }], T0, foreign).changes).toEqual(own.changes);
   });
 
   test('a delete of a pending record is kept while it stays gone, even before it is tracked (Codex PR #7 review)', () => {
@@ -214,6 +235,35 @@ describe('planSync', () => {
     expect(planSync({ local: [], state, remote: [], shouldUpload: always })).toEqual([{ kind: 'forget', id: 't' }]);
   });
 
+  test("another account's copy of a shared id is never sent; this account's copy replaces it unless it is unsynced (Codex PR #7 second review)", () => {
+    const state = tracked({ t: { version: 2, data } });
+    const theirs = { ...data, name: "another account's copy" };
+    const held = (kind: 'synced' | 'unsynced'): ForeignContent => (id, hash) =>
+      id === 't' && hash === hashRecord(theirs) ? kind : null;
+    const local = [{ id: 't', data: theirs }];
+    // Synced in that account: download this account's copy over it, whether or not the server moved
+    for (const version of [2, 3]) {
+      expect(planSync({ local, state, remote: [summary('t', version)], shouldUpload: always, foreign: held('synced') })).toEqual([
+        { kind: 'pull', id: 't' },
+      ]);
+    }
+    // That account's edit, not uploaded yet: leave it alone
+    expect(planSync({ local, state, remote: [summary('t', 3)], shouldUpload: always, foreign: held('unsynced') })).toEqual([]);
+    // Gone from this account: stop tracking it and keep the copy
+    expect(planSync({ local, state, remote: [], shouldUpload: always, foreign: held('synced') })).toEqual([{ kind: 'forget', id: 't' }]);
+    // The same content noted as this account's own edit is still sent
+    const own = { ...state, changes: { t: { at: T0, hash: hashRecord(theirs) } } };
+    expect(planSync({ local, state: own, remote: [summary('t', 2)], shouldUpload: always, foreign: held('synced') })).toEqual([
+      { kind: 'push', id: 't', base },
+    ]);
+    // A record new to this account isn't downloaded over another account's unsynced edit
+    const fresh = emptyCollectionState();
+    expect(planSync({ local, state: fresh, remote: [summary('t', 1)], shouldUpload: always, foreign: held('unsynced') })).toEqual([]);
+    expect(planSync({ local, state: fresh, remote: [summary('t', 1)], shouldUpload: always, foreign: held('synced') })).toEqual([
+      { kind: 'pull', id: 't' },
+    ]);
+  });
+
   test('untracked records: download new server ones, upload only what shouldUpload allows', () => {
     const state = { ...emptyCollectionState(), localOnly: ['kept'] };
     const local = [
@@ -287,6 +337,24 @@ describe('sync meta', () => {
     expect([...idsSyncedByOtherUsers(storage, 'me', 'tournaments')]).toEqual(['x']);
     expect([...idsSyncedByOtherUsers(storage, 'me', 'player-lists')]).toEqual(['y']);
     expect([...idsSyncedByOtherUsers(storage, 'them', 'tournaments')]).toEqual(['m']);
+  });
+
+  test("tells content other accounts hold for an id: synced, or an edit they haven't uploaded (Codex PR #7 second review)", () => {
+    const mine = emptySyncMeta();
+    mine.collections.tournaments.tracked.t = { version: 1, createdAt: C0, hash: 'mine' };
+    const theirs = emptySyncMeta();
+    theirs.collections.tournaments.tracked.t = { version: 1, createdAt: C0, hash: 'theirs' };
+    theirs.collections.tournaments.changes.t = { at: T0, hash: 'their edit' };
+    theirs.collections.tournaments.changes.gone = { at: T0, hash: null };
+    const storage = memoryStorage({ [syncMetaKey('me')]: JSON.stringify(mine), [syncMetaKey('them')]: JSON.stringify(theirs) });
+    const held = contentHeldByOtherUsers(storage, 'me', 'tournaments');
+    expect(held('t', 'theirs')).toBe('synced');
+    expect(held('t', 'their edit')).toBe('unsynced');
+    expect(held('t', 'mine')).toBeNull();
+    expect(held('t', 'anything else')).toBeNull();
+    expect(held('other', 'theirs')).toBeNull();
+    expect(contentHeldByOtherUsers(storage, 'me', 'player-lists')('t', 'theirs')).toBeNull();
+    expect(contentHeldByOtherUsers(storage, 'them', 'tournaments')('t', 'mine')).toBe('synced');
   });
 });
 
@@ -363,8 +431,8 @@ function setup() {
   return { clock, store, laptop: device('alice', store, clock), phone: device('alice', store, clock) };
 }
 
-/** Wrap an API so `hook` runs once, right before the first call of `method` returns */
-function interceptOnce(api: SyncApi, method: keyof SyncApi, hook: () => Promise<void> | void): SyncApi {
+/** Wrap an API so `hook` runs once, right before the first call of `method` returns; it gets the call's arguments */
+function interceptOnce(api: SyncApi, method: keyof SyncApi, hook: (...args: unknown[]) => Promise<void> | void): SyncApi {
   let done = false;
   const wrapped = { ...api };
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -373,7 +441,7 @@ function interceptOnce(api: SyncApi, method: keyof SyncApi, hook: () => Promise<
     const result = await (api as any)[method](...args);
     if (!done) {
       done = true;
-      await hook();
+      await hook(...args);
     }
     return result;
   };
@@ -522,6 +590,33 @@ describe('two devices through the sync API', () => {
     expect(phone.name('t1')).toBe('phone edit during the list (newer)');
     await laptop.sync();
     expect(laptop.name('t1')).toBe('phone edit during the list (newer)');
+  });
+
+  test('an edit made while an earlier download is in flight is not overwritten by its own download (Codex PR #7 second review)', async () => {
+    const { clock, laptop, phone } = setup();
+    laptop.write('t1', tournamentData('t1', 'original'));
+    laptop.write('t2', tournamentData('t2', 'original'));
+    await laptop.sync();
+    await phone.sync();
+
+    clock.now += 1000;
+    laptop.write('t1', tournamentData('t1', 'laptop edit'));
+    laptop.write('t2', tournamentData('t2', 'laptop edit (older)'));
+    await laptop.sync();
+
+    // The phone plans both downloads; while the first is in flight the user edits the other record
+    clock.now += 1000;
+    let edited = '';
+    const racing = interceptOnce(phone.api, 'get', (_collection, id) => {
+      edited = id === 't1' ? 't2' : 't1';
+      phone.write(edited, tournamentData(edited, 'phone edit during a download (newer)'));
+    });
+    expect(await phone.sync({ api: racing })).toBe('synced');
+    expect(phone.name(edited)).toBe('phone edit during a download (newer)');
+    clock.now += 1000;
+    await phone.sync();
+    await laptop.sync();
+    expect(laptop.name(edited)).toBe('phone edit during a download (newer)');
   });
 
   test('recorded deletes propagate; a record that only went missing comes back (Codex BM-8 review)', async () => {

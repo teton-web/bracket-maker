@@ -21,6 +21,12 @@
  * Deletes only reach the server when the user deleted the record here (the app records
  * it). A synced record that is simply missing from localStorage (another tab wrote an
  * older list, storage was cleared, a backup replaced it) is downloaded again.
+ *
+ * localStorage is shared by every account on the browser, so two accounts can hold
+ * records with the same id (both restored the same backup). Content another account's
+ * bookkeeping holds for an id (`ForeignContent`) is never an edit of this account's
+ * record: it isn't uploaded, and this account's copy is downloaded over it only once that
+ * account has it on its server.
  */
 import { hashRecord } from '@/lib/sync/hash';
 import type { SyncSummary } from '@/lib/sync/types';
@@ -55,6 +61,13 @@ export interface CollectionSyncState {
   pending: string[];
 }
 
+/**
+ * Whether `hash` is content another account on this browser holds for record `id`:
+ * 'synced' (what that account last agreed with its server, so overwriting it loses
+ * nothing), 'unsynced' (that account's edit, not uploaded yet), or null.
+ */
+export type ForeignContent = (id: string, hash: string) => 'synced' | 'unsynced' | null;
+
 export function emptyCollectionState(): CollectionSyncState {
   return { tracked: {}, changes: {}, localOnly: [], pending: [] };
 }
@@ -88,8 +101,14 @@ export function lastWriteWins(localChangedAt: number | undefined, remoteUpdatedA
  * of the latest unsynced edit. Recorded deletes are kept while the record stays gone,
  * including the delete of a pending record not tracked yet: its first upload may be in
  * flight, and the pass that tracks it then deletes it (see `mergeConcurrentNotes`).
+ * Another account's copy (`foreign`) is not an edit.
  */
-export function noteLocalChanges(state: CollectionSyncState, local: LocalItem[], now: number): CollectionSyncState {
+export function noteLocalChanges(
+  state: CollectionSyncState,
+  local: LocalItem[],
+  now: number,
+  foreign?: ForeignContent
+): CollectionSyncState {
   const items = new Map(local.map((item) => [item.id, item]));
   const changes: Record<string, LocalChange> = {};
   for (const [id, tracked] of Object.entries(state.tracked)) {
@@ -102,6 +121,7 @@ export function noteLocalChanges(state: CollectionSyncState, local: LocalItem[],
     const hash = hashRecord(item.data);
     if (hash === tracked.hash) continue;
     if (previous && previous.hash === hash) changes[id] = previous;
+    else if (foreign?.(id, hash)) continue;
     // hash '' is an edit noted by older bookkeeping without its content: keep its time
     else if (previous && previous.hash === '') changes[id] = { at: previous.at, hash };
     else changes[id] = { at: now, hash };
@@ -174,9 +194,11 @@ export interface PlanInput {
   remote: SyncSummary[];
   /** Whether an untracked local record should be uploaded as new */
   shouldUpload(id: string): boolean;
+  /** Content other accounts on this browser hold */
+  foreign?: ForeignContent;
 }
 
-export function planSync({ local, state, remote, shouldUpload }: PlanInput): SyncAction[] {
+export function planSync({ local, state, remote, shouldUpload, foreign }: PlanInput): SyncAction[] {
   const actions: SyncAction[] = [];
   const localById = new Map(local.map((item) => [item.id, item]));
   const remoteById = new Map(remote.map((record) => [record.id, record]));
@@ -190,8 +212,17 @@ export function planSync({ local, state, remote, shouldUpload }: PlanInput): Syn
 
     if (tracked) {
       const change = state.changes[id];
+      const hash = item ? hashRecord(item.data) : null;
       const deletedHere = !item && change?.hash === null;
-      const edited = item !== undefined && hashRecord(item.data) !== tracked.hash;
+      const edited = hash !== null && hash !== tracked.hash;
+      const held = edited && change?.hash !== hash ? foreign?.(id, hash) : null;
+      if (held) {
+        // Another account's copy (an account switch downloaded it here), not an edit: never
+        // send it. Take this account's copy once that account has its own on its server.
+        if (!server) actions.push({ kind: 'forget', id });
+        else if (held === 'synced') actions.push({ kind: 'pull', id });
+        continue;
+      }
       if (server) {
         const base = revisionOf(server);
         if (sameRevision(server, tracked)) {
@@ -215,8 +246,10 @@ export function planSync({ local, state, remote, shouldUpload }: PlanInput): Syn
         actions.push({ kind: 'forget', id });
       }
     } else if (server) {
-      // New on the server. A local-only record with the same id is left alone.
-      if (!(item && localOnly.has(id))) actions.push({ kind: 'pull', id });
+      // New on the server. A local-only record with the same id is left alone, and so is
+      // another account's edit of it that hasn't uploaded yet.
+      const held = item ? foreign?.(id, hashRecord(item.data)) : null;
+      if (!(item && localOnly.has(id)) && held !== 'unsynced') actions.push({ kind: 'pull', id });
     } else if (item && !localOnly.has(id) && shouldUpload(id)) {
       actions.push({ kind: 'push', id, base: null });
     }

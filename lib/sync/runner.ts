@@ -5,6 +5,7 @@ import {
   planSync,
   revisionOf,
   type CollectionSyncState,
+  type ForeignContent,
   type LocalItem,
   type Revision,
   type SyncAction,
@@ -62,9 +63,12 @@ export interface SyncCollectionInput {
   state: CollectionSyncState;
   /**
    * The stored bookkeeping now, with the notes any tab took since `state` was read. Read
-   * again once the list returns, so planning sees edits made while it was in flight.
+   * again once the list returns and before each record's request, so planning and every
+   * upload see edits made while earlier requests were in flight.
    */
   readNotes?(): CollectionSyncState;
+  /** Content other accounts on this browser hold (records whose ids collide with theirs) */
+  foreign?: ForeignContent;
   now(): number;
   shouldUpload(id: string): boolean;
   /** False once the user signed out or switched accounts: stop before the next request or write */
@@ -73,21 +77,31 @@ export interface SyncCollectionInput {
 
 /** One sync pass for a collection: list, plan, then push / pull / delete record by record. */
 export async function syncCollection(input: SyncCollectionInput): Promise<{ state: CollectionSyncState; outcome: SyncOutcome }> {
-  const { collection, api, local, now } = input;
+  const { collection, api, local, now, foreign } = input;
   const active = () => input.isActive?.() ?? true;
-  let state = noteLocalChanges(input.state, local.read(), now());
+  let state = noteLocalChanges(input.state, local.read(), now(), foreign);
+
+  /**
+   * Take the change notes as they are now: an edit made while a request was in flight
+   * would otherwise compete with no time (or an older edit's), lose to a newer server
+   * copy, and be overwritten by its download. Edits nobody noted yet get the time now.
+   */
+  const refreshNotes = (items: LocalItem[]) => {
+    const noted = input.readNotes?.();
+    if (noted) state = mergeConcurrentNotes(state, input.state, noted);
+    state = noteLocalChanges(state, items, now(), foreign);
+  };
 
   if (!active()) return { state, outcome: 'cancelled' };
   const listed = await api.list(collection);
   if (!active()) return { state, outcome: 'cancelled' };
   if (!listed.ok) return { state, outcome: outcomeForStatus(listed.status) };
 
-  // Plan with the change notes as they are now, not as they were before the list: an edit
-  // made meanwhile would otherwise have no time (or an older edit's) and lose to a newer
-  // server copy, whose download would then overwrite it
-  const noted = input.readNotes?.();
-  if (noted) state = mergeConcurrentNotes(state, input.state, noted);
-  state = noteLocalChanges(state, local.read(), now());
+  const planned = local.read();
+  refreshNotes(planned);
+  const actions = planSync({ local: planned, state, remote: listed.value, shouldUpload: input.shouldUpload, foreign });
+  /** Each local copy as planned. A download replaces only that copy, never an edit made since. */
+  const plannedHashes = new Map(planned.map((item) => [item.id, hashRecord(item.data)]));
 
   const findLocal = (id: string) => local.read().find((item) => item.id === id);
   /** Hash of the local copy right now, null when there is none */
@@ -176,10 +190,11 @@ export async function syncCollection(input: SyncCollectionInput): Promise<{ stat
       case 'push':
         return push(action.id, action.base);
       case 'pull': {
-        const before = localHash(action.id);
+        // Compared with the copy as planned, not as it is now: the record may have been
+        // edited while earlier records synced
         const result = await api.get(collection, action.id);
         if (!active()) return 'cancelled';
-        if (result.ok) return takeServerCopy(result.value, before);
+        if (result.ok) return takeServerCopy(result.value, plannedHashes.get(action.id) ?? null);
         if (result.status === 404) {
           // Deleted since the list: drop an unchanged local copy, keep anything else for the next pass
           const tracked = state.tracked[action.id];
@@ -209,9 +224,9 @@ export async function syncCollection(input: SyncCollectionInput): Promise<{ stat
   };
 
   let outcome: SyncOutcome = 'synced';
-  const actions = planSync({ local: local.read(), state, remote: listed.value, shouldUpload: input.shouldUpload });
   for (const action of actions) {
     if (!active()) return { state, outcome: 'cancelled' };
+    refreshNotes(local.read());
     const result = await run(action);
     if (result === 'synced') continue;
     outcome = result;

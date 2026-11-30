@@ -10,7 +10,7 @@ import { PlayerList } from '@/components/player/PlayerList';
 import { Button } from '@/components/ui/Button';
 import type { Player, TournamentFormat, TournamentFormatConfig } from '@/types/tournament';
 import { cn } from '@/lib/utils';
-import { loadPlayerLists, onDataChange, savePlayerList, SYNCED_DATA_APPLIED_EVENT } from '@/lib/storage';
+import { loadPlayerLists, onSavedDataChange, savePlayerList } from '@/lib/storage';
 import type { PlayerList as SavedPlayerList } from '@/types/tournament';
 import { useHydrated } from '@/hooks/useHydrated';
 
@@ -62,11 +62,8 @@ export default function NewTournamentPage() {
     setSavedPlayerLists(loadPlayerLists());
   }
 
-  // Cloud sync (signed-in users) can bring in lists from other devices
-  useEffect(
-    () => onDataChange(SYNCED_DATA_APPLIED_EVENT, 'player-lists', () => setSavedPlayerLists(loadPlayerLists())),
-    []
-  );
+  // Cloud sync (signed-in users) can bring in lists from other devices, in this tab or another
+  useEffect(() => onSavedDataChange('player-lists', () => setSavedPlayerLists(loadPlayerLists())), []);
 
   // Calculate default config values based on player count
   const defaultSwissRounds = Math.max(3, Math.ceil(Math.log2(players.length || 8)));

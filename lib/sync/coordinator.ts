@@ -5,7 +5,14 @@ import {
   noteLocalDeletes,
   notePendingCreates,
 } from '@/lib/sync/engine';
-import { idsSyncedByOtherUsers, loadSyncMeta, saveSyncMeta, type MetaStorage, type SyncMeta } from '@/lib/sync/meta';
+import {
+  contentHeldByOtherUsers,
+  idsSyncedByOtherUsers,
+  loadSyncMeta,
+  saveSyncMeta,
+  type MetaStorage,
+  type SyncMeta,
+} from '@/lib/sync/meta';
 import { syncCollection, type LocalCollection, type SyncApi, type SyncOutcome } from '@/lib/sync/runner';
 import { SYNC_COLLECTIONS, type SyncCollection } from '@/lib/sync/types';
 
@@ -14,7 +21,8 @@ import { SYNC_COLLECTIONS, type SyncCollection } from '@/lib/sync/types';
  * localStorage is the only copy: every change is read-modify-write against storage, so
  * notes made in any tab (edits, deletes, new records, import choices) are seen by every
  * other tab. Passes run under a lock shared by the user's tabs (Web Locks in the app),
- * so two tabs never sync the same account at once.
+ * so two tabs never sync the same account at once. Other accounts' bookkeeping tells
+ * their copies of colliding ids apart from this user's edits (`contentHeldByOtherUsers`).
  */
 export interface SyncSessionDeps {
   storage: MetaStorage;
@@ -105,7 +113,7 @@ export function recordLocalChange(deps: SyncSessionDeps, collection: SyncCollect
     // to be downloaded again (noteLocalChanges drops pending ids that are gone)
     let state = meta.collections[collection];
     if (deleted.length > 0) state = noteLocalDeletes(state, deleted, now);
-    state = noteLocalChanges(state, items, now);
+    state = noteLocalChanges(state, items, now, contentHeldByOtherUsers(deps.storage, deps.userId, collection));
     const created = items
       .map((item) => item.id)
       .filter((id) => !deps.baseline[collection].has(id) && !state.tracked[id] && !state.localOnly.includes(id));
@@ -135,6 +143,7 @@ export async function runSyncPass(deps: SyncSessionDeps): Promise<SyncOutcome> {
         local: deps.locals[collection],
         state: before,
         readNotes: () => load(deps).collections[collection],
+        foreign: contentHeldByOtherUsers(deps.storage, deps.userId, collection),
         now: deps.now,
         isActive: deps.isActive,
         shouldUpload: (id) => {

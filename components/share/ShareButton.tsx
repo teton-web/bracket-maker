@@ -118,7 +118,8 @@ function ShareLinks({ tournamentId }: { tournamentId: string }) {
           ))}
         </ul>
       )}
-      <Button onClick={() => void createLink()} disabled={busy || loadError} className="w-full">
+      {/* Not before the links made earlier have loaded: their answer would replace a new one */}
+      <Button onClick={() => void createLink()} disabled={busy || loadError || links === null} className="w-full">
         Create share link
       </Button>
     </div>

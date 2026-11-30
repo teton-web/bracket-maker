@@ -3,7 +3,7 @@
  * get-session and for the sync API, so the e2e suite never creates a real account,
  * sends email, or needs a database.
  */
-import type { Page, Route } from '@playwright/test';
+import type { BrowserContext, Page, Route } from '@playwright/test';
 
 export const E2E_USER = { id: 'e2e-user-1', email: 'player@example.test' };
 
@@ -42,11 +42,14 @@ export async function mockSession(page: Page) {
   );
 }
 
-/** A minimal sync API in the test: the same responses as app/api/sync for one user. */
-export async function mockSyncApi(page: Page, options: { status?: number } = {}) {
+/**
+ * A minimal sync API in the test: the same responses as app/api/sync for one user. Mock
+ * it on the browser context to share one account's records between tabs.
+ */
+export async function mockSyncApi(target: Page | BrowserContext, options: { status?: number } = {}) {
   const records = new Map<string, FakeRecord>();
   const writes: string[] = [];
-  await page.route('**/api/sync/**', async (route: Route) => {
+  await target.route('**/api/sync/**', async (route: Route) => {
     if (options.status) return route.fulfill({ status: options.status, json: { error: 'mocked' } });
     const request = route.request();
     // Like the real API: requests must name the signed-in account

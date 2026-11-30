@@ -40,6 +40,26 @@ export function onDataChange(
   return () => window.removeEventListener(event, handler);
 }
 
+/**
+ * Call `listener` when the saved `collection` changed under this tab: sync wrote server
+ * copies here, or another tab wrote its key. Another tab's sync download only shows up
+ * here that way: the account's sync bookkeeping is shared, so this tab's own passes find
+ * nothing left to download. Returns the unsubscribe function.
+ */
+export function onSavedDataChange(collection: StoredCollection, listener: () => void): () => void {
+  const key = collection === 'tournaments' ? STORAGE_KEY : PLAYER_LISTS_STORAGE_KEY;
+  const unsubscribe = onDataChange(SYNCED_DATA_APPLIED_EVENT, collection, () => listener());
+  const onStorage = (event: StorageEvent) => {
+    if (event.storageArea !== window.localStorage) return;
+    if (event.key === null || event.key === key) listener();
+  };
+  window.addEventListener('storage', onStorage);
+  return () => {
+    unsubscribe();
+    window.removeEventListener('storage', onStorage);
+  };
+}
+
 export function saveTournaments(tournaments: Tournament[]): void {
   if (typeof window === 'undefined') return;
   try {

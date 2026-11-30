@@ -217,6 +217,54 @@ test.describe('Signed in (mocked session)', () => {
     expect(api.records.get(key)?.data).toMatchObject({ name: 'Friday league', players });
   });
 
+  test('a player list another tab downloaded shows here, and editing starts from it (Codex PR #7 second review)', async ({
+    page,
+    context,
+  }) => {
+    // Both tabs talk to the same (mocked) account
+    const api = await mockSyncApi(context);
+    await page.reload();
+    await page.getByTestId('import-prompt').getByRole('button', { name: 'Import to my account' }).click();
+    const key = 'player-lists/guest-list-1';
+    await expect.poll(() => api.records.get(key)?.version).toBe(1);
+    await expect(syncStatus(page)).toHaveAttribute('data-status', 'synced');
+
+    const other = await context.newPage();
+    await mockSession(other);
+    const otherDownloads: string[] = [];
+    other.on('request', (request) => {
+      if (request.method() === 'GET' && new URL(request.url()).pathname.startsWith('/api/sync/player-lists/')) {
+        otherDownloads.push(request.url());
+      }
+    });
+    await other.goto('/players');
+    await expect(syncStatus(other)).toHaveAttribute('data-status', 'synced');
+    await other.getByRole('button', { name: /Friday regulars/ }).click();
+    await expect(other.getByRole('heading', { name: 'View List' })).toBeVisible();
+
+    // Another device renames the list and adds a player; the first tab's pass downloads it
+    const record = api.records.get(key)!;
+    const updatedAt = new Date().toISOString();
+    const players = [{ name: 'Ann' }, { name: 'Bob' }, { name: 'Cid' }];
+    const data = { ...(record.data as Record<string, unknown>), name: 'Friday league', players, updatedAt };
+    api.records.set(key, { ...record, name: 'Friday league', data, version: 2, updatedAt });
+    await page.evaluate(() => window.dispatchEvent(new Event('online')));
+    await expect
+      .poll(() => page.evaluate((k) => JSON.parse(localStorage.getItem(k) ?? '[]')[0]?.name, STORAGE_KEYS.PLAYER_LISTS))
+      .toBe('Friday league');
+
+    // The second tab shows it, though its own passes have nothing left to download
+    await expect(other.getByRole('button', { name: /Friday league/ })).toContainText('3 players');
+    expect(otherDownloads).toEqual([]);
+    await other.getByRole('button', { name: 'Edit' }).click();
+    await expect(other.getByLabel('List Name')).toHaveValue('Friday league');
+    await expect(other.getByTestId('player-name')).toHaveText(['Ann', 'Bob', 'Cid']);
+    await other.getByRole('button', { name: 'Update List' }).click();
+    await expect.poll(() => api.records.get(key)?.version).toBe(3);
+    expect(api.records.get(key)?.data).toMatchObject({ name: 'Friday league', players });
+    await other.close();
+  });
+
   test('shows Sync off when the server has no database', async ({ page }) => {
     await mockSyncApi(page, { status: 503 });
     await page.reload();

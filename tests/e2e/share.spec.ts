@@ -129,4 +129,47 @@ test.describe('Share controls', () => {
     await expect(page.getByText('Link revoked')).toBeVisible();
     expect(revoked).toEqual([firstSlug]);
   });
+
+  test('Create waits for the links made earlier, so their late answer never hides a new link (Codex PR #7 second review)', async ({
+    page,
+  }) => {
+    await mockSession(page);
+    const sync = await mockSyncApi(page);
+    const [earlier, created] = [randomSlug(), randomSlug()];
+    let answerList!: () => void;
+    const listAnswered = new Promise<void>((resolve) => (answerList = resolve));
+    const share = (slug: string, tournamentId: string) => ({ slug, tournamentId, createdAt: new Date().toISOString(), revokedAt: null });
+    await page.route('**/api/shares**', async (route) => {
+      const request = route.request();
+      const tournamentId = new URL(request.url()).searchParams.get('tournamentId') ?? '';
+      if (request.method() === 'GET') {
+        await listAnswered; // the server read the links, but the answer is slow to arrive
+        return route.fulfill({ json: { shares: [share(earlier, tournamentId)] } });
+      }
+      if (request.method() === 'POST') {
+        const body = request.postDataJSON() as { tournamentId: string };
+        return route.fulfill({ status: 201, json: { share: share(created, body.tournamentId) } });
+      }
+      return route.fulfill({ status: 405 });
+    });
+    await page.reload();
+
+    const id = await createTournament(page, { name: 'Slow Links Night', format: 'Single Elimination', players: PLAYERS });
+    await expect.poll(() => sync.records.has(`tournaments/${id}`)).toBe(true);
+    await expect(page.getByTestId('sync-status').first()).toHaveAttribute('data-status', 'synced');
+
+    await openShareDialog(page);
+    await expect(page.getByText('Loading links…')).toBeVisible();
+    const create = page.getByRole('button', { name: 'Create share link' });
+    await expect(create).toBeDisabled();
+
+    answerList();
+    await expect(page.getByTestId('share-link')).toHaveCount(1);
+    await create.click();
+    await expect(page.getByText('Share link created')).toBeVisible();
+    const urls = page.getByTestId('share-link').getByRole('textbox', { name: 'Share link' });
+    await expect(urls).toHaveCount(2);
+    await expect(urls.nth(0)).toHaveValue(new RegExp(`/t/${earlier}$`));
+    await expect(urls.nth(1)).toHaveValue(new RegExp(`/t/${created}$`));
+  });
 });
