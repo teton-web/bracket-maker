@@ -30,24 +30,38 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
+const strings = (value: unknown) =>
+  Array.isArray(value) ? value.filter((id): id is string => typeof id === 'string') : [];
+
 function parseCollection(value: unknown): CollectionSyncState {
   const state = emptyCollectionState();
   if (!isRecord(value)) return state;
   if (isRecord(value.tracked)) {
     for (const [id, item] of Object.entries(value.tracked)) {
-      if (isRecord(item) && Number.isInteger(item.version) && typeof item.hash === 'string') {
-        state.tracked[id] = { version: item.version as number, hash: item.hash };
+      if (
+        isRecord(item) &&
+        Number.isInteger(item.version) &&
+        typeof item.createdAt === 'string' &&
+        typeof item.hash === 'string'
+      ) {
+        state.tracked[id] = { version: item.version as number, createdAt: item.createdAt, hash: item.hash };
       }
     }
   }
-  if (isRecord(value.changedAt)) {
-    for (const [id, at] of Object.entries(value.changedAt)) {
-      if (typeof at === 'number' && Number.isFinite(at)) state.changedAt[id] = at;
+  if (isRecord(value.changes)) {
+    for (const [id, change] of Object.entries(value.changes)) {
+      if (
+        isRecord(change) &&
+        typeof change.at === 'number' &&
+        Number.isFinite(change.at) &&
+        (change.hash === null || typeof change.hash === 'string')
+      ) {
+        state.changes[id] = { at: change.at, hash: change.hash };
+      }
     }
   }
-  if (Array.isArray(value.localOnly)) {
-    state.localOnly = value.localOnly.filter((id): id is string => typeof id === 'string');
-  }
+  state.localOnly = strings(value.localOnly);
+  state.pending = strings(value.pending);
   return state;
 }
 

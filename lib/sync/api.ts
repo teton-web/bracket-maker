@@ -1,17 +1,27 @@
+import type { Revision } from '@/lib/sync/engine';
 import type { ApiResult, SyncApi } from '@/lib/sync/runner';
-import type { SyncCollection, SyncRecord, SyncSummary } from '@/lib/sync/types';
+import { SYNC_USER_HEADER, type SyncCollection, type SyncRecord, type SyncSummary } from '@/lib/sync/types';
 
 type Fetch = (url: string, init: RequestInit) => Promise<Response>;
 
 const path = (collection: SyncCollection, id?: string) =>
   `/api/sync/${collection}${id === undefined ? '' : `/${encodeURIComponent(id)}`}`;
 
-/** Client for app/api/sync. `fetchImpl` is injectable so tests can route to the handlers in-process. */
-export function createSyncApi(fetchImpl: Fetch): SyncApi {
+/**
+ * Client for app/api/sync, bound to one account: every request carries `userId` in the
+ * X-Sync-User header and the server refuses it for any other session. `fetchImpl` is
+ * injectable so tests can route to the handlers in-process.
+ */
+export function createSyncApi(userId: string, fetchImpl: Fetch = (url, init) => fetch(url, init)): SyncApi {
   async function call<T>(url: string, init: RequestInit, read: (body: unknown) => T): Promise<ApiResult<T>> {
     let response: Response;
     try {
-      response = await fetchImpl(url, { ...init, credentials: 'same-origin', cache: 'no-store' });
+      response = await fetchImpl(url, {
+        ...init,
+        headers: { ...(init.headers as Record<string, string> | undefined), [SYNC_USER_HEADER]: userId },
+        credentials: 'same-origin',
+        cache: 'no-store',
+      });
     } catch {
       return { ok: false, status: 0 };
     }
@@ -21,10 +31,13 @@ export function createSyncApi(fetchImpl: Fetch): SyncApi {
     return { ok: false, status: response.status, record };
   }
 
+  const revisionQuery = (base?: Revision) =>
+    base ? `?${new URLSearchParams({ version: String(base.version), createdAt: base.createdAt })}` : '';
+
   return {
     list: (collection) => call(path(collection), { method: 'GET' }, (body) => (body as { records: SyncSummary[] }).records),
     get: (collection, id) => call(path(collection, id), { method: 'GET' }, (body) => (body as { record: SyncRecord }).record),
-    put: (collection, id, data, baseVersion, editedAt) =>
+    put: (collection, id, data, base, editedAt) =>
       call(
         path(collection, id),
         {
@@ -32,16 +45,13 @@ export function createSyncApi(fetchImpl: Fetch): SyncApi {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             data,
-            baseVersion,
+            base,
             ...(editedAt === undefined ? {} : { editedAt: new Date(editedAt).toISOString() }),
           }),
         },
         (body) => (body as { record: SyncRecord }).record
       ),
-    remove: (collection, id, baseVersion) =>
-      call(`${path(collection, id)}${baseVersion === undefined ? '' : `?baseVersion=${baseVersion}`}`, { method: 'DELETE' }, () => null),
+    remove: (collection, id, base) =>
+      call(`${path(collection, id)}${revisionQuery(base)}`, { method: 'DELETE' }, () => null),
   };
 }
-
-/** The browser's client: same-origin requests carrying the session cookie. */
-export const fetchSyncApi: SyncApi = createSyncApi((url, init) => fetch(url, init));

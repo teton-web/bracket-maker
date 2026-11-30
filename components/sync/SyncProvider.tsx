@@ -4,9 +4,15 @@ import { createContext, useContext, useEffect, useMemo, useRef, useState } from 
 import { useTournament } from '@/contexts/TournamentContext';
 import { authClient } from '@/lib/auth/client';
 import { sessionUserId } from '@/lib/auth/session-user';
-import { LOCAL_DATA_CHANGED_EVENT, onDataChange } from '@/lib/storage';
-import { fetchSyncApi } from '@/lib/sync/api';
-import { importCandidates, noteLocalChanges } from '@/lib/sync/engine';
+import { LOCAL_DATA_CHANGED_EVENT, onDataChange, type StoredDataEventDetail } from '@/lib/storage';
+import { createSyncApi } from '@/lib/sync/api';
+import {
+  importCandidates,
+  mergeConcurrentNotes,
+  noteLocalChanges,
+  noteLocalDeletes,
+  notePendingCreates,
+} from '@/lib/sync/engine';
 import { localPlayerLists, readLocalPlayerLists, readLocalTournaments, tournamentsFromRecords } from '@/lib/sync/local-data';
 import { idsSyncedByOtherUsers, loadSyncMeta, saveSyncMeta, type SyncMeta } from '@/lib/sync/meta';
 import { syncCollection, type LocalCollection, type SyncApi, type SyncOutcome } from '@/lib/sync/runner';
@@ -16,6 +22,10 @@ import { ImportPrompt } from './ImportPrompt';
 /**
  * Cloud sync for signed-in users (BM-8). Guests never reach any of this: without a
  * session the provider renders its children and makes no requests.
+ *
+ * Each sign-in gets its own sync session bound to that user id. Signing out or
+ * switching accounts ends it: an unfinished pass stops before its next request or
+ * local write, and the API refuses any request named for another account.
  *
  * localStorage stays the app's working copy (and the offline cache). While signed in,
  * each pass uploads local changes, downloads changes from other devices and settles
@@ -64,14 +74,14 @@ export function useSync(): SyncContextValue {
   return useContext(SyncContext);
 }
 
-const DETAILS: Record<Exclude<SyncOutcome, 'synced'>, string> = {
+const DETAILS: Record<Exclude<SyncOutcome, 'synced' | 'cancelled'>, string> = {
   offline: "You're offline. Changes are saved in this browser and sync when you reconnect.",
   unauthorized: 'Your session has expired. Sign in again to sync; changes are saved in this browser.',
   unavailable: "Cloud sync isn't available right now. Your data is saved in this browser.",
   error: "Some changes couldn't sync. They're saved in this browser and sync will retry.",
 };
 
-function statusFor(outcome: SyncOutcome): SyncView['status'] {
+function statusFor(outcome: Exclude<SyncOutcome, 'cancelled'>): SyncView['status'] {
   if (outcome === 'synced') return 'synced';
   if (outcome === 'offline') return 'offline';
   if (outcome === 'unavailable') return 'unavailable';
@@ -88,7 +98,14 @@ interface Controls {
   syncNow(): void;
 }
 
-export function SyncProvider({ children, api = fetchSyncApi }: { children: React.ReactNode; api?: SyncApi }) {
+export function SyncProvider({
+  children,
+  createApi = createSyncApi,
+}: {
+  children: React.ReactNode;
+  /** Builds the account-bound API client (injectable for tests) */
+  createApi?: (userId: string) => SyncApi;
+}) {
   const { data: session } = authClient.useSession();
   const userId = sessionUserId(session);
   const { applySyncedTournaments } = useTournament();
@@ -103,6 +120,7 @@ export function SyncProvider({ children, api = fetchSyncApi }: { children: React
   useEffect(() => {
     if (!userId) return;
     const storage = window.localStorage;
+    const api = createApi(userId);
     let disposed = false;
     let running = false;
     let again = false;
@@ -137,6 +155,7 @@ export function SyncProvider({ children, api = fetchSyncApi }: { children: React
       }
     };
 
+    // importCandidates leaves out records created while signed in (pending)
     const candidates = (collection: SyncCollection) =>
       importCandidates(
         locals[collection].read(),
@@ -194,19 +213,25 @@ export function SyncProvider({ children, api = fetchSyncApi }: { children: React
       try {
         for (const collection of SYNC_COLLECTIONS) {
           const exclude = idsSyncedByOtherUsers(storage, userId, collection);
+          const before = meta.collections[collection];
           const result = await syncCollection({
             collection,
             api,
             local: locals[collection],
-            state: meta.collections[collection],
+            state: before,
             now: Date.now,
+            isActive: () => !disposed,
             shouldUpload: (id) =>
-              !exclude.has(id) && (meta.importChoice === 'imported' || !baseline[collection].has(id)),
+              !exclude.has(id) &&
+              (meta.importChoice === 'imported' ||
+                !baseline[collection].has(id) ||
+                meta.collections[collection].pending.includes(id)),
           });
-          // localOnly may have changed (Keep on this device) while the pass ran
-          const localOnly = meta.collections[collection].localOnly;
-          meta = { ...meta, collections: { ...meta.collections, [collection]: { ...result.state, localOnly } } };
+          // Keep what the user did while the pass ran (edits, deletes, new records, Keep on this device)
+          const merged = mergeConcurrentNotes(result.state, before, meta.collections[collection]);
+          meta = { ...meta, collections: { ...meta.collections, [collection]: merged } };
           save();
+          if (result.outcome === 'cancelled') return;
           if (result.outcome !== 'synced') {
             outcome = result.outcome;
             if (outcome !== 'error') break;
@@ -218,6 +243,7 @@ export function SyncProvider({ children, api = fetchSyncApi }: { children: React
       } finally {
         running = false;
       }
+      if (disposed) return;
       // The connection dropped while this pass ran (the offline event already published)
       if (!navigator.onLine) outcome = 'offline';
       publish({
@@ -237,14 +263,17 @@ export function SyncProvider({ children, api = fetchSyncApi }: { children: React
       timer = setTimeout(() => void runPass(), delay);
     };
 
-    const noteChange = (collection: SyncCollection) => () => {
-      meta = {
-        ...meta,
-        collections: {
-          ...meta.collections,
-          [collection]: noteLocalChanges(meta.collections[collection], locals[collection].read(), Date.now()),
-        },
-      };
+    const noteChange = (collection: SyncCollection) => (detail: StoredDataEventDetail) => {
+      const now = Date.now();
+      const items = locals[collection].read();
+      let state = noteLocalChanges(meta.collections[collection], items, now);
+      if (detail.deleted?.length) state = noteLocalDeletes(state, detail.deleted, now);
+      // New records made while signed in: remembered so they upload even after a reload
+      const created = items
+        .map((item) => item.id)
+        .filter((id) => !baseline[collection].has(id) && !state.tracked[id] && !state.localOnly.includes(id));
+      state = notePendingCreates(state, created);
+      meta = { ...meta, collections: { ...meta.collections, [collection]: state } };
       save();
       schedule(CHANGE_DEBOUNCE_MS);
     };
@@ -295,7 +324,7 @@ export function SyncProvider({ children, api = fetchSyncApi }: { children: React
       window.removeEventListener('offline', onOffline);
       document.removeEventListener('visibilitychange', onVisible);
     };
-  }, [userId, api]);
+  }, [userId, createApi]);
 
   const current = userId && view?.userId === userId ? view : null;
 

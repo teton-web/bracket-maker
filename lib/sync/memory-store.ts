@@ -1,3 +1,4 @@
+import type { Revision } from '@/lib/sync/engine';
 import type { SyncStore, SyncWrite } from '@/lib/sync/store';
 import type { SyncCollection, SyncRecord } from '@/lib/sync/types';
 
@@ -10,6 +11,8 @@ export function createMemorySyncStore(now: () => Date = () => new Date()): SyncS
 } {
   const rows = new Map<string, SyncRecord & { ownerId: string; collection: SyncCollection }>();
   const key = (collection: SyncCollection, ownerId: string, id: string) => `${collection}\u0000${ownerId}\u0000${id}`;
+  const at = (row: SyncRecord, expected: Revision) =>
+    row.version === expected.version && row.createdAt === expected.createdAt;
   const stamp = (editedAt?: Date) => {
     const at = now();
     return (editedAt && editedAt < at ? editedAt : at).toISOString();
@@ -50,10 +53,10 @@ export function createMemorySyncStore(now: () => Date = () => new Date()): SyncS
       rows.set(k, row);
       return view(row);
     },
-    async update(collection, ownerId, write, expectedVersion) {
+    async update(collection, ownerId, write, expected) {
       const k = key(collection, ownerId, write.id);
       const existing = rows.get(k);
-      if (!existing || existing.version !== expectedVersion) return null;
+      if (!existing || !at(existing, expected)) return null;
       const row = {
         ...existing,
         name: write.name,
@@ -64,11 +67,11 @@ export function createMemorySyncStore(now: () => Date = () => new Date()): SyncS
       rows.set(k, row);
       return view(row);
     },
-    async remove(collection, ownerId, id, expectedVersion) {
+    async remove(collection, ownerId, id, expected) {
       const k = key(collection, ownerId, id);
       const existing = rows.get(k);
       if (!existing) return false;
-      if (expectedVersion !== undefined && existing.version !== expectedVersion) return false;
+      if (expected && !at(existing, expected)) return false;
       rows.delete(k);
       return true;
     },

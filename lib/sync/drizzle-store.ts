@@ -29,8 +29,8 @@ function toRecord(row: Row): SyncRecord {
 }
 
 /**
- * Postgres SyncStore. Each write is one statement: the version check is part of the
- * UPDATE / DELETE condition, so two writers can't both win against the same version.
+ * Postgres SyncStore. Each write is one statement: the revision check is part of the
+ * UPDATE / DELETE condition, so two writers can't both win against the same revision.
  */
 export function createDrizzleSyncStore(db: Database): SyncStore {
   return {
@@ -68,13 +68,22 @@ export function createDrizzleSyncStore(db: Database): SyncStore {
       const table = tableFor(collection);
       const [row] = await db
         .insert(table)
-        .values({ id: write.id, ownerId, name: write.name, data: write.data, updatedAt: updatedAtFor(write.editedAt) })
+        .values({
+          id: write.id,
+          ownerId,
+          name: write.name,
+          data: write.data,
+          updatedAt: updatedAtFor(write.editedAt),
+          // Millisecond precision (the default now() has microseconds), so the ISO
+          // createdAt a client holds matches the column exactly in conditional writes
+          createdAt: new Date(),
+        })
         .onConflictDoNothing()
         .returning();
       return row ? toRecord(row) : null;
     },
 
-    async update(collection, ownerId, write, expectedVersion) {
+    async update(collection, ownerId, write, expected) {
       const table = tableFor(collection);
       const [row] = await db
         .update(table)
@@ -84,17 +93,28 @@ export function createDrizzleSyncStore(db: Database): SyncStore {
           version: sql`${table.version} + 1`,
           updatedAt: updatedAtFor(write.editedAt),
         })
-        .where(and(eq(table.ownerId, ownerId), eq(table.id, write.id), eq(table.version, expectedVersion)))
+        .where(
+          and(
+            eq(table.ownerId, ownerId),
+            eq(table.id, write.id),
+            eq(table.version, expected.version),
+            eq(table.createdAt, new Date(expected.createdAt))
+          )
+        )
         .returning();
       return row ? toRecord(row) : null;
     },
 
-    async remove(collection, ownerId, id, expectedVersion) {
+    async remove(collection, ownerId, id, expected) {
       const table = tableFor(collection);
       const owned = and(eq(table.ownerId, ownerId), eq(table.id, id));
       const rows = await db
         .delete(table)
-        .where(expectedVersion === undefined ? owned : and(owned, eq(table.version, expectedVersion)))
+        .where(
+          expected
+            ? and(owned, eq(table.version, expected.version), eq(table.createdAt, new Date(expected.createdAt)))
+            : owned
+        )
         .returning({ id: table.id });
       return rows.length > 0;
     },

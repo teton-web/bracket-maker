@@ -22,6 +22,13 @@ export interface SyncRecord extends SyncSummary {
   data: unknown;
 }
 
+/**
+ * Every sync request names the account it was planned for; the API rejects it (403) when
+ * that isn't the signed-in user, so work started before a sign-out or account switch
+ * can't land in another account.
+ */
+export const SYNC_USER_HEADER = 'x-sync-user';
+
 /** Client ids are uuid v4; anything outside this shape is not a stored record. */
 export const SYNC_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 

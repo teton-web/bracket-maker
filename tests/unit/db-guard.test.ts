@@ -1,6 +1,11 @@
 import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
-import { PRODUCTION_ENDPOINT_ID, checkMigrationTarget, endpointIdFromDatabaseUrl } from '@/lib/db/migration-guard';
+import {
+  PRODUCTION_ENDPOINT_ID,
+  checkMigrationTarget,
+  effectiveDatabaseHost,
+  endpointIdFromDatabaseUrl,
+} from '@/lib/db/migration-guard';
 import { getDb, isDatabaseConfigured } from '@/lib/db/client';
 
 // WCP bm-8: db:migrate refuses the production Neon endpoint; the DB client is lazy
@@ -17,6 +22,21 @@ describe('endpointIdFromDatabaseUrl', () => {
       PRODUCTION_ENDPOINT_ID
     );
     expect(endpointIdFromDatabaseUrl(url('EP-MUDDY-CAKE-BC262DDO.c-2.us-east-1.aws.neon.tech'))).toBe(PRODUCTION_ENDPOINT_ID);
+  });
+
+  test('refuses a URL whose host the driver would replace (Codex BM-8 review)', () => {
+    // pg-connection-string lets ?host= override the URL host: the guard must not approve the dev
+    // host while the driver connects to production
+    const prodHost = `${PRODUCTION_ENDPOINT_ID}.c-2.us-east-1.aws.neon.tech`;
+    for (const param of [`host=${prodHost}`, `HOST=${prodHost}`, `hostaddr=10.0.0.1`]) {
+      const sneaky = `${url(`${DEV}.c-2.us-east-1.aws.neon.tech`)}&${param}`;
+      expect(effectiveDatabaseHost(sneaky)).toBeNull();
+      expect(endpointIdFromDatabaseUrl(sneaky)).toBeNull();
+      expect(checkMigrationTarget({ DATABASE_URL: sneaky }).ok).toBe(false);
+    }
+    expect(effectiveDatabaseHost(url(`${DEV}.neon.tech,${prodHost}`))).toBeNull();
+    expect(effectiveDatabaseHost('mysql://a:b@ep-soft-fog-bc6lxru0.neon.tech/db')).toBeNull();
+    expect(effectiveDatabaseHost(url(`${DEV}.c-2.us-east-1.aws.neon.tech`))).toBe(`${DEV}.c-2.us-east-1.aws.neon.tech`);
   });
 
   test('returns null for other hosts and unparsable values', () => {

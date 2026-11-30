@@ -24,6 +24,8 @@ files:
   - components/layout/Header.tsx
   - components/player/PlayerListManager.tsx
   - app/tournament/new/page.tsx
+  - hooks/useLocalStorage.ts
+  - tests/fixtures/auth-mocks.ts
   - tests/unit/helpers/sync.ts
   - tests/unit/sync-engine.test.ts
   - tests/unit/sync-server.test.ts

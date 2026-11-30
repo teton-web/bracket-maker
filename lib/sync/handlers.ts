@@ -1,9 +1,11 @@
 import { PlayerListSchema, TournamentSchema } from '@/lib/validators';
+import type { Revision } from '@/lib/sync/engine';
 import type { SyncStore } from '@/lib/sync/store';
 import {
   MAX_SYNC_BODY_BYTES,
   MAX_SYNC_NAME_LENGTH,
   SYNC_ID_PATTERN,
+  SYNC_USER_HEADER,
   isSyncCollection,
   type SyncCollection,
 } from '@/lib/sync/types';
@@ -15,10 +17,13 @@ import {
  *
  * Responses:
  * - 401 without a session, checked before anything else.
+ * - 403 when the X-Sync-User header doesn't name the signed-in user: the client started
+ *   that work for another account (signed out or switched mid-sync), so nothing it planned
+ *   may land in this one.
  * - 404 for an unknown collection, a malformed id, or an id the caller doesn't own.
  *   Rows are scoped to the owner, so another account's row looks exactly like a missing one.
  * - 503 when the database isn't configured (no DATABASE_URL): the client keeps data local.
- * - 409 `{ error: 'version-conflict', record }` when a write names a version that isn't
+ * - 409 `{ error: 'version-conflict', record }` when a write names a revision that isn't
  *   the stored one; the client settles it by last-write-wins (lib/sync/engine.ts).
  */
 export interface SyncDeps {
@@ -38,9 +43,10 @@ function error(code: string, status: number): Response {
 
 type Context = { ownerId: string; store: SyncStore; collection: SyncCollection };
 
-async function open(deps: SyncDeps, collection: string): Promise<Context | Response> {
+async function open(deps: SyncDeps, collection: string, request: Request): Promise<Context | Response> {
   const ownerId = await deps.getUserId();
   if (!ownerId) return error('unauthorized', 401);
+  if (request.headers.get(SYNC_USER_HEADER) !== ownerId) return error('user-mismatch', 403);
   if (!isSyncCollection(collection)) return error('not-found', 404);
   const store = deps.getStore();
   if (!store) return error('sync-unavailable', 503);
@@ -54,23 +60,29 @@ export function validateSyncData(collection: SyncCollection, id: string, data: u
   return result.data.name.slice(0, MAX_SYNC_NAME_LENGTH);
 }
 
-export async function listRecords(deps: SyncDeps, collection: string): Promise<Response> {
-  const ctx = await open(deps, collection);
+/** A revision from the client: a positive integer version and an ISO createdAt. */
+export function parseRevision(version: unknown, createdAt: unknown): Revision | null {
+  const v = typeof version === 'string' && version.trim() !== '' ? Number(version) : version;
+  if (typeof v !== 'number' || !Number.isInteger(v) || v < 1) return null;
+  if (typeof createdAt !== 'string' || Number.isNaN(Date.parse(createdAt))) return null;
+  return { version: v, createdAt: new Date(createdAt).toISOString() };
+}
+
+export async function listRecords(deps: SyncDeps, collection: string, request: Request): Promise<Response> {
+  const ctx = await open(deps, collection, request);
   if (ctx instanceof Response) return ctx;
   return json({ records: await ctx.store.list(ctx.collection, ctx.ownerId) });
 }
 
-export async function getRecord(deps: SyncDeps, collection: string, id: string): Promise<Response> {
-  const ctx = await open(deps, collection);
+export async function getRecord(deps: SyncDeps, collection: string, id: string, request: Request): Promise<Response> {
+  const ctx = await open(deps, collection, request);
   if (ctx instanceof Response) return ctx;
   if (!SYNC_ID_PATTERN.test(id)) return error('not-found', 404);
   const record = await ctx.store.get(ctx.collection, ctx.ownerId, id);
   return record ? json({ record }) : error('not-found', 404);
 }
 
-async function readBody(
-  request: Request
-): Promise<{ data: unknown; baseVersion: number | null; editedAt?: Date } | Response> {
+async function readBody(request: Request): Promise<{ data: unknown; base: Revision | null; editedAt?: Date } | Response> {
   const declared = Number(request.headers.get('content-length') ?? '0');
   if (declared > MAX_SYNC_BODY_BYTES) return error('too-large', 413);
   const text = await request.text();
@@ -81,29 +93,32 @@ async function readBody(
   } catch {
     return error('invalid-json', 400);
   }
-  if (!body || typeof body !== 'object') return error('invalid-body', 400);
-  const { data, baseVersion, editedAt } = body as { data?: unknown; baseVersion?: unknown; editedAt?: unknown };
-  const validVersion =
-    baseVersion === null || (typeof baseVersion === 'number' && Number.isInteger(baseVersion) && baseVersion > 0);
-  if (!validVersion) return error('invalid-base-version', 400);
-  if (editedAt === undefined) return { data, baseVersion: baseVersion as number | null };
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return error('invalid-body', 400);
+  const { data, base, editedAt } = body as { data?: unknown; base?: unknown; editedAt?: unknown };
+  let revision: Revision | null = null;
+  if (base !== null) {
+    const b = base && typeof base === 'object' ? (base as { version?: unknown; createdAt?: unknown }) : null;
+    revision = b ? parseRevision(b.version, b.createdAt) : null;
+    if (!revision) return error('invalid-base', 400);
+  }
+  if (editedAt === undefined) return { data, base: revision };
   const edited = typeof editedAt === 'string' ? new Date(editedAt) : null;
   if (!edited || Number.isNaN(edited.getTime())) return error('invalid-edited-at', 400);
-  return { data, baseVersion: baseVersion as number | null, editedAt: edited };
+  return { data, base: revision, editedAt: edited };
 }
 
 /**
- * Create or replace a record. Body: `{ data, baseVersion, editedAt? }`; `editedAt` (ISO) is
- * when the client made the edit and becomes `updatedAt`, capped at the server's clock.
- * Last-write-wins compares edit times, so an older edit that synced first doesn't beat a
- * newer one that was still waiting to sync.
- * - `baseVersion: null` creates it (201), or 409 when the caller already has this id.
- * - `baseVersion: n` replaces version n (200), or 409 when the stored version isn't n.
- *   When the row is gone (deleted on another device) the write re-creates it (201):
- *   an edit is never dropped for a delete it didn't see.
+ * Create or replace a record. Body: `{ data, base, editedAt? }`.
+ * - `base: null` creates it (201), or 409 when the caller already has this id.
+ * - `base: { version, createdAt }` replaces that revision (200), or 409 when the stored
+ *   revision differs. When the row is gone (deleted on another device) the write
+ *   re-creates it (201): an edit is never dropped for a delete it didn't see.
+ * `editedAt` (ISO) is when the client made the edit and becomes `updatedAt`, capped at
+ * the server's clock. Last-write-wins compares edit times, so an older edit that synced
+ * first doesn't beat a newer one that was still waiting to sync.
  */
 export async function putRecord(deps: SyncDeps, collection: string, id: string, request: Request): Promise<Response> {
-  const ctx = await open(deps, collection);
+  const ctx = await open(deps, collection, request);
   if (ctx instanceof Response) return ctx;
   if (!SYNC_ID_PATTERN.test(id)) return error('not-found', 404);
   const body = await readBody(request);
@@ -114,37 +129,38 @@ export async function putRecord(deps: SyncDeps, collection: string, id: string, 
   const write = { id, name, data: body.data, editedAt: body.editedAt };
   const { store, collection: c, ownerId } = ctx;
 
-  if (body.baseVersion !== null) {
-    const updated = await store.update(c, ownerId, write, body.baseVersion);
+  if (body.base) {
+    const updated = await store.update(c, ownerId, write, body.base);
     if (updated) return json({ record: updated });
   }
-  const current = body.baseVersion === null ? null : await store.get(c, ownerId, id);
+  const current = body.base ? await store.get(c, ownerId, id) : null;
   if (current) return json({ error: 'version-conflict', record: current }, 409);
 
   const inserted = await store.insert(c, ownerId, write);
   if (inserted) return json({ record: inserted }, 201);
-  // Someone else created it first (baseVersion null, or a re-create racing another write)
+  // Someone else created it first (base null, or a re-create racing another write)
   const existing = await store.get(c, ownerId, id);
   return json({ error: 'version-conflict', record: existing }, 409);
 }
 
 /**
- * Delete a record. `?baseVersion=n` deletes only version n (409 with the current record
- * otherwise); without it the delete is unconditional. 404 when the caller has no such row.
+ * Delete a record. `?version=n&createdAt=iso` deletes only that revision (409 with the
+ * current record otherwise); without them the delete is unconditional. 404 when the
+ * caller has no such row.
  */
 export async function deleteRecord(deps: SyncDeps, collection: string, id: string, request: Request): Promise<Response> {
-  const ctx = await open(deps, collection);
+  const ctx = await open(deps, collection, request);
   if (ctx instanceof Response) return ctx;
   if (!SYNC_ID_PATTERN.test(id)) return error('not-found', 404);
-  const raw = new URL(request.url).searchParams.get('baseVersion');
-  let expected: number | undefined;
-  if (raw !== null) {
-    expected = Number(raw);
-    if (!Number.isInteger(expected) || expected < 1) return error('invalid-base-version', 400);
+  const params = new URL(request.url).searchParams;
+  let expected: Revision | undefined;
+  if (params.has('version') || params.has('createdAt')) {
+    expected = parseRevision(params.get('version'), params.get('createdAt')) ?? undefined;
+    if (!expected) return error('invalid-base', 400);
   }
   if (await ctx.store.remove(ctx.collection, ctx.ownerId, id, expected)) {
     return new Response(null, { status: 204, headers: NO_STORE });
   }
-  const current = expected === undefined ? null : await ctx.store.get(ctx.collection, ctx.ownerId, id);
+  const current = expected ? await ctx.store.get(ctx.collection, ctx.ownerId, id) : null;
   return current ? json({ error: 'version-conflict', record: current }, 409) : error('not-found', 404);
 }

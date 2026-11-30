@@ -5,7 +5,7 @@ import { serverSyncDeps } from '@/lib/sync/server-deps';
 // Per-user data: never cached or prerendered
 export const dynamic = 'force-dynamic';
 
-export async function GET(_request: NextRequest, context: RouteContext<'/api/sync/[collection]'>) {
+export async function GET(request: NextRequest, context: RouteContext<'/api/sync/[collection]'>) {
   const { collection } = await context.params;
-  return listRecords(serverSyncDeps, collection);
+  return listRecords(serverSyncDeps, collection, request);
 }

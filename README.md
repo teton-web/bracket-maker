@@ -49,8 +49,9 @@ Signed-in users' tournaments and player lists also sync to Neon Postgres, so the
 
 - **First sign-in.** If the browser already has tournaments or player lists from before you signed in, Bracket Magic asks whether to import them to your account or keep them on this device. The answer is remembered for that account in this browser. Anything you create while signed in syncs without asking.
 - **Status.** The header shows Synced, Syncing, Offline, Sync error, or Sync off (no database configured). Click it to sync now. Sync also runs a second after a change, when you come back online or return to the tab, and every minute.
-- **Conflicts.** Last write wins by edit time. Every upload carries when the edit was made; the server keeps it as `updated_at` (never later than its own clock) and bumps `version`. A write against an old `version` gets 409, and the client keeps whichever edit is newer, its own or the server's. A tie goes to the server. An edit to a tournament that another device deleted brings it back instead of being lost.
-- **Server.** `app/api/sync/[collection]` and `app/api/sync/[collection]/[id]` (`tournaments`, `player-lists`) check the Neon Auth session first (401 without one) and only ever read or write the caller's own rows, so another user's tournament is a 404. Rows are keyed by `(id, owner_id)` because ids are made in the browser.
+- **Conflicts.** Last write wins by edit time. Every upload carries when the latest local edit was made; the server keeps it as `updated_at` (never later than its own clock) and bumps `version`. A write names the revision it replaces (`version` plus `created_at`, so a deleted and re-created row isn't mistaken for the old one) and gets 409 if the server has moved on; the client then keeps whichever edit is newer, its own or the server's. A tie goes to the server. An edit made while a download is in flight is never overwritten by it. An edit to a tournament that another device deleted brings it back instead of being lost.
+- **Deletes.** Deleting a tournament or player list while signed in deletes it from your account. A synced record that only disappears from this browser (another tab wrote over it, storage was cleared, a backup restore replaced it) is downloaded again, never deleted from your account. Open tabs pick up each other's saves.
+- **Server.** `app/api/sync/[collection]` and `app/api/sync/[collection]/[id]` (`tournaments`, `player-lists`) check the Neon Auth session first (401 without one) and only ever read or write the caller's own rows, so another user's tournament is a 404. Each request names the account it was planned for (`X-Sync-User`); the API refuses it (403) for any other session, so a sync that was running when you signed out or switched accounts can't touch the new account. Rows are keyed by `(id, owner_id)` because ids are made in the browser.
 - **No database.** The app reads `DATABASE_URL` only when a request needs it. Without it the build and tests still pass, the sync API answers 503, and signed-in users keep working locally.
 - **Signing out** leaves the synced copies in this browser's localStorage, as guest data always was.
 
@@ -62,7 +63,7 @@ bun --env-file=.env.local run db:migrate -- --check   # print the target Neon en
 bun --env-file=.env.local run db:migrate              # apply migrations
 ```
 
-`db:migrate` loads no `.env` file itself; pass one with `--env-file`. It prints only the Neon endpoint id from `DATABASE_URL` and refuses the production endpoint unless `ALLOW_PROD_MIGRATION=1` is set. `drizzle.config.ts` has no credentials, so `drizzle-kit migrate` and `push` can't skip that check.
+`db:migrate` loads no `.env` file itself; pass one with `--env-file`. It prints only the Neon endpoint id from `DATABASE_URL` and refuses the production endpoint unless `ALLOW_PROD_MIGRATION=1` is set. It reads the host the way the Postgres driver does and refuses a URL that overrides it with a `host` or `hostaddr` parameter. `drizzle.config.ts` has no credentials, so `drizzle-kit migrate` and `push` can't skip that check.
 
 ### Share links
 

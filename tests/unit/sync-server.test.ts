@@ -1,20 +1,40 @@
 import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
-import { deleteRecord, getRecord, listRecords, putRecord, validateSyncData } from '@/lib/sync/handlers';
+import { deleteRecord, getRecord, listRecords, parseRevision, putRecord, validateSyncData } from '@/lib/sync/handlers';
 import { createMemorySyncStore } from '@/lib/sync/memory-store';
-import { MAX_SYNC_BODY_BYTES } from '@/lib/sync/types';
+import { MAX_SYNC_BODY_BYTES, SYNC_USER_HEADER } from '@/lib/sync/types';
+import type { Revision } from '@/lib/sync/engine';
 import { sessionUserId } from '@/lib/auth/session-user';
 import { depsFor, playerListData, request, tournamentData } from './helpers/sync';
 
-// WCP bm-8: the sync API checks the session first (401), scopes every row to its owner
-// (another user's row is a 404), and rejects stale versions with 409
+// WCP bm-8: the sync API checks the session first (401), only accepts requests named for
+// the signed-in user (403), scopes every row to its owner (another user's row is a 404),
+// and rejects writes against a stale revision with 409
 
 const ALICE = 'user-alice';
 const BOB = 'user-bob';
 const path = (collection: string, id?: string) => `/api/sync/${collection}${id ? `/${id}` : ''}`;
 
-async function put(deps: ReturnType<typeof depsFor>, collection: string, id: string, data: unknown, baseVersion: number | null) {
-  return putRecord(deps, collection, id, request('PUT', path(collection, id), { data, baseVersion }));
+type Deps = ReturnType<typeof depsFor>;
+
+/** Requests as the client signed in as `as` sends them */
+const client = (deps: Deps, as: string | null) => ({
+  list: (collection: string) => listRecords(deps, collection, request('GET', path(collection), undefined, as)),
+  get: (collection: string, id: string) => getRecord(deps, collection, id, request('GET', path(collection, id), undefined, as)),
+  put: (collection: string, id: string, data: unknown, base: Revision | null, extra: Record<string, unknown> = {}) =>
+    putRecord(deps, collection, id, request('PUT', path(collection, id), { data, base, ...extra }, as)),
+  remove: (collection: string, id: string, base?: Revision) =>
+    deleteRecord(
+      deps,
+      collection,
+      id,
+      request('DELETE', `${path(collection, id)}${base ? `?version=${base.version}&createdAt=${base.createdAt}` : ''}`, undefined, as)
+    ),
+});
+
+async function revisionOf(response: Response): Promise<Revision> {
+  const { record } = await response.clone().json();
+  return { version: record.version, createdAt: record.createdAt };
 }
 
 describe('unauthenticated requests', () => {
@@ -22,11 +42,14 @@ describe('unauthenticated requests', () => {
     const store = createMemorySyncStore();
     await store.insert('tournaments', ALICE, { id: 't1', name: 'T', data: tournamentData('t1') });
     for (const deps of [depsFor(null, store), depsFor(null, null)]) {
-      for (const collection of ['tournaments', 'player-lists', 'no-such-collection']) {
-        expect((await listRecords(deps, collection)).status).toBe(401);
-        expect((await getRecord(deps, collection, 't1')).status).toBe(401);
-        expect((await put(deps, collection, 't1', tournamentData('t1'), null)).status).toBe(401);
-        expect((await deleteRecord(deps, collection, 't1', request('DELETE', path(collection, 't1')))).status).toBe(401);
+      for (const as of [null, ALICE]) {
+        const api = client(deps, as);
+        for (const collection of ['tournaments', 'player-lists', 'no-such-collection']) {
+          expect((await api.list(collection)).status).toBe(401);
+          expect((await api.get(collection, 't1')).status).toBe(401);
+          expect((await api.put(collection, 't1', tournamentData('t1'), null)).status).toBe(401);
+          expect((await api.remove(collection, 't1')).status).toBe(401);
+        }
       }
     }
     // Nothing was touched
@@ -34,29 +57,45 @@ describe('unauthenticated requests', () => {
   });
 
   test('401 bodies carry no data', async () => {
-    const response = await listRecords(depsFor(null, createMemorySyncStore()), 'tournaments');
+    const response = await client(depsFor(null, createMemorySyncStore()), null).list('tournaments');
     expect(await response.json()).toEqual({ error: 'unauthorized' });
     expect(response.headers.get('cache-control')).toBe('no-store');
+  });
+});
+
+describe('requests planned for another account', () => {
+  test('are refused (403) when X-Sync-User is missing or names someone else', async () => {
+    const store = createMemorySyncStore();
+    const deps = depsFor(BOB, store); // Bob is signed in now
+    for (const as of [null, ALICE]) {
+      const api = client(deps, as); // work Alice's session started, or a client that names no one
+      expect((await api.list('tournaments')).status).toBe(403);
+      expect((await api.get('tournaments', 't1')).status).toBe(403);
+      expect((await api.put('tournaments', 't1', tournamentData('t1'), null)).status).toBe(403);
+      expect((await api.remove('tournaments', 't1')).status).toBe(403);
+    }
+    expect(store.rows.size).toBe(0);
+    expect(SYNC_USER_HEADER).toBe('x-sync-user');
   });
 });
 
 describe('ownership', () => {
   test("another user's row is a 404 and is never changed", async () => {
     const store = createMemorySyncStore();
-    const alice = depsFor(ALICE, store);
-    const bob = depsFor(BOB, store);
-    expect((await put(alice, 'tournaments', 't1', tournamentData('t1', 'Alice cup'), null)).status).toBe(201);
+    const alice = client(depsFor(ALICE, store), ALICE);
+    const bob = client(depsFor(BOB, store), BOB);
+    const created = await alice.put('tournaments', 't1', tournamentData('t1', 'Alice cup'), null);
+    expect(created.status).toBe(201);
+    const aliceRevision = await revisionOf(created);
 
-    expect((await getRecord(bob, 'tournaments', 't1')).status).toBe(404);
-    expect(await (await getRecord(bob, 'tournaments', 't1')).json()).toEqual({ error: 'not-found' });
-    expect((await deleteRecord(bob, 'tournaments', 't1', request('DELETE', path('tournaments', 't1')))).status).toBe(404);
-    expect(
-      (await deleteRecord(bob, 'tournaments', 't1', request('DELETE', `${path('tournaments', 't1')}?baseVersion=1`))).status
-    ).toBe(404);
-    expect(await (await listRecords(bob, 'tournaments')).json()).toEqual({ records: [] });
+    expect((await bob.get('tournaments', 't1')).status).toBe(404);
+    expect(await (await bob.get('tournaments', 't1')).json()).toEqual({ error: 'not-found' });
+    expect((await bob.remove('tournaments', 't1')).status).toBe(404);
+    expect((await bob.remove('tournaments', 't1', aliceRevision)).status).toBe(404);
+    expect(await (await bob.list('tournaments')).json()).toEqual({ records: [] });
 
     // The same id written by Bob is Bob's own row; Alice's row is untouched
-    const bobPut = await put(bob, 'tournaments', 't1', tournamentData('t1', 'Bob cup'), 1);
+    const bobPut = await bob.put('tournaments', 't1', tournamentData('t1', 'Bob cup'), aliceRevision);
     expect(bobPut.status).toBe(201);
     const aliceRow = await store.get('tournaments', ALICE, 't1');
     expect(aliceRow?.name).toBe('Alice cup');
@@ -66,105 +105,138 @@ describe('ownership', () => {
 
   test('a missing row and a foreign row give the same response', async () => {
     const store = createMemorySyncStore();
-    await put(depsFor(ALICE, store), 'player-lists', 'l1', playerListData('l1'), null);
-    const bob = depsFor(BOB, store);
-    const foreign = await getRecord(bob, 'player-lists', 'l1');
-    const missing = await getRecord(bob, 'player-lists', 'l2');
+    await client(depsFor(ALICE, store), ALICE).put('player-lists', 'l1', playerListData('l1'), null);
+    const bob = client(depsFor(BOB, store), BOB);
+    const foreign = await bob.get('player-lists', 'l1');
+    const missing = await bob.get('player-lists', 'l2');
     expect(foreign.status).toBe(missing.status);
     expect(await foreign.json()).toEqual(await missing.json());
   });
 });
 
 describe('records', () => {
-  test('create, read, list, update and delete with versions', async () => {
+  test('create, read, list, update and delete with revisions', async () => {
     const store = createMemorySyncStore();
-    const alice = depsFor(ALICE, store);
+    const alice = client(depsFor(ALICE, store), ALICE);
 
-    const created = await put(alice, 'tournaments', 't1', tournamentData('t1', 'Spring'), null);
+    const created = await alice.put('tournaments', 't1', tournamentData('t1', 'Spring'), null);
     expect(created.status).toBe(201);
-    expect((await created.json()).record).toMatchObject({ id: 't1', name: 'Spring', version: 1 });
+    expect((await created.clone().json()).record).toMatchObject({ id: 't1', name: 'Spring', version: 1 });
+    const v1 = await revisionOf(created);
 
-    const listed = await (await listRecords(alice, 'tournaments')).json();
+    const listed = await (await alice.list('tournaments')).json();
     expect(listed.records).toHaveLength(1);
-    expect(listed.records[0]).toMatchObject({ id: 't1', name: 'Spring', version: 1 });
+    expect(listed.records[0]).toMatchObject({ id: 't1', name: 'Spring', version: 1, createdAt: v1.createdAt });
     expect(listed.records[0].data).toBeUndefined();
 
-    const updated = await put(alice, 'tournaments', 't1', tournamentData('t1', 'Spring finals'), 1);
+    const updated = await alice.put('tournaments', 't1', tournamentData('t1', 'Spring finals'), v1);
     expect(updated.status).toBe(200);
-    expect((await updated.json()).record).toMatchObject({ name: 'Spring finals', version: 2 });
+    expect((await updated.clone().json()).record).toMatchObject({ name: 'Spring finals', version: 2 });
+    const v2 = await revisionOf(updated);
+    expect(v2.createdAt).toBe(v1.createdAt);
 
-    const read = await (await getRecord(alice, 'tournaments', 't1')).json();
+    const read = await (await alice.get('tournaments', 't1')).json();
     expect(read.record.data).toEqual(tournamentData('t1', 'Spring finals'));
 
-    expect((await deleteRecord(alice, 'tournaments', 't1', request('DELETE', `${path('tournaments', 't1')}?baseVersion=2`))).status).toBe(204);
-    expect((await getRecord(alice, 'tournaments', 't1')).status).toBe(404);
+    expect((await alice.remove('tournaments', 't1', v2)).status).toBe(204);
+    expect((await alice.get('tournaments', 't1')).status).toBe(404);
   });
 
-  test('a stale version gets 409 with the current record', async () => {
+  test('a stale revision gets 409 with the current record', async () => {
     const store = createMemorySyncStore();
-    const alice = depsFor(ALICE, store);
-    await put(alice, 'tournaments', 't1', tournamentData('t1', 'v1'), null);
-    await put(alice, 'tournaments', 't1', tournamentData('t1', 'v2'), 1);
+    const alice = client(depsFor(ALICE, store), ALICE);
+    const v1 = await revisionOf(await alice.put('tournaments', 't1', tournamentData('t1', 'v1'), null));
+    await alice.put('tournaments', 't1', tournamentData('t1', 'v2'), v1);
 
-    const stale = await put(alice, 'tournaments', 't1', tournamentData('t1', 'stale'), 1);
+    const stale = await alice.put('tournaments', 't1', tournamentData('t1', 'stale'), v1);
     expect(stale.status).toBe(409);
     const body = await stale.json();
     expect(body.error).toBe('version-conflict');
     expect(body.record).toMatchObject({ name: 'v2', version: 2 });
 
     // Creating an id that exists is also a conflict
-    expect((await put(alice, 'tournaments', 't1', tournamentData('t1'), null)).status).toBe(409);
+    expect((await alice.put('tournaments', 't1', tournamentData('t1'), null)).status).toBe(409);
 
-    const staleDelete = await deleteRecord(alice, 'tournaments', 't1', request('DELETE', `${path('tournaments', 't1')}?baseVersion=1`));
+    const staleDelete = await alice.remove('tournaments', 't1', v1);
     expect(staleDelete.status).toBe(409);
     expect((await staleDelete.json()).record.version).toBe(2);
     expect((await store.get('tournaments', ALICE, 't1'))?.name).toBe('v2');
   });
 
+  test('a re-created row is a different revision even at version 1', async () => {
+    let clock = Date.parse('2026-11-29T10:00:00.000Z');
+    const store = createMemorySyncStore(() => new Date(clock));
+    const alice = client(depsFor(ALICE, store), ALICE);
+    const original = await revisionOf(await alice.put('tournaments', 't1', tournamentData('t1', 'original'), null));
+    await alice.remove('tournaments', 't1', original);
+    clock += 1000;
+    const recreated = await revisionOf(await alice.put('tournaments', 't1', tournamentData('t1', 'replacement'), null));
+    expect(recreated.version).toBe(original.version);
+    expect(recreated.createdAt).not.toBe(original.createdAt);
+
+    // A writer still holding the original revision can't overwrite or delete the replacement
+    const put = await alice.put('tournaments', 't1', tournamentData('t1', 'stale writer'), original);
+    expect(put.status).toBe(409);
+    expect((await put.json()).record.createdAt).toBe(recreated.createdAt);
+    expect((await alice.remove('tournaments', 't1', original)).status).toBe(409);
+    expect((await store.get('tournaments', ALICE, 't1'))?.name).toBe('replacement');
+  });
+
   test('an update to a row deleted elsewhere re-creates it', async () => {
     const store = createMemorySyncStore();
-    const alice = depsFor(ALICE, store);
-    await put(alice, 'tournaments', 't1', tournamentData('t1'), null);
-    await deleteRecord(alice, 'tournaments', 't1', request('DELETE', path('tournaments', 't1')));
-    const recreated = await put(alice, 'tournaments', 't1', tournamentData('t1', 'kept edit'), 1);
+    const alice = client(depsFor(ALICE, store), ALICE);
+    const v1 = await revisionOf(await alice.put('tournaments', 't1', tournamentData('t1'), null));
+    await alice.remove('tournaments', 't1');
+    const recreated = await alice.put('tournaments', 't1', tournamentData('t1', 'kept edit'), v1);
     expect(recreated.status).toBe(201);
     expect((await recreated.json()).record).toMatchObject({ name: 'kept edit', version: 1 });
   });
 
   test('rejects bad input', async () => {
     const store = createMemorySyncStore();
-    const alice = depsFor(ALICE, store);
+    const deps = depsFor(ALICE, store);
+    const alice = client(deps, ALICE);
     // Unknown collection, malformed id
-    expect((await listRecords(alice, 'users')).status).toBe(404);
-    expect((await getRecord(alice, 'tournaments', 'bad id!')).status).toBe(404);
+    expect((await alice.list('users')).status).toBe(404);
+    expect((await alice.get('tournaments', 'bad id!')).status).toBe(404);
     // Body problems
     const raw = (body: string) =>
-      putRecord(alice, 'tournaments', 't1', new Request('http://localhost/api/sync/tournaments/t1', { method: 'PUT', body }));
+      putRecord(
+        deps,
+        'tournaments',
+        't1',
+        new Request('http://localhost/api/sync/tournaments/t1', { method: 'PUT', body, headers: { [SYNC_USER_HEADER]: ALICE } })
+      );
     expect((await raw('not json')).status).toBe(400);
     expect((await raw('[]')).status).toBe(400);
-    expect((await put(alice, 'tournaments', 't1', tournamentData('t1'), 0)).status).toBe(400);
-    expect((await put(alice, 'tournaments', 't1', tournamentData('t1'), 1.5)).status).toBe(400);
     expect((await raw(JSON.stringify({ data: tournamentData('t1') }))).status).toBe(400);
+    expect((await alice.put('tournaments', 't1', tournamentData('t1'), { version: 0, createdAt: '2026-01-01T00:00:00Z' })).status).toBe(400);
+    expect((await alice.put('tournaments', 't1', tournamentData('t1'), { version: 1.5, createdAt: '2026-01-01T00:00:00Z' })).status).toBe(400);
+    expect((await alice.put('tournaments', 't1', tournamentData('t1'), { version: 1, createdAt: 'yesterday' })).status).toBe(400);
+    expect((await alice.put('tournaments', 't1', tournamentData('t1'), null, { editedAt: 'soon' })).status).toBe(400);
+    expect((await deleteRecord(deps, 'tournaments', 't1', request('DELETE', `${path('tournaments', 't1')}?version=1`, undefined, ALICE))).status).toBe(400);
     // Data that isn't a valid record, or whose id doesn't match the URL
-    expect((await put(alice, 'tournaments', 't1', { id: 't1' }, null)).status).toBe(400);
-    expect((await put(alice, 'tournaments', 't1', tournamentData('t2'), null)).status).toBe(400);
-    expect((await put(alice, 'player-lists', 't1', tournamentData('t1'), null)).status).toBe(400);
+    expect((await alice.put('tournaments', 't1', { id: 't1' }, null)).status).toBe(400);
+    expect((await alice.put('tournaments', 't1', tournamentData('t2'), null)).status).toBe(400);
+    expect((await alice.put('player-lists', 't1', tournamentData('t1'), null)).status).toBe(400);
     // Too large
     const big = tournamentData('t1', 'x'.repeat(MAX_SYNC_BODY_BYTES));
-    expect((await put(alice, 'tournaments', 't1', big, null)).status).toBe(413);
+    expect((await alice.put('tournaments', 't1', big, null)).status).toBe(413);
     expect(store.rows.size).toBe(0);
   });
 
   test('without a database the API answers 503 to signed-in users', async () => {
-    const response = await listRecords(depsFor(ALICE, null), 'tournaments');
+    const response = await client(depsFor(ALICE, null), ALICE).list('tournaments');
     expect(response.status).toBe(503);
     expect(await response.json()).toEqual({ error: 'sync-unavailable' });
   });
 
-  test('validateSyncData keeps a bounded name', () => {
+  test('validateSyncData keeps a bounded name; parseRevision normalises createdAt', () => {
     expect(validateSyncData('tournaments', 't1', tournamentData('t1', 'n'.repeat(500)))).toHaveLength(200);
     expect(validateSyncData('player-lists', 'l1', playerListData('l1', 'Friday'))).toBe('Friday');
     expect(validateSyncData('player-lists', 'l1', playerListData('l2'))).toBeNull();
+    expect(parseRevision('3', '2026-11-29T10:00:00Z')).toEqual({ version: 3, createdAt: '2026-11-29T10:00:00.000Z' });
+    expect(parseRevision(null, '2026-11-29T10:00:00Z')).toBeNull();
   });
 });
 
@@ -180,11 +252,12 @@ describe('session user id', () => {
 });
 
 describe('route files', () => {
-  test('are dynamic and use the session-checked handlers', () => {
+  test('are dynamic and use the session-checked handlers with the request', () => {
     for (const file of ['app/api/sync/[collection]/route.ts', 'app/api/sync/[collection]/[id]/route.ts']) {
       const source = readFileSync(file, 'utf8');
       expect(source).toContain("export const dynamic = 'force-dynamic'");
       expect(source).toContain('serverSyncDeps');
+      expect(source).not.toContain('_request');
     }
   });
 });

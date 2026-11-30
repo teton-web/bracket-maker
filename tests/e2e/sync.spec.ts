@@ -54,8 +54,27 @@ test.describe('Sync API without a session', () => {
       expect(await list.json()).toEqual({ error: 'unauthorized' });
     }
     expect((await request.get('/api/sync/tournaments/some-id')).status()).toBe(401);
-    expect((await request.put('/api/sync/tournaments/some-id', { data: { data: {}, baseVersion: null } })).status()).toBe(401);
+    expect((await request.put('/api/sync/tournaments/some-id', { data: { data: {}, base: null } })).status()).toBe(401);
     expect((await request.delete('/api/sync/player-lists/some-id')).status()).toBe(401);
+  });
+});
+
+test.describe('Two tabs', () => {
+  test('a tab picks up tournaments another tab saved instead of writing over them (Codex BM-8 review)', async ({ page, context }) => {
+    await resetApp(page);
+    const other = await context.newPage();
+    await other.goto('/');
+    await createTournament(page, { name: 'From Tab One', format: 'Single Elimination', players: ['Ann', 'Bob', 'Cid', 'Dee'] });
+    // The other tab sees it without reloading...
+    await expect(other.getByRole('heading', { name: 'From Tab One' })).toBeVisible();
+    // ...so a tournament saved there keeps both
+    await createTournament(other, { name: 'From Tab Two', format: 'Single Elimination', players: ['Eve', 'Fay', 'Gus', 'Hal'] });
+    const names = await page.evaluate(
+      (key) => (JSON.parse(localStorage.getItem(key) ?? '[]') as { name: string }[]).map((t) => t.name).sort(),
+      STORAGE_KEYS.TOURNAMENTS
+    );
+    expect(names).toEqual(['From Tab One', 'From Tab Two']);
+    await other.close();
   });
 });
 
@@ -134,6 +153,39 @@ test.describe('Signed in (mocked session)', () => {
     await expect.poll(() => api.records.has(`tournaments/${id}`)).toBe(true);
     expect(api.records.has('tournaments/guest-tournament-1')).toBe(false);
     await expect(syncStatus(page)).toHaveAttribute('data-status', 'synced');
+  });
+
+  test('a tournament created while signed in still uploads after a reload (Codex BM-8 review)', async ({ page }) => {
+    // The sync API is unreachable when the tournament is made, so it can't upload yet
+    await page.route('**/api/sync/**', (route) => route.abort());
+    await page.reload();
+    await expect(syncStatus(page)).toHaveAttribute('data-status', /offline|error/);
+    const id = await createTournament(page, { name: 'Made Offline', format: 'Single Elimination', players: ['Ann', 'Bob', 'Cid', 'Dee'] });
+    await page.unroute('**/api/sync/**');
+
+    // After a reload it is uploaded without asking; only the older guest data is offered for import
+    const api = await mockSyncApi(page);
+    await page.reload();
+    await expect.poll(() => api.records.has(`tournaments/${id}`)).toBe(true);
+    const prompt = page.getByTestId('import-prompt');
+    await expect(prompt).toContainText('1 tournament and 1 player list');
+    await prompt.getByRole('button', { name: 'Keep on this device' }).click();
+    expect(api.records.has('tournaments/guest-tournament-1')).toBe(false);
+  });
+
+  test('deleting a synced tournament deletes it from the account', async ({ page }) => {
+    const api = await mockSyncApi(page);
+    await page.reload();
+    await page.getByTestId('import-prompt').getByRole('button', { name: 'Keep on this device' }).click();
+    const id = await createTournament(page, { name: 'Short Lived', format: 'Single Elimination', players: ['Ann', 'Bob', 'Cid', 'Dee'] });
+    await expect.poll(() => api.records.has(`tournaments/${id}`)).toBe(true);
+    await expect(syncStatus(page)).toHaveAttribute('data-status', 'synced');
+
+    await page.getByRole('button', { name: 'Delete Tournament' }).first().click();
+    await page.getByRole('button', { name: 'Delete Tournament' }).last().click();
+    await page.waitForURL('/');
+    await expect.poll(() => api.records.has(`tournaments/${id}`)).toBe(false);
+    expect(api.writes).toContain(`delete tournaments/${id}`);
   });
 
   test('shows Sync off when the server has no database', async ({ page }) => {

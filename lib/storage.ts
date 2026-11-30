@@ -12,24 +12,29 @@ export const SYNCED_DATA_APPLIED_EVENT = 'bracket-maker:synced-data-applied';
 
 export interface StoredDataEventDetail {
   collection: StoredCollection;
+  /** Ids the user deleted. Sync deletes server copies only for these, never for records that just went missing. */
+  deleted?: string[];
 }
 
 export function announceDataChange(
   event: typeof LOCAL_DATA_CHANGED_EVENT | typeof SYNCED_DATA_APPLIED_EVENT,
-  collection: StoredCollection
+  collection: StoredCollection,
+  deleted?: string[]
 ): void {
   if (typeof window === 'undefined') return;
-  window.dispatchEvent(new CustomEvent<StoredDataEventDetail>(event, { detail: { collection } }));
+  const detail: StoredDataEventDetail = deleted ? { collection, deleted } : { collection };
+  window.dispatchEvent(new CustomEvent<StoredDataEventDetail>(event, { detail }));
 }
 
 /** Call `listener` when `event` fires for `collection`. Returns the unsubscribe function. */
 export function onDataChange(
   event: typeof LOCAL_DATA_CHANGED_EVENT | typeof SYNCED_DATA_APPLIED_EVENT,
   collection: StoredCollection,
-  listener: () => void
+  listener: (detail: StoredDataEventDetail) => void
 ): () => void {
   const handler = (e: Event) => {
-    if ((e as CustomEvent<StoredDataEventDetail>).detail?.collection === collection) listener();
+    const detail = (e as CustomEvent<StoredDataEventDetail>).detail;
+    if (detail?.collection === collection) listener(detail);
   };
   window.addEventListener(event, handler);
   return () => window.removeEventListener(event, handler);
@@ -134,5 +139,5 @@ export function deletePlayerList(id: string): void {
   const playerLists = loadPlayerLists();
   const filtered = playerLists.filter((l) => l.id !== id);
   savePlayerLists(filtered);
-  announceDataChange(LOCAL_DATA_CHANGED_EVENT, 'player-lists');
+  announceDataChange(LOCAL_DATA_CHANGED_EVENT, 'player-lists', [id]);
 }

@@ -1,18 +1,26 @@
 /**
  * Client sync rules (BM-8), pure so they can be unit-tested.
  *
- * Each collection keeps, per user, the version and content hash last agreed with the
- * server for every synced record (`tracked`), when a local edit or delete of a synced
- * record was first seen (`changedAt`), and the ids the user chose to keep local-only.
+ * Each collection keeps, per user:
+ * - `tracked`: the server revision (version + createdAt) and content hash last agreed with
+ *   the server for every synced record. createdAt tells a re-created row (version 1 again)
+ *   from the row this browser knew.
+ * - `changes`: the latest local edit (time + content hash) or explicit delete (hash null)
+ *   of a synced record that the server doesn't have yet.
+ * - `localOnly`: ids the user chose to keep on this device.
+ * - `pending`: records created while signed in that haven't uploaded yet.
  *
  * Conflict rule: last write wins, by edit time. Every upload carries when the edit was
  * made, and the server stores it as `updatedAt` (capped at its own clock). When the
- * server copy has moved past the version this browser last saw (planned here from the
- * list, or a 409 from a stale write), the client compares its local change time
- * (`changedAt`) with the server copy's `updatedAt`: the later edit wins and is written
- * to the other side; a tie or an unknown local time goes to the server copy. A local
- * edit to a record that was deleted on another device re-creates it rather than being
- * dropped.
+ * server copy has moved past the revision this browser last saw (planned here from the
+ * list, or a 409 from a stale write), the client compares the time of its latest local
+ * change with the server copy's `updatedAt`: the later one wins and is written to the
+ * other side; a tie or an unknown local time goes to the server copy. A local edit to a
+ * record that was deleted on another device re-creates it rather than being dropped.
+ *
+ * Deletes only reach the server when the user deleted the record here (the app records
+ * it). A synced record that is simply missing from localStorage (another tab wrote an
+ * older list, storage was cleared, a backup replaced it) is downloaded again.
  */
 import { hashRecord } from '@/lib/sync/hash';
 import type { SyncSummary } from '@/lib/sync/types';
@@ -23,19 +31,40 @@ export interface LocalItem {
   data: unknown;
 }
 
-export interface TrackedItem {
+/** Identifies one server row: its version, and createdAt to tell a re-created row apart. */
+export interface Revision {
   version: number;
+  createdAt: string;
+}
+
+export interface TrackedItem extends Revision {
   hash: string;
+}
+
+export interface LocalChange {
+  /** When the change was made (ms since epoch) */
+  at: number;
+  /** Hash of the edited content, or null for a delete made here */
+  hash: string | null;
 }
 
 export interface CollectionSyncState {
   tracked: Record<string, TrackedItem>;
-  changedAt: Record<string, number>;
+  changes: Record<string, LocalChange>;
   localOnly: string[];
+  pending: string[];
 }
 
 export function emptyCollectionState(): CollectionSyncState {
-  return { tracked: {}, changedAt: {}, localOnly: [] };
+  return { tracked: {}, changes: {}, localOnly: [], pending: [] };
+}
+
+export function revisionOf(record: Revision): Revision {
+  return { version: record.version, createdAt: record.createdAt };
+}
+
+export function sameRevision(a: Revision, b: Revision): boolean {
+  return a.version === b.version && a.createdAt === b.createdAt;
 }
 
 export type ConflictWinner = 'local' | 'remote';
@@ -49,25 +78,73 @@ export function lastWriteWins(localChangedAt: number | undefined, remoteUpdatedA
 }
 
 /**
- * Record when local edits and deletes of synced records were first seen. An entry is
- * kept until the record is back in step with the server, so the time is the earliest
- * unsynced change.
+ * Note local edits of synced records. A change keeps its time while the content stays
+ * the same and moves to `now` when the content changes again, so it is always the time
+ * of the latest unsynced edit. Recorded deletes are kept while the record stays gone.
  */
 export function noteLocalChanges(state: CollectionSyncState, local: LocalItem[], now: number): CollectionSyncState {
-  const hashes = new Map(local.map((item) => [item.id, hashRecord(item.data)]));
-  const changedAt: Record<string, number> = {};
+  const items = new Map(local.map((item) => [item.id, item]));
+  const changes: Record<string, LocalChange> = {};
   for (const [id, tracked] of Object.entries(state.tracked)) {
-    const hash = hashes.get(id);
+    const previous = state.changes[id];
+    const item = items.get(id);
+    if (!item) {
+      if (previous?.hash === null) changes[id] = previous;
+      continue;
+    }
+    const hash = hashRecord(item.data);
     if (hash === tracked.hash) continue;
-    changedAt[id] = state.changedAt[id] ?? now;
+    changes[id] = previous && previous.hash === hash ? previous : { at: now, hash };
   }
-  return { ...state, changedAt };
+  const pending = state.pending.filter((id) => items.has(id) && !state.tracked[id]);
+  return { ...state, changes, pending };
+}
+
+/**
+ * Record deletes the user made here, so the next pass deletes the server copies. Covers
+ * pending creates too: one may be uploading right now and be tracked when the pass ends.
+ */
+export function noteLocalDeletes(state: CollectionSyncState, ids: string[], now: number): CollectionSyncState {
+  const changes = { ...state.changes };
+  for (const id of ids) if (state.tracked[id] || state.pending.includes(id)) changes[id] = { at: now, hash: null };
+  const removed = new Set(ids);
+  return { ...state, changes, pending: state.pending.filter((id) => !removed.has(id)) };
+}
+
+/** Remember records created while signed in, so they upload even after a reload. */
+export function notePendingCreates(state: CollectionSyncState, ids: string[]): CollectionSyncState {
+  const add = ids.filter((id) => !state.tracked[id] && !state.pending.includes(id));
+  return add.length > 0 ? { ...state, pending: [...state.pending, ...add] } : state;
+}
+
+/**
+ * Combine a finished pass's state with notes taken while it ran. `before` is the state
+ * the pass started from and `during` the provider's state now (with edits, deletes,
+ * creates and Keep-on-this-device choices made meanwhile); notes that are new since
+ * `before` are kept on top of `result`.
+ */
+export function mergeConcurrentNotes(
+  result: CollectionSyncState,
+  before: CollectionSyncState,
+  during: CollectionSyncState
+): CollectionSyncState {
+  const changes = { ...result.changes };
+  for (const [id, change] of Object.entries(during.changes)) {
+    if (before.changes[id] === change || !result.tracked[id]) continue;
+    const current = changes[id];
+    if (!current || change.at >= current.at) changes[id] = change;
+  }
+  const pending = [...result.pending];
+  for (const id of during.pending) {
+    if (!before.pending.includes(id) && !result.tracked[id] && !pending.includes(id)) pending.push(id);
+  }
+  return { ...result, changes, pending, localOnly: during.localOnly };
 }
 
 export type SyncAction =
-  | { kind: 'push'; id: string; baseVersion: number | null }
+  | { kind: 'push'; id: string; base: Revision | null }
   | { kind: 'pull'; id: string }
-  | { kind: 'delete-remote'; id: string; baseVersion: number }
+  | { kind: 'delete-remote'; id: string; base: Revision }
   | { kind: 'delete-local'; id: string }
   | { kind: 'forget'; id: string };
 
@@ -92,22 +169,26 @@ export function planSync({ local, state, remote, shouldUpload }: PlanInput): Syn
     const item = localById.get(id);
 
     if (tracked) {
-      const dirty = !item || hashRecord(item.data) !== tracked.hash;
+      const change = state.changes[id];
+      const deletedHere = !item && change?.hash === null;
+      const edited = item !== undefined && hashRecord(item.data) !== tracked.hash;
       if (server) {
-        if (server.version === tracked.version) {
-          // Server unchanged since the last sync: send whatever changed here
-          if (!item) actions.push({ kind: 'delete-remote', id, baseVersion: server.version });
-          else if (dirty) actions.push({ kind: 'push', id, baseVersion: server.version });
-        } else if (!dirty || lastWriteWins(state.changedAt[id], server.updatedAt) === 'remote') {
+        const base = revisionOf(server);
+        if (sameRevision(server, tracked)) {
+          // Server unchanged since the last sync: send what changed here
+          if (deletedHere) actions.push({ kind: 'delete-remote', id, base });
+          else if (!item) actions.push({ kind: 'pull', id }); // missing without a delete: restore it
+          else if (edited) actions.push({ kind: 'push', id, base });
+        } else if (!(edited || deletedHere) || lastWriteWins(change?.at, server.updatedAt) === 'remote') {
           actions.push({ kind: 'pull', id });
         } else if (item) {
-          actions.push({ kind: 'push', id, baseVersion: server.version });
+          actions.push({ kind: 'push', id, base });
         } else {
-          actions.push({ kind: 'delete-remote', id, baseVersion: server.version });
+          actions.push({ kind: 'delete-remote', id, base });
         }
-      } else if (item && dirty) {
+      } else if (edited) {
         // Deleted on another device but edited here: keep the edit
-        actions.push({ kind: 'push', id, baseVersion: null });
+        actions.push({ kind: 'push', id, base: null });
       } else if (item) {
         actions.push({ kind: 'delete-local', id });
       } else {
@@ -117,7 +198,7 @@ export function planSync({ local, state, remote, shouldUpload }: PlanInput): Syn
       // New on the server. A local-only record with the same id is left alone.
       if (!(item && localOnly.has(id))) actions.push({ kind: 'pull', id });
     } else if (item && !localOnly.has(id) && shouldUpload(id)) {
-      actions.push({ kind: 'push', id, baseVersion: null });
+      actions.push({ kind: 'push', id, base: null });
     }
   }
   return actions;
@@ -129,8 +210,6 @@ export function importCandidates(
   state: CollectionSyncState,
   exclude: ReadonlySet<string>
 ): string[] {
-  const localOnly = new Set(state.localOnly);
-  return local
-    .map((item) => item.id)
-    .filter((id) => !state.tracked[id] && !localOnly.has(id) && !exclude.has(id));
+  const skip = new Set([...state.localOnly, ...state.pending]);
+  return local.map((item) => item.id).filter((id) => !state.tracked[id] && !skip.has(id) && !exclude.has(id));
 }

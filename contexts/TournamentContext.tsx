@@ -156,10 +156,10 @@ export function TournamentProvider({
     setRawTournaments([...serializeTournaments(updated), ...invalidEntriesRef.current]);
   }, [setRawTournaments]);
 
-  // Update localStorage when the user changes tournaments
-  const updateTournamentsStorage = useCallback((updated: Tournament[]) => {
+  // Update localStorage when the user changes tournaments; `deleted` names ids the user removed
+  const updateTournamentsStorage = useCallback((updated: Tournament[], deleted?: string[]) => {
     writeTournaments(updated);
-    announceDataChange(LOCAL_DATA_CHANGED_EVENT, 'tournaments');
+    announceDataChange(LOCAL_DATA_CHANGED_EVENT, 'tournaments', deleted);
   }, [writeTournaments]);
 
   const applySyncedTournaments = useCallback(
@@ -268,7 +268,7 @@ export function TournamentProvider({
 
   const deleteTournament = (id: string) => {
     const updated = tournamentsRef.current.filter((t) => t.id !== id);
-    updateTournamentsStorage(updated);
+    updateTournamentsStorage(updated, [id]);
     if (currentTournament?.id === id) {
       setCurrentTournamentState(null);
     }

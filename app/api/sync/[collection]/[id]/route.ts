@@ -7,9 +7,9 @@ export const dynamic = 'force-dynamic';
 
 type Context = RouteContext<'/api/sync/[collection]/[id]'>;
 
-export async function GET(_request: NextRequest, context: Context) {
+export async function GET(request: NextRequest, context: Context) {
   const { collection, id } = await context.params;
-  return getRecord(serverSyncDeps, collection, id);
+  return getRecord(serverSyncDeps, collection, id, request);
 }
 
 export async function PUT(request: NextRequest, context: Context) {

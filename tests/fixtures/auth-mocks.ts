@@ -49,6 +49,10 @@ export async function mockSyncApi(page: Page, options: { status?: number } = {})
   await page.route('**/api/sync/**', async (route: Route) => {
     if (options.status) return route.fulfill({ status: options.status, json: { error: 'mocked' } });
     const request = route.request();
+    // Like the real API: requests must name the signed-in account
+    if (request.headers()['x-sync-user'] !== E2E_USER.id) {
+      return route.fulfill({ status: 403, json: { error: 'user-mismatch' } });
+    }
     const [, , , collection, id] = new URL(request.url()).pathname.split('/');
     const key = `${collection}/${id}`;
     if (!id) {
@@ -62,9 +66,12 @@ export async function mockSyncApi(page: Page, options: { status?: number } = {})
       return record ? route.fulfill({ json: { record } }) : route.fulfill({ status: 404, json: { error: 'not-found' } });
     }
     if (request.method() === 'PUT') {
-      const body = request.postDataJSON() as { data: { name: string }; baseVersion: number | null };
+      const body = request.postDataJSON() as {
+        data: { name: string };
+        base: { version: number; createdAt: string } | null;
+      };
       const existing = records.get(key);
-      if (existing && existing.version !== body.baseVersion) {
+      if (existing && (existing.version !== body.base?.version || existing.createdAt !== body.base?.createdAt)) {
         return route.fulfill({ status: 409, json: { error: 'version-conflict', record: existing } });
       }
       const now = new Date().toISOString();
