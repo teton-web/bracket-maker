@@ -1,5 +1,6 @@
 import {
   lastWriteWins,
+  mergeConcurrentNotes,
   noteLocalChanges,
   planSync,
   revisionOf,
@@ -59,6 +60,11 @@ export interface SyncCollectionInput {
   api: SyncApi;
   local: LocalCollection;
   state: CollectionSyncState;
+  /**
+   * The stored bookkeeping now, with the notes any tab took since `state` was read. Read
+   * again once the list returns, so planning sees edits made while it was in flight.
+   */
+  readNotes?(): CollectionSyncState;
   now(): number;
   shouldUpload(id: string): boolean;
   /** False once the user signed out or switched accounts: stop before the next request or write */
@@ -75,6 +81,13 @@ export async function syncCollection(input: SyncCollectionInput): Promise<{ stat
   const listed = await api.list(collection);
   if (!active()) return { state, outcome: 'cancelled' };
   if (!listed.ok) return { state, outcome: outcomeForStatus(listed.status) };
+
+  // Plan with the change notes as they are now, not as they were before the list: an edit
+  // made meanwhile would otherwise have no time (or an older edit's) and lose to a newer
+  // server copy, whose download would then overwrite it
+  const noted = input.readNotes?.();
+  if (noted) state = mergeConcurrentNotes(state, input.state, noted);
+  state = noteLocalChanges(state, local.read(), now());
 
   const findLocal = (id: string) => local.read().find((item) => item.id === id);
   /** Hash of the local copy right now, null when there is none */

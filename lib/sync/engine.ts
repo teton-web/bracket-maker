@@ -85,7 +85,9 @@ export function lastWriteWins(localChangedAt: number | undefined, remoteUpdatedA
 /**
  * Note local edits of synced records. A change keeps its time while the content stays
  * the same and moves to `now` when the content changes again, so it is always the time
- * of the latest unsynced edit. Recorded deletes are kept while the record stays gone.
+ * of the latest unsynced edit. Recorded deletes are kept while the record stays gone,
+ * including the delete of a pending record not tracked yet: its first upload may be in
+ * flight, and the pass that tracks it then deletes it (see `mergeConcurrentNotes`).
  */
 export function noteLocalChanges(state: CollectionSyncState, local: LocalItem[], now: number): CollectionSyncState {
   const items = new Map(local.map((item) => [item.id, item]));
@@ -104,6 +106,9 @@ export function noteLocalChanges(state: CollectionSyncState, local: LocalItem[],
     else if (previous && previous.hash === '') changes[id] = { at: previous.at, hash };
     else changes[id] = { at: now, hash };
   }
+  for (const [id, change] of Object.entries(state.changes)) {
+    if (!state.tracked[id] && change.hash === null && !items.has(id)) changes[id] = change;
+  }
   const pending = state.pending.filter((id) => items.has(id) && !state.tracked[id]);
   return { ...state, changes, pending };
 }
@@ -111,6 +116,7 @@ export function noteLocalChanges(state: CollectionSyncState, local: LocalItem[],
 /**
  * Record deletes the user made here, so the next pass deletes the server copies. Covers
  * pending creates too: one may be uploading right now and be tracked when the pass ends.
+ * Call it before `noteLocalChanges`, which drops pending ids that are gone.
  */
 export function noteLocalDeletes(state: CollectionSyncState, ids: string[], now: number): CollectionSyncState {
   const changes = { ...state.changes };
@@ -129,17 +135,22 @@ export function notePendingCreates(state: CollectionSyncState, ids: string[]): C
  * Combine a finished pass's state with notes taken while it ran. `before` is the state
  * the pass started from and `during` the stored state now (with edits, deletes, creates
  * and Keep-on-this-device choices any tab made meanwhile); notes that are new since
- * `before` are kept on top of `result`.
+ * `before` are kept on top of `result`. Notes are only kept for tracked records (a
+ * delete of a record that never uploaded is done), and not for content the server copy
+ * already has.
  */
 export function mergeConcurrentNotes(
   result: CollectionSyncState,
   before: CollectionSyncState,
   during: CollectionSyncState
 ): CollectionSyncState {
-  const changes = { ...result.changes };
+  const changes: Record<string, LocalChange> = {};
+  for (const [id, change] of Object.entries(result.changes)) if (result.tracked[id]) changes[id] = change;
   for (const [id, change] of Object.entries(during.changes)) {
     const old = before.changes[id];
-    if ((old && old.at === change.at && old.hash === change.hash) || !result.tracked[id]) continue;
+    const tracked = result.tracked[id];
+    if (!tracked || (old && old.at === change.at && old.hash === change.hash)) continue;
+    if (change.hash === tracked.hash) continue;
     const current = changes[id];
     if (!current || change.at >= current.at) changes[id] = change;
   }

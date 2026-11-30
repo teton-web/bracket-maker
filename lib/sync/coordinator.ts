@@ -100,8 +100,12 @@ export function recordLocalChange(deps: SyncSessionDeps, collection: SyncCollect
   update(deps, (meta) => {
     const now = deps.now();
     const items = deps.locals[collection].read();
-    let state = noteLocalChanges(meta.collections[collection], items, now);
+    // Deletes first, while a deleted pending record is still listed as pending: its first
+    // upload may be in flight, and without the note the pass that tracks it would leave it
+    // to be downloaded again (noteLocalChanges drops pending ids that are gone)
+    let state = meta.collections[collection];
     if (deleted.length > 0) state = noteLocalDeletes(state, deleted, now);
+    state = noteLocalChanges(state, items, now);
     const created = items
       .map((item) => item.id)
       .filter((id) => !deps.baseline[collection].has(id) && !state.tracked[id] && !state.localOnly.includes(id));
@@ -130,6 +134,7 @@ export async function runSyncPass(deps: SyncSessionDeps): Promise<SyncOutcome> {
         api: deps.api,
         local: deps.locals[collection],
         state: before,
+        readNotes: () => load(deps).collections[collection],
         now: deps.now,
         isActive: deps.isActive,
         shouldUpload: (id) => {

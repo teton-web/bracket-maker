@@ -56,18 +56,22 @@ export function PlayerListManager() {
     setIsEditing(false);
   };
 
+  const loadEditor = (list: PlayerList) => {
+    setListName(list.name);
+    setPlayers(
+      list.players.map((p, idx) => ({
+        id: uuidv4(),
+        name: p.name,
+        seed: idx + 1,
+      }))
+    );
+  };
+
   const handleSelectList = (id: string) => {
     const list = playerLists.find((l) => l.id === id);
     if (list) {
       setSelectedListId(id);
-      setListName(list.name);
-      setPlayers(
-        list.players.map((p, idx) => ({
-          id: uuidv4(),
-          name: p.name,
-          seed: idx + 1,
-        }))
-      );
+      loadEditor(list);
       setIsEditing(false);
     }
   };
@@ -111,6 +115,9 @@ export function PlayerListManager() {
   };
 
   const handleEdit = () => {
+    // Edit the list as saved now: sync may have downloaded a newer copy since it was
+    // selected (or a cancelled edit left other values), and saving would write over it
+    if (selectedList) loadEditor(selectedList);
     setIsEditing(true);
   };
 

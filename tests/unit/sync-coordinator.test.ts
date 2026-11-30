@@ -9,11 +9,12 @@ import {
   syncedTournamentIds,
   type SyncSessionDeps,
 } from '@/lib/sync/coordinator';
+import { emptyCollectionState } from '@/lib/sync/engine';
 import { hashRecord } from '@/lib/sync/hash';
 import { createMemorySyncStore } from '@/lib/sync/memory-store';
 import { loadSyncMeta, syncMetaKey, type MetaStorage } from '@/lib/sync/meta';
 import { serializeTournament, tournamentsFromRecords } from '@/lib/sync/local-data';
-import type { LocalCollection } from '@/lib/sync/runner';
+import type { LocalCollection, SyncApi } from '@/lib/sync/runner';
 import type { SyncCollection } from '@/lib/sync/types';
 import { inProcessApi, playerListData, tournamentData } from './helpers/sync';
 
@@ -121,6 +122,152 @@ describe('two signed-in tabs', () => {
     expect((await store.get('player-lists', 'alice', 'l1'))?.version).toBe(1);
     expect(syncedTournamentIds(tabA)).toEqual(new Set(['n1']));
     expect(syncedTournamentIds(tabB)).toEqual(new Set(['n1']));
+  });
+});
+
+/**
+ * `api` that runs `hook` once while the first `method` request is in flight: after the
+ * server answered but before the answer arrives, or (`beforeServer`) before the server reads.
+ */
+function whileFirst(api: SyncApi, method: 'list' | 'put', hook: () => Promise<void> | void, beforeServer = false): SyncApi {
+  let done = false;
+  const around = async <T,>(request: () => Promise<T>): Promise<T> => {
+    const first = !done;
+    done = true;
+    if (first && beforeServer) await hook();
+    const result = await request();
+    if (first && !beforeServer) await hook();
+    return result;
+  };
+  if (method === 'list') return { ...api, list: (collection) => around(() => api.list(collection)) };
+  return { ...api, put: (...args) => around(() => api.put(...args)) };
+}
+
+const nameOf = (data: unknown) => (data as { name?: string } | undefined)?.name;
+
+describe('local changes noted while a pass is in flight (Codex PR #7 review)', () => {
+  test('an edit made while the list request is in flight is planned with its own time, not overwritten', async () => {
+    const store = createMemorySyncStore(() => new Date(clock.now));
+    const b = browser();
+    const t = tab(b, store);
+    b.tournaments.set('t1', tournamentData('t1', 'original'));
+    recordLocalChange(t, 'tournaments');
+    expect(await runSyncPass(t)).toBe('synced');
+    const row = await store.get('tournaments', 'alice', 't1');
+
+    // Another device saves an edit
+    clock.now += 1000;
+    const other = { id: 't1', name: 'x', data: tournamentData('t1', 'other device (older)'), editedAt: new Date(clock.now) };
+    await store.update('tournaments', 'alice', other, row!);
+
+    // This tab lists; while the list is in flight the user edits t1 here, later than the other device
+    clock.now += 1000;
+    const racing = {
+      ...t,
+      api: whileFirst(t.api, 'list', () => {
+        b.tournaments.set('t1', tournamentData('t1', 'edited during the list (newer)'));
+        recordLocalChange(t, 'tournaments');
+      }),
+    };
+    expect(await runSyncPass(racing)).toBe('synced');
+    expect(nameOf(b.tournaments.get('t1'))).toBe('edited during the list (newer)');
+    const after = await store.get('tournaments', 'alice', 't1');
+    expect(nameOf(after?.data)).toBe('edited during the list (newer)');
+    expect(after?.version).toBe(3);
+    // The upload settled the edit: no note is left to compete again
+    expect(loadSyncMeta(b.storage, 'alice').collections.tournaments.changes).toEqual({});
+  });
+
+  test('that edit competes with the time it was made, not the time the list returned', async () => {
+    const store = createMemorySyncStore(() => new Date(clock.now));
+    const b = browser();
+    const t = tab(b, store);
+    b.tournaments.set('t1', tournamentData('t1', 'original'));
+    recordLocalChange(t, 'tournaments');
+    expect(await runSyncPass(t)).toBe('synced');
+    const row = await store.get('tournaments', 'alice', 't1');
+
+    // After the list is sent: the user edits here, then another device saves a later edit, then the server reads
+    clock.now += 1000;
+    const racing = {
+      ...t,
+      api: whileFirst(
+        t.api,
+        'list',
+        async () => {
+          b.tournaments.set('t1', tournamentData('t1', 'edited here (older)'));
+          recordLocalChange(t, 'tournaments');
+          clock.now += 500;
+          const other = { id: 't1', name: 'x', data: tournamentData('t1', 'other device (newer)'), editedAt: new Date(clock.now) };
+          await store.update('tournaments', 'alice', other, row!);
+          clock.now += 500;
+        },
+        true
+      ),
+    };
+    expect(await runSyncPass(racing)).toBe('synced');
+    expect(nameOf((await store.get('tournaments', 'alice', 't1'))?.data)).toBe('other device (newer)');
+    expect(nameOf(b.tournaments.get('t1'))).toBe('other device (newer)');
+  });
+
+  test('a new record deleted while its first upload is in flight stays deleted', async () => {
+    const store = createMemorySyncStore(() => new Date(clock.now));
+    const b = browser();
+    const t = tab(b, store);
+    b.tournaments.set('n1', tournamentData('n1'));
+    recordLocalChange(t, 'tournaments');
+    const racing = {
+      ...t,
+      api: whileFirst(t.api, 'put', () => {
+        b.tournaments.delete('n1');
+        recordLocalChange(t, 'tournaments', ['n1']);
+      }),
+    };
+    expect(await runSyncPass(racing)).toBe('synced');
+    expect(await store.get('tournaments', 'alice', 'n1')).not.toBeNull(); // the upload landed
+
+    // The next pass deletes it from the account instead of downloading it again
+    clock.now += 1000;
+    expect(await runSyncPass(t)).toBe('synced');
+    expect(b.tournaments.has('n1')).toBe(false);
+    expect(await store.get('tournaments', 'alice', 'n1')).toBeNull();
+    expect(loadSyncMeta(b.storage, 'alice').collections.tournaments).toEqual(emptyCollectionState());
+  });
+
+  test('that delete survives other changes noted before the upload returns', async () => {
+    const store = createMemorySyncStore(() => new Date(clock.now));
+    const b = browser();
+    const t = tab(b, store);
+    b.tournaments.set('n1', tournamentData('n1'));
+    recordLocalChange(t, 'tournaments');
+    const racing = {
+      ...t,
+      api: whileFirst(t.api, 'put', () => {
+        b.tournaments.delete('n1');
+        recordLocalChange(t, 'tournaments', ['n1']);
+        b.tournaments.set('n2', tournamentData('n2'));
+        recordLocalChange(t, 'tournaments');
+      }),
+    };
+    expect(await runSyncPass(racing)).toBe('synced');
+    clock.now += 1000;
+    expect(await runSyncPass(t)).toBe('synced');
+    expect(b.tournaments.has('n1')).toBe(false);
+    expect(await store.get('tournaments', 'alice', 'n1')).toBeNull();
+    expect(await store.get('tournaments', 'alice', 'n2')).not.toBeNull();
+  });
+
+  test('deleting a pending record that never uploaded leaves no bookkeeping behind', async () => {
+    const store = createMemorySyncStore(() => new Date(clock.now));
+    const b = browser();
+    const t = tab(b, store);
+    b.tournaments.set('n1', tournamentData('n1'));
+    recordLocalChange(t, 'tournaments');
+    b.tournaments.delete('n1');
+    recordLocalChange(t, 'tournaments', ['n1']);
+    expect(await runSyncPass(t)).toBe('synced');
+    expect(store.rows.size).toBe(0);
+    expect(loadSyncMeta(b.storage, 'alice').collections.tournaments).toEqual(emptyCollectionState());
   });
 });
 

@@ -189,6 +189,34 @@ test.describe('Signed in (mocked session)', () => {
     expect(api.writes).toContain(`delete tournaments/${id}`);
   });
 
+  test('editing a player list starts from the copy sync downloaded while it was open (Codex PR #7 review)', async ({ page }) => {
+    const api = await mockSyncApi(page);
+    await page.reload();
+    await page.getByTestId('import-prompt').getByRole('button', { name: 'Import to my account' }).click();
+    const key = 'player-lists/guest-list-1';
+    await expect.poll(() => api.records.get(key)?.version).toBe(1);
+
+    await page.goto('/players');
+    await page.getByRole('button', { name: /Friday regulars/ }).click();
+    await expect(page.getByRole('heading', { name: 'View List' })).toBeVisible();
+
+    // Another device renames the list and adds a player; this tab's next pass downloads it
+    const record = api.records.get(key)!;
+    const updatedAt = new Date().toISOString();
+    const players = [{ name: 'Ann' }, { name: 'Bob' }, { name: 'Cid' }];
+    const data = { ...(record.data as Record<string, unknown>), name: 'Friday league', players, updatedAt };
+    api.records.set(key, { ...record, name: 'Friday league', data, version: 2, updatedAt });
+    await page.evaluate(() => window.dispatchEvent(new Event('online')));
+    await expect(page.getByRole('button', { name: /Friday league/ })).toContainText('3 players');
+
+    await page.getByRole('button', { name: 'Edit' }).click();
+    await expect(page.getByLabel('List Name')).toHaveValue('Friday league');
+    await expect(page.getByTestId('player-name')).toHaveText(['Ann', 'Bob', 'Cid']);
+    await page.getByRole('button', { name: 'Update List' }).click();
+    await expect.poll(() => api.records.get(key)?.version).toBe(3);
+    expect(api.records.get(key)?.data).toMatchObject({ name: 'Friday league', players });
+  });
+
   test('shows Sync off when the server has no database', async ({ page }) => {
     await mockSyncApi(page, { status: 503 });
     await page.reload();

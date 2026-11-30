@@ -85,6 +85,13 @@ describe('noteLocalChanges', () => {
     expect(state.pending).toEqual(['n1']);
     expect(noteLocalDeletes(state, ['n1'], T0).pending).toEqual([]);
   });
+
+  test('a delete of a pending record is kept while it stays gone, even before it is tracked (Codex PR #7 review)', () => {
+    const deleted = noteLocalDeletes(notePendingCreates(emptyCollectionState(), ['n1']), ['n1'], T0);
+    expect(noteLocalChanges(deleted, [], T0 + 5).changes).toEqual({ n1: { at: T0, hash: null } });
+    // Back again (same id): no longer deleted
+    expect(noteLocalChanges(deleted, [{ id: 'n1', data: {} }], T0 + 5).changes).toEqual({});
+  });
 });
 
 describe('mergeConcurrentNotes', () => {
@@ -120,6 +127,15 @@ describe('mergeConcurrentNotes', () => {
     const before = tracked({ t: { version: 1, data } }, { changes: { t: { at: T0, hash: 'x' } } });
     const result = { ...before, tracked: { t: { version: 2, createdAt: C0, hash: 'x' } }, changes: {} };
     expect(mergeConcurrentNotes(result, before, before).changes).toEqual({});
+    // An edit noted during the pass that the pass then uploaded is settled too
+    const during = { ...before, changes: { t: { at: T0 + 5, hash: 'y' } } };
+    const uploaded = { ...result, tracked: { t: { version: 2, createdAt: C0, hash: 'y' } } };
+    expect(mergeConcurrentNotes(uploaded, before, during).changes).toEqual({});
+  });
+
+  test('a delete note for a record that never got tracked is dropped', () => {
+    const before = noteLocalDeletes(notePendingCreates(emptyCollectionState(), ['n']), ['n'], T0);
+    expect(mergeConcurrentNotes(before, before, before).changes).toEqual({});
   });
 });
 
@@ -316,7 +332,7 @@ function device(user: string, store: ReturnType<typeof createMemorySyncStore>, c
     write(id: string, data: unknown | undefined) {
       if (data === undefined) {
         items.delete(id);
-        state = noteLocalDeletes(noteLocalChanges(state, local.read(), clock.now), [id], clock.now);
+        state = noteLocalChanges(noteLocalDeletes(state, [id], clock.now), local.read(), clock.now);
       } else {
         items.set(id, data);
         state = noteLocalChanges(state, local.read(), clock.now);
@@ -485,6 +501,27 @@ describe('two devices through the sync API', () => {
     await phone.sync();
     await laptop.sync();
     expect(laptop.name('t1')).toBe('score entered during download');
+  });
+
+  test('an edit made while the list is in flight is not lost to an older server copy (Codex PR #7 review)', async () => {
+    const { clock, laptop, phone } = setup();
+    laptop.write('t1', tournamentData('t1', 'original'));
+    await laptop.sync();
+    await phone.sync();
+
+    clock.now += 1000;
+    laptop.write('t1', tournamentData('t1', 'laptop edit (older)'));
+    await laptop.sync();
+
+    // The phone lists (seeing the laptop's edit); the user edits t1 before the list returns
+    clock.now += 1000;
+    const racing = interceptOnce(phone.api, 'list', () => {
+      phone.write('t1', tournamentData('t1', 'phone edit during the list (newer)'));
+    });
+    await phone.sync({ api: racing });
+    expect(phone.name('t1')).toBe('phone edit during the list (newer)');
+    await laptop.sync();
+    expect(laptop.name('t1')).toBe('phone edit during the list (newer)');
   });
 
   test('recorded deletes propagate; a record that only went missing comes back (Codex BM-8 review)', async () => {
