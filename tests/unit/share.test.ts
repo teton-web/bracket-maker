@@ -1,0 +1,235 @@
+import { describe, expect, test } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { createShare, listShares, revokeShare } from '@/lib/share/handlers';
+import { createMemoryShareStore } from '@/lib/share/memory-store';
+import { loadSharedTournament } from '@/lib/share/server';
+import { SHARE_SLUG_BYTES, SHARE_SLUG_PATTERN, createShareSlug, isShareSlug, sharePath } from '@/lib/share/slug';
+import { summarizeTournament } from '@/lib/share/summary';
+import { getTournamentWinner } from '@/lib/champion';
+import { createMemorySyncStore } from '@/lib/sync/memory-store';
+import { generateBracket, updateMatchResult } from '@/lib/bracket';
+import type { Player, Tournament } from '@/types/tournament';
+import { tournamentData } from './helpers/sync';
+
+// WCP bm-9: share links. Unguessable slugs, owner-only create / list / revoke, and
+// /t/[slug] resolves only active links to existing tournaments.
+
+const ALICE = 'user-alice';
+const BOB = 'user-bob';
+
+describe('share slugs', () => {
+  test('are 128 random bits in unpadded base64url', () => {
+    expect(SHARE_SLUG_BYTES * 8).toBe(128);
+    const slug = createShareSlug();
+    expect(slug).toMatch(SHARE_SLUG_PATTERN);
+    expect(slug).toHaveLength(22);
+    expect(slug).not.toContain('=');
+  });
+
+  test('encode the random bytes exactly', () => {
+    expect(createShareSlug(() => new Uint8Array(16))).toBe('AAAAAAAAAAAAAAAAAAAAAA');
+    expect(createShareSlug(() => new Uint8Array(16).fill(255))).toBe('_____________________w');
+    expect(createShareSlug(() => Uint8Array.from({ length: 16 }, (_, i) => i * 16 + 15))).toBe('Dx8vP09fb3-Pn6-_z9_v_w');
+    expect(() => createShareSlug(() => new Uint8Array(8))).toThrow();
+  });
+
+  test('come from the CSPRNG and do not repeat', () => {
+    const slugs = new Set(Array.from({ length: 2000 }, () => createShareSlug()));
+    expect(slugs.size).toBe(2000);
+    for (const slug of slugs) expect(isShareSlug(slug)).toBe(true);
+  });
+
+  test('anything else is not a slug', () => {
+    for (const value of ['', 'short', 'a'.repeat(23), 'AAAAAAAAAAAAAAAAAAAAA=', 'AAAAAAAAAAAAAAAAAAAA+/', '../../etc/passwd']) {
+      expect(isShareSlug(value)).toBe(false);
+    }
+    expect(sharePath('AAAAAAAAAAAAAAAAAAAAAA')).toBe('/t/AAAAAAAAAAAAAAAAAAAAAA');
+  });
+});
+
+function setup() {
+  const sync = createMemorySyncStore();
+  const shares = createMemoryShareStore(sync);
+  let n = 0;
+  const deps = (user: string | null, store: typeof shares | null = shares) => ({
+    getUserId: async () => user,
+    getStore: () => store,
+    newSlug: () => `slug${String(++n).padStart(18, '0')}`,
+  });
+  return { sync, shares, deps };
+}
+
+const post = (body: unknown) =>
+  new Request('http://localhost/api/shares', { method: 'POST', body: typeof body === 'string' ? body : JSON.stringify(body) });
+const list = (tournamentId: string) => new Request(`http://localhost/api/shares?tournamentId=${tournamentId}`);
+
+describe('share API', () => {
+  test('401 without a session, 503 without a database', async () => {
+    const { deps } = setup();
+    expect((await createShare(deps(null), post({ tournamentId: 't1' }))).status).toBe(401);
+    expect((await listShares(deps(null), list('t1'))).status).toBe(401);
+    expect((await revokeShare(deps(null), 'slug000000000000000001')).status).toBe(401);
+    expect((await createShare(deps(ALICE, null), post({ tournamentId: 't1' }))).status).toBe(503);
+  });
+
+  test('the owner creates, lists and revokes links to a synced tournament', async () => {
+    const { sync, deps } = setup();
+    await sync.insert('tournaments', ALICE, { id: 't1', name: 'Cup', data: tournamentData('t1', 'Cup') });
+
+    const created = await createShare(deps(ALICE), post({ tournamentId: 't1' }));
+    expect(created.status).toBe(201);
+    const { share } = await created.json();
+    expect(share).toMatchObject({ tournamentId: 't1', revokedAt: null });
+    await createShare(deps(ALICE), post({ tournamentId: 't1' }));
+
+    const listed = await (await listShares(deps(ALICE), list('t1'))).json();
+    expect(listed.shares.map((s: { slug: string }) => s.slug)).toEqual([share.slug, 'slug000000000000000002']);
+
+    expect((await revokeShare(deps(ALICE), share.slug)).status).toBe(204);
+    // Revoking twice, or a slug that never existed, is a 404
+    expect((await revokeShare(deps(ALICE), share.slug)).status).toBe(404);
+    expect((await revokeShare(deps(ALICE), 'nope000000000000000000')).status).toBe(404);
+    const after = await (await listShares(deps(ALICE), list('t1'))).json();
+    expect(after.shares.map((s: { slug: string }) => s.slug)).toEqual(['slug000000000000000002']);
+  });
+
+  test("other users can't share, list or revoke someone else's tournament or link", async () => {
+    const { sync, shares, deps } = setup();
+    await sync.insert('tournaments', ALICE, { id: 't1', name: 'Cup', data: tournamentData('t1') });
+    const { share } = await (await createShare(deps(ALICE), post({ tournamentId: 't1' }))).json();
+
+    expect((await createShare(deps(BOB), post({ tournamentId: 't1' }))).status).toBe(404);
+    expect((await listShares(deps(BOB), list('t1'))).status).toBe(404);
+    expect((await revokeShare(deps(BOB), share.slug)).status).toBe(404);
+    // Same answer as a tournament that doesn't exist at all
+    expect(await (await createShare(deps(BOB), post({ tournamentId: 't1' }))).json()).toEqual(
+      await (await createShare(deps(BOB), post({ tournamentId: 'missing' }))).json()
+    );
+    // Alice's link still works
+    expect((await loadSharedTournament(share.slug, () => shares))?.id).toBe('t1');
+  });
+
+  test('rejects bad input', async () => {
+    const { deps } = setup();
+    expect((await createShare(deps(ALICE), post('not json'))).status).toBe(400);
+    expect((await createShare(deps(ALICE), post({}))).status).toBe(400);
+    expect((await createShare(deps(ALICE), post({ tournamentId: 'bad id!' }))).status).toBe(400);
+    expect((await listShares(deps(ALICE), list('bad%20id'))).status).toBe(404);
+    expect((await revokeShare(deps(ALICE), '../secret')).status).toBe(404);
+  });
+});
+
+describe('loadSharedTournament (/t/[slug])', () => {
+  test('resolves an active link and stops at revoke, delete, unknown or malformed slugs', async () => {
+    const { sync, shares, deps } = setup();
+    await sync.insert('tournaments', ALICE, { id: 't1', name: 'Cup', data: tournamentData('t1', 'Cup') });
+    const { share } = await (await createShare(deps(ALICE), post({ tournamentId: 't1' }))).json();
+    const store = () => shares;
+
+    const shared = await loadSharedTournament(share.slug, store);
+    expect(shared?.name).toBe('Cup');
+    expect(shared?.createdAt).toBeInstanceOf(Date);
+
+    expect(await loadSharedTournament('unknown000000000000000', store)).toBeNull();
+    expect(await loadSharedTournament('not-a-slug', store)).toBeNull();
+
+    await revokeShare(deps(ALICE), share.slug);
+    expect(await loadSharedTournament(share.slug, store)).toBeNull();
+
+    // Deleting the tournament takes its links with it
+    const { share: second } = await (await createShare(deps(ALICE), post({ tournamentId: 't1' }))).json();
+    expect(await loadSharedTournament(second.slug, store)).not.toBeNull();
+    await sync.remove('tournaments', ALICE, 't1');
+    expect(await loadSharedTournament(second.slug, store)).toBeNull();
+  });
+
+  test('is a 404 (null) without a database, and never reads the store for a malformed slug', async () => {
+    expect(await loadSharedTournament('AAAAAAAAAAAAAAAAAAAAAA', () => null)).toBeNull();
+    let called = false;
+    expect(
+      await loadSharedTournament('../x', () => {
+        called = true;
+        return null;
+      })
+    ).toBeNull();
+    expect(called).toBe(false);
+  });
+
+  test('skips data this app cannot read', async () => {
+    const { sync, shares, deps } = setup();
+    await sync.insert('tournaments', ALICE, { id: 't1', name: 'x', data: { id: 't1', format: 'future' } });
+    const { share } = await (await createShare(deps(ALICE), post({ tournamentId: 't1' }))).json();
+    expect(await loadSharedTournament(share.slug, () => shares)).toBeNull();
+  });
+});
+
+function playedTournament(format: Tournament['format'], playerCount: number): Tournament {
+  const players: Player[] = Array.from({ length: playerCount }, (_, i) => ({ id: `p${i + 1}`, name: `Player ${i + 1}`, seed: i + 1 }));
+  let matches = generateBracket(players, format);
+  // Player with the lower seed number wins every match
+  for (let guard = 0; guard < 200; guard++) {
+    const next = matches.find((m) => m.player1Id && m.player2Id && !m.winnerId && !m.isBye);
+    if (!next) break;
+    const p1Wins = Number(next.player1Id!.slice(1)) < Number(next.player2Id!.slice(1));
+    matches = updateMatchResult(matches, next.id, p1Wins ? 2 : 0, p1Wins ? 0 : 2);
+  }
+  return {
+    id: 't',
+    name: 'Season finale',
+    format,
+    status: 'completed',
+    players,
+    matches,
+    createdAt: new Date('2026-11-01T00:00:00Z'),
+    completedAt: new Date('2026-11-02T00:00:00Z'),
+  };
+}
+
+describe('summarizeTournament (share title, description and OG image)', () => {
+  test('names the champion of a completed tournament', () => {
+    for (const format of ['single-elimination', 'double-elimination', 'round-robin'] as const) {
+      const tournament = playedTournament(format, 4);
+      const summary = summarizeTournament(tournament);
+      expect(getTournamentWinner(tournament)?.name).toBe('Player 1');
+      expect(summary.champion).toBe('Player 1');
+      expect(summary.status).toBe('Completed');
+      expect(summary.description).toContain('Champion: Player 1');
+    }
+  });
+
+  test('shows status and progress, and no champion, before the end', () => {
+    const tournament = { ...playedTournament('single-elimination', 4), status: 'active' as const };
+    const summary = summarizeTournament(tournament);
+    expect(summary.champion).toBeNull();
+    expect(summary.format).toBe('Single Elimination');
+    expect(summary.description).toBe('Single Elimination tournament with 4 players. In progress, 3 of 3 matches played.');
+    const draft = summarizeTournament({ ...tournament, status: 'draft', matches: [] });
+    expect(draft.description).toBe('Single Elimination tournament with 4 players. Not started.');
+  });
+});
+
+describe('share routes', () => {
+  test('/t/[slug] and its images are dynamic and 404 through the shared loader', () => {
+    const page = readFileSync('app/t/[slug]/page.tsx', 'utf8');
+    expect(page).toContain("export const dynamic = 'force-dynamic'");
+    expect(page).toContain('notFound()');
+    expect(page).toContain('index: false');
+    for (const file of ['app/t/[slug]/opengraph-image.tsx', 'app/t/[slug]/twitter-image.tsx']) {
+      const source = readFileSync(file, 'utf8');
+      expect(source).toContain("export const dynamic = 'force-dynamic'");
+      expect(source).toContain('renderShareImage');
+    }
+    const image = readFileSync('lib/share/og-image.tsx', 'utf8');
+    expect(image).toMatch(/if \(!tournament\) \{\s*return new Response\('Not found', \{ status: 404/);
+  });
+
+  test('the migration adds shares with a cascading owner-scoped foreign key', () => {
+    const sql = readFileSync('drizzle/0001_share_links.sql', 'utf8');
+    expect(sql).toContain('CREATE TABLE "shares"');
+    expect(sql).toContain('"slug" text PRIMARY KEY NOT NULL');
+    expect(sql).toContain('"revoked_at" timestamp with time zone');
+    expect(sql).toContain(
+      'FOREIGN KEY ("tournament_id","owner_id") REFERENCES "public"."tournaments"("id","owner_id") ON DELETE cascade'
+    );
+  });
+});

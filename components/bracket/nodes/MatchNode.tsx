@@ -22,8 +22,9 @@ function MatchNodeComponent({ data, selected }: NodeProps & { data: MatchNodeDat
   const winner = players.find(p => p.id === match.winnerId);
   
   const isComplete = match.winnerId !== null;
-  const canPlay = player1 && player2 && !isComplete;
-  const canEdit = player1 && player2 && isComplete;
+  // Without onMatchClick (shared read-only view) nothing is clickable and no score hints show
+  const canPlay = Boolean(onMatchClick) && player1 && player2 && !isComplete;
+  const canEdit = Boolean(onMatchClick) && player1 && player2 && isComplete;
   const isActive = match.id === activeMatchId;
   
   const getPlayerName = (player: Player | undefined) => {
@@ -82,13 +83,14 @@ function MatchNodeComponent({ data, selected }: NodeProps & { data: MatchNodeDat
         data-match-id={match.id}
         data-bracket={match.bracket}
         data-round={match.round}
-        data-status={match.isBye ? 'bye' : isComplete ? 'completed' : canPlay ? 'ready' : 'pending'}
+        data-status={match.isBye ? 'bye' : isComplete ? 'completed' : player1 && player2 ? 'ready' : 'pending'}
         initial={{ opacity: 0, scale: 0.9 }}
         animate={{ opacity: 1, scale: 1 }}
         whileHover={canPlay || canEdit ? { scale: 1.03 } : {}}
         onClick={handleClick}
         className={cn(
-          'w-[200px] rounded-lg p-3 cursor-pointer select-none',
+          'w-[200px] rounded-lg p-3 select-none',
+          onMatchClick ? 'cursor-pointer' : 'cursor-default',
           'esports-card transition-all duration-200',
           isActive && 'border-glow-animate',
           isComplete && 'completed ring-1 ring-[var(--neon-green)]/30',

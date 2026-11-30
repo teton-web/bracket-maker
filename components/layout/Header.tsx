@@ -11,6 +11,7 @@ import { downloadBackup, parseBackupFile, readFileAsText, type BackupData } from
 import { BackupRestoreModal } from '@/components/backup/BackupRestoreModal';
 import { AccountMenu } from '@/components/auth/AccountMenu';
 import { ThemeToggle } from '@/components/layout/ThemeToggle';
+import { SyncStatusBadge } from '@/components/sync/SyncStatusBadge';
 
 export function Header() {
   const { currentTournament } = useTournament();
@@ -168,6 +169,7 @@ export function Header() {
               </div>
             </div>
           )}
+          <SyncStatusBadge />
           <AccountMenu layout="bar" />
         </div>
 
@@ -252,6 +254,7 @@ export function Header() {
             <div className="mx-auto max-w-7xl px-4 py-4 space-y-1">
               <div className="border-b border-[var(--border-dim)] pb-3">
                 <AccountMenu layout="menu" />
+                <SyncStatusBadge className="mx-4 mt-2 w-fit" />
               </div>
               <div className="flex items-center justify-between border-b border-[var(--border-dim)] px-4 py-3">
                 <span className="heading text-sm uppercase tracking-wide text-[var(--text-secondary)]">Theme</span>

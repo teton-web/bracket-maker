@@ -19,6 +19,8 @@ describe('auth helpers', () => {
     for (const route of AUTH_PAGES) {
       expect(publicRoutes).toContain(route);
     }
+    // WCP bm-9: public read-only share pages
+    expect(publicRoutes).toContain('/t');
     expect(publicRoutes).not.toContain('/account');
     expect(publicRoutes).not.toContain('/auth');
   });

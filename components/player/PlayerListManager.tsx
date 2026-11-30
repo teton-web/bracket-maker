@@ -1,14 +1,10 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { v4 as uuidv4 } from 'uuid';
 import { toast } from 'sonner';
 import type { PlayerList } from '@/types/tournament';
-import {
-  loadPlayerLists,
-  savePlayerList,
-  deletePlayerList,
-} from '@/lib/storage';
+import { loadPlayerLists, savePlayerList, deletePlayerList, onSavedDataChange } from '@/lib/storage';
 import { ImportExportButtons } from './ImportExportButtons';
 import { PlayerForm } from './PlayerForm';
 import { PlayerList as PlayerListComponent } from './PlayerList';
@@ -37,6 +33,9 @@ export function PlayerListManager() {
     setPlayerLists(loadPlayerLists());
   }
 
+  // Cloud sync (signed-in users) can bring in lists from other devices, in this tab or another
+  useEffect(() => onSavedDataChange('player-lists', () => setPlayerLists(loadPlayerLists())), []);
+
   const selectedList = selectedListId
     ? playerLists.find((l) => l.id === selectedListId)
     : null;
@@ -48,18 +47,22 @@ export function PlayerListManager() {
     setIsEditing(false);
   };
 
+  const loadEditor = (list: PlayerList) => {
+    setListName(list.name);
+    setPlayers(
+      list.players.map((p, idx) => ({
+        id: uuidv4(),
+        name: p.name,
+        seed: idx + 1,
+      }))
+    );
+  };
+
   const handleSelectList = (id: string) => {
     const list = playerLists.find((l) => l.id === id);
     if (list) {
       setSelectedListId(id);
-      setListName(list.name);
-      setPlayers(
-        list.players.map((p, idx) => ({
-          id: uuidv4(),
-          name: p.name,
-          seed: idx + 1,
-        }))
-      );
+      loadEditor(list);
       setIsEditing(false);
     }
   };
@@ -103,6 +106,9 @@ export function PlayerListManager() {
   };
 
   const handleEdit = () => {
+    // Edit the list as saved now: sync may have downloaded a newer copy since it was
+    // selected (or a cancelled edit left other values), and saving would write over it
+    if (selectedList) loadEditor(selectedList);
     setIsEditing(true);
   };
 

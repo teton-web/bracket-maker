@@ -1,10 +1,14 @@
-/** Guest pages that must stay reachable without a session. `/tournament` covers `/tournament/new` and `/tournament/[id]`. */
+/**
+ * Guest pages that must stay reachable without a session. `/tournament` covers `/tournament/new` and
+ * `/tournament/[id]`; `/t` covers the public read-only share pages `/t/[slug]` (BM-9).
+ */
 export const GUEST_ROUTES = [
   '/',
   '/history',
   '/players',
   '/stats',
   '/tournament',
+  '/t',
   '/robots.txt',
   '/sitemap.xml',
 ] as const;

@@ -18,7 +18,11 @@ CI is `.github/workflows/ci.yml`: lint, both typechecks, unit tests and the prod
 
 ## Accounts
 
-Phase 1 accounts use Neon managed Better Auth through `@neon/auth`. Do not call `betterAuth()`, add a database adapter, or send mail from the app. Guest pages stay public. Tournaments stay in localStorage (`bracket-maker-tournaments`, `bracket-maker-player-lists`).
+Phase 1 accounts use Neon managed Better Auth through `@neon/auth`. Do not call `betterAuth()`, add a database adapter, or send mail from the app. Guest pages stay public. Guests' tournaments and player lists stay in localStorage only (`bracket-maker-tournaments`, `bracket-maker-player-lists`).
+
+Phase 2 (BM-8): signed-in users' tournaments and player lists also sync to Neon Postgres through Drizzle (`lib/db`, `lib/sync`, `app/api/sync`), with localStorage as the working copy and offline cache. Sync rows belong to the Neon Auth user id and every query filters on it. The DB client is lazy: the build, CI and tests run without `DATABASE_URL`. Migrations live in `drizzle/`; generate them with `bun run db:generate` and apply them only with `bun --env-file=.env.local run db:migrate` (the Neon dev branch). It refuses the production endpoint without `ALLOW_PROD_MIGRATION=1`; don't set that yourself, and never load `.env.production.local`.
+
+Phase 3 (BM-9): owners can share a synced tournament as a public read-only page `/t/[slug]` (`lib/share`, `app/api/shares`, `app/t`). `/t` is in `publicRoutes`. Revoked, unknown and unconfigured (no `DATABASE_URL`) links are a 404 in the page and the OG image; keep both `force-dynamic` so a revoke takes effect at once.
 
 <!-- BEGIN:nextjs-agent-rules -->
 

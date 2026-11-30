@@ -1,0 +1,848 @@
+import { describe, expect, test } from 'bun:test';
+import {
+  emptyCollectionState,
+  importCandidates,
+  lastWriteWins,
+  mergeConcurrentNotes,
+  noteLocalChanges,
+  noteLocalDeletes,
+  notePendingCreates,
+  planSync,
+  type CollectionSyncState,
+  type ForeignContent,
+} from '@/lib/sync/engine';
+import { canonicalJson, hashRecord } from '@/lib/sync/hash';
+import { createMemorySyncStore } from '@/lib/sync/memory-store';
+import {
+  contentHeldByOtherUsers,
+  emptySyncMeta,
+  idsSyncedByOtherUsers,
+  parseSyncMeta,
+  syncMetaKey,
+  type MetaStorage,
+} from '@/lib/sync/meta';
+import { syncCollection, type LocalCollection, type SyncApi } from '@/lib/sync/runner';
+import { serializeTournament, tournamentsFromRecords } from '@/lib/sync/local-data';
+import type { SyncSummary } from '@/lib/sync/types';
+import { depsFor, inProcessApi, tournamentData } from './helpers/sync';
+
+// WCP bm-8: client sync rules. Last write wins by the latest edit time; ties go to the server copy.
+
+const T0 = Date.parse('2026-11-29T10:00:00.000Z');
+const C0 = new Date(T0).toISOString();
+
+function summary(id: string, version: number, updatedAt = T0, createdAt = C0): SyncSummary {
+  return { id, name: id, version, updatedAt: new Date(updatedAt).toISOString(), createdAt };
+}
+
+function tracked(entries: Record<string, { version: number; data: unknown; createdAt?: string }>, extra: Partial<CollectionSyncState> = {}) {
+  const state = emptyCollectionState();
+  for (const [id, { version, data, createdAt = C0 }] of Object.entries(entries)) {
+    state.tracked[id] = { version, createdAt, hash: hashRecord(data) };
+  }
+  return { ...state, ...extra };
+}
+
+describe('hashRecord', () => {
+  test('ignores key order and undefined fields, but not values', () => {
+    expect(canonicalJson({ b: 1, a: [1, { d: 2, c: undefined }] })).toBe('{"a":[1,{"d":2}],"b":1}');
+    expect(hashRecord({ a: 1, b: 2 })).toBe(hashRecord({ b: 2, a: 1 }));
+    expect(hashRecord({ a: 1 })).not.toBe(hashRecord({ a: 2 }));
+    expect(hashRecord(tournamentData('t1'))).toBe(hashRecord(JSON.parse(JSON.stringify(tournamentData('t1')))));
+  });
+});
+
+describe('lastWriteWins', () => {
+  test('the later edit wins and ties go to the server copy', () => {
+    expect(lastWriteWins(T0 + 1, C0)).toBe('local');
+    expect(lastWriteWins(T0 - 1, C0)).toBe('remote');
+    expect(lastWriteWins(T0, C0)).toBe('remote');
+    expect(lastWriteWins(undefined, C0)).toBe('remote');
+    expect(lastWriteWins(T0, 'not a date')).toBe('local');
+  });
+});
+
+describe('noteLocalChanges', () => {
+  test('keeps the time of the latest edit, and recorded deletes, until back in step', () => {
+    const a = tournamentData('a');
+    const b = tournamentData('b');
+    let state = tracked({ a: { version: 1, data: a }, b: { version: 1, data: b } });
+
+    state = noteLocalChanges(state, [{ id: 'a', data: { ...a, name: 'edit 1' } }, { id: 'b', data: b }], T0);
+    expect(state.changes.a.at).toBe(T0);
+    // Same content later: keeps its time. New content: the time moves (Codex BM-8 review)
+    state = noteLocalChanges(state, [{ id: 'a', data: { ...a, name: 'edit 1' } }, { id: 'b', data: b }], T0 + 5);
+    expect(state.changes.a.at).toBe(T0);
+    state = noteLocalChanges(state, [{ id: 'a', data: { ...a, name: 'edit 2' } }, { id: 'b', data: b }], T0 + 9);
+    expect(state.changes.a.at).toBe(T0 + 9);
+
+    // A record that is just missing isn't a change; a delete the user made is
+    state = noteLocalChanges(state, [{ id: 'a', data: { ...a, name: 'edit 2' } }], T0 + 10);
+    expect(state.changes.b).toBeUndefined();
+    state = noteLocalDeletes(state, ['b'], T0 + 11);
+    expect(state.changes.b).toEqual({ at: T0 + 11, hash: null });
+    state = noteLocalChanges(state, [{ id: 'a', data: a }], T0 + 12);
+    expect(state.changes).toEqual({ b: { at: T0 + 11, hash: null } });
+  });
+
+  test('pending creates are kept only while local and not yet synced', () => {
+    let state = notePendingCreates(emptyCollectionState(), ['n1', 'n2']);
+    expect(state.pending).toEqual(['n1', 'n2']);
+    expect(notePendingCreates(state, ['n1'])).toBe(state);
+    state = noteLocalChanges(state, [{ id: 'n1', data: {} }], T0);
+    expect(state.pending).toEqual(['n1']);
+    expect(noteLocalDeletes(state, ['n1'], T0).pending).toEqual([]);
+  });
+
+  test("another account's copy of a shared id is not noted as an edit (Codex PR #7 second review)", () => {
+    const data = tournamentData('t');
+    const theirs = { ...data, name: "another account's copy" };
+    const foreign: ForeignContent = (id, hash) => (id === 't' && hash === hashRecord(theirs) ? 'synced' : null);
+    const state = tracked({ t: { version: 1, data } });
+    expect(noteLocalChanges(state, [{ id: 't', data: theirs }], T0, foreign).changes).toEqual({});
+    // Anything else is still an edit here, and so is this account's own earlier note of that content
+    const edited = { ...data, name: 'edited' };
+    expect(noteLocalChanges(state, [{ id: 't', data: edited }], T0, foreign).changes).toEqual({ t: { at: T0, hash: hashRecord(edited) } });
+    const own = { ...state, changes: { t: { at: T0 - 5, hash: hashRecord(theirs) } } };
+    expect(noteLocalChanges(own, [{ id: 't', data: theirs }], T0, foreign).changes).toEqual(own.changes);
+  });
+
+  test('a delete of a pending record is kept while it stays gone, even before it is tracked (Codex PR #7 review)', () => {
+    const deleted = noteLocalDeletes(notePendingCreates(emptyCollectionState(), ['n1']), ['n1'], T0);
+    expect(noteLocalChanges(deleted, [], T0 + 5).changes).toEqual({ n1: { at: T0, hash: null } });
+    // Back again (same id): no longer deleted
+    expect(noteLocalChanges(deleted, [{ id: 'n1', data: {} }], T0 + 5).changes).toEqual({});
+  });
+});
+
+describe('mergeConcurrentNotes', () => {
+  test('keeps edits, deletes and creates made while a pass ran', () => {
+    const data = tournamentData('t');
+    const before = tracked({ t: { version: 1, data }, u: { version: 1, data } }, { pending: ['n'] });
+    // During the pass: t deleted, a new record m created, a list kept local
+    let during = noteLocalDeletes(before, ['t'], T0 + 5);
+    during = notePendingCreates(during, ['m']);
+    during = { ...during, localOnly: ['g'] };
+    // The pass uploaded n and changed nothing else
+    const result = { ...before, tracked: { ...before.tracked, n: { version: 1, createdAt: C0, hash: 'h' } }, pending: [] };
+    const merged = mergeConcurrentNotes(result, before, during);
+    expect(merged.changes).toEqual({ t: { at: T0 + 5, hash: null } });
+    expect(merged.pending).toEqual(['m']);
+    expect(merged.localOnly).toEqual(['g']);
+    expect(merged.tracked.n).toBeDefined();
+  });
+
+  test('a delete of a record that was uploading during the pass is kept', () => {
+    const before = notePendingCreates(emptyCollectionState(), ['n']);
+    const during = noteLocalDeletes(before, ['n'], T0 + 5);
+    const result = { ...before, tracked: { n: { version: 1, createdAt: C0, hash: 'h' } }, pending: [] };
+    const merged = mergeConcurrentNotes(result, before, during);
+    expect(merged.changes.n).toEqual({ at: T0 + 5, hash: null });
+    expect(planSync({ local: [], state: merged, remote: [summary('n', 1)], shouldUpload: () => true })).toEqual([
+      { kind: 'delete-remote', id: 'n', base: { version: 1, createdAt: C0 } },
+    ]);
+  });
+
+  test('notes the pass already settled are not brought back', () => {
+    const data = tournamentData('t');
+    const before = tracked({ t: { version: 1, data } }, { changes: { t: { at: T0, hash: 'x' } } });
+    const result = { ...before, tracked: { t: { version: 2, createdAt: C0, hash: 'x' } }, changes: {} };
+    expect(mergeConcurrentNotes(result, before, before).changes).toEqual({});
+    // An edit noted during the pass that the pass then uploaded is settled too
+    const during = { ...before, changes: { t: { at: T0 + 5, hash: 'y' } } };
+    const uploaded = { ...result, tracked: { t: { version: 2, createdAt: C0, hash: 'y' } } };
+    expect(mergeConcurrentNotes(uploaded, before, during).changes).toEqual({});
+  });
+
+  test('a delete note for a record that never got tracked is dropped', () => {
+    const before = noteLocalDeletes(notePendingCreates(emptyCollectionState(), ['n']), ['n'], T0);
+    expect(mergeConcurrentNotes(before, before, before).changes).toEqual({});
+  });
+});
+
+describe('planSync', () => {
+  const data = tournamentData('t');
+  const edited = { ...data, name: 'edited' };
+  const always = () => true;
+  const base = { version: 2, createdAt: C0 };
+
+  test('no changes on either side: nothing to do', () => {
+    expect(planSync({ local: [{ id: 't', data }], state: tracked({ t: { version: 2, data } }), remote: [summary('t', 2)], shouldUpload: always })).toEqual([]);
+  });
+
+  test('local edit or recorded delete with the server unchanged: send it', () => {
+    const state = tracked({ t: { version: 2, data } });
+    expect(planSync({ local: [{ id: 't', data: edited }], state, remote: [summary('t', 2)], shouldUpload: always })).toEqual([
+      { kind: 'push', id: 't', base },
+    ]);
+    const deleted = noteLocalDeletes(state, ['t'], T0);
+    expect(planSync({ local: [], state: deleted, remote: [summary('t', 2)], shouldUpload: always })).toEqual([
+      { kind: 'delete-remote', id: 't', base },
+    ]);
+  });
+
+  test('a synced record missing without a delete is downloaded again, never deleted on the server', () => {
+    const state = tracked({ t: { version: 2, data } });
+    expect(planSync({ local: [], state, remote: [summary('t', 2)], shouldUpload: always })).toEqual([{ kind: 'pull', id: 't' }]);
+    expect(planSync({ local: [], state, remote: [summary('t', 3)], shouldUpload: always })).toEqual([{ kind: 'pull', id: 't' }]);
+  });
+
+  test('server moved on and nothing changed here: take the server copy', () => {
+    expect(planSync({ local: [{ id: 't', data }], state: tracked({ t: { version: 1, data } }), remote: [summary('t', 3)], shouldUpload: always })).toEqual([
+      { kind: 'pull', id: 't' },
+    ]);
+  });
+
+  test('a re-created row (same version, new createdAt) counts as a server change', () => {
+    const state = tracked({ t: { version: 1, data } });
+    const recreated = summary('t', 1, T0 + 50, new Date(T0 + 50).toISOString());
+    expect(planSync({ local: [{ id: 't', data }], state, remote: [recreated], shouldUpload: always })).toEqual([{ kind: 'pull', id: 't' }]);
+    // An older local edit loses to it; a newer one overwrites it, conditional on the new revision
+    const older = { ...state, changes: { t: { at: T0 + 10, hash: hashRecord(edited) } } };
+    expect(planSync({ local: [{ id: 't', data: edited }], state: older, remote: [recreated], shouldUpload: always })).toEqual([
+      { kind: 'pull', id: 't' },
+    ]);
+    const newer = { ...state, changes: { t: { at: T0 + 90, hash: hashRecord(edited) } } };
+    expect(planSync({ local: [{ id: 't', data: edited }], state: newer, remote: [recreated], shouldUpload: always })).toEqual([
+      { kind: 'push', id: 't', base: { version: 1, createdAt: recreated.createdAt } },
+    ]);
+  });
+
+  test('both changed: last write wins by edit time', () => {
+    const remote = [summary('t', 2, T0)];
+    const at = (time: number, hash: string | null) => ({ changes: { t: { at: time, hash } } });
+    const newerEdit = tracked({ t: { version: 1, data } }, at(T0 + 10, hashRecord(edited)));
+    const olderEdit = tracked({ t: { version: 1, data } }, at(T0 - 10, hashRecord(edited)));
+    expect(planSync({ local: [{ id: 't', data: edited }], state: newerEdit, remote, shouldUpload: always })).toEqual([
+      { kind: 'push', id: 't', base },
+    ]);
+    expect(planSync({ local: [{ id: 't', data: edited }], state: olderEdit, remote, shouldUpload: always })).toEqual([
+      { kind: 'pull', id: 't' },
+    ]);
+    // A newer recorded delete beats an older remote edit, and loses to a newer one
+    const newerDelete = tracked({ t: { version: 1, data } }, at(T0 + 10, null));
+    const olderDelete = tracked({ t: { version: 1, data } }, at(T0 - 10, null));
+    expect(planSync({ local: [], state: newerDelete, remote, shouldUpload: always })).toEqual([{ kind: 'delete-remote', id: 't', base }]);
+    expect(planSync({ local: [], state: olderDelete, remote, shouldUpload: always })).toEqual([{ kind: 'pull', id: 't' }]);
+  });
+
+  test('deleted on the server: drop an unchanged copy, keep an edited one', () => {
+    const state = tracked({ t: { version: 1, data } });
+    expect(planSync({ local: [{ id: 't', data }], state, remote: [], shouldUpload: always })).toEqual([{ kind: 'delete-local', id: 't' }]);
+    expect(planSync({ local: [{ id: 't', data: edited }], state, remote: [], shouldUpload: always })).toEqual([
+      { kind: 'push', id: 't', base: null },
+    ]);
+    expect(planSync({ local: [], state, remote: [], shouldUpload: always })).toEqual([{ kind: 'forget', id: 't' }]);
+  });
+
+  test("another account's copy of a shared id is never sent; this account's copy replaces it unless it is unsynced (Codex PR #7 second review)", () => {
+    const state = tracked({ t: { version: 2, data } });
+    const theirs = { ...data, name: "another account's copy" };
+    const held = (kind: 'synced' | 'unsynced'): ForeignContent => (id, hash) =>
+      id === 't' && hash === hashRecord(theirs) ? kind : null;
+    const local = [{ id: 't', data: theirs }];
+    // Synced in that account: download this account's copy over it, whether or not the server moved
+    for (const version of [2, 3]) {
+      expect(planSync({ local, state, remote: [summary('t', version)], shouldUpload: always, foreign: held('synced') })).toEqual([
+        { kind: 'pull', id: 't' },
+      ]);
+    }
+    // That account's edit, not uploaded yet: leave it alone
+    expect(planSync({ local, state, remote: [summary('t', 3)], shouldUpload: always, foreign: held('unsynced') })).toEqual([]);
+    // Gone from this account: stop tracking it and keep the copy
+    expect(planSync({ local, state, remote: [], shouldUpload: always, foreign: held('synced') })).toEqual([{ kind: 'forget', id: 't' }]);
+    // The same content noted as this account's own edit is still sent
+    const own = { ...state, changes: { t: { at: T0, hash: hashRecord(theirs) } } };
+    expect(planSync({ local, state: own, remote: [summary('t', 2)], shouldUpload: always, foreign: held('synced') })).toEqual([
+      { kind: 'push', id: 't', base },
+    ]);
+    // A record new to this account isn't downloaded over another account's unsynced edit
+    const fresh = emptyCollectionState();
+    expect(planSync({ local, state: fresh, remote: [summary('t', 1)], shouldUpload: always, foreign: held('unsynced') })).toEqual([]);
+    expect(planSync({ local, state: fresh, remote: [summary('t', 1)], shouldUpload: always, foreign: held('synced') })).toEqual([
+      { kind: 'pull', id: 't' },
+    ]);
+  });
+
+  test('untracked records: download new server ones, upload only what shouldUpload allows', () => {
+    const state = { ...emptyCollectionState(), localOnly: ['kept'] };
+    const local = [
+      { id: 'new', data: tournamentData('new') },
+      { id: 'guest', data: tournamentData('guest') },
+      { id: 'kept', data: tournamentData('kept') },
+    ];
+    const actions = planSync({
+      local,
+      state,
+      remote: [summary('server', 1), summary('kept', 1)],
+      shouldUpload: (id) => id === 'new' || id === 'kept',
+    });
+    expect(actions).toEqual([
+      { kind: 'pull', id: 'server' },
+      { kind: 'push', id: 'new', base: null },
+    ]);
+  });
+});
+
+describe('importCandidates', () => {
+  test('untracked local records not kept local, not pending, and not synced by another account', () => {
+    const state = { ...tracked({ synced: { version: 1, data: {} } }), localOnly: ['kept'], pending: ['created'] };
+    const local = ['synced', 'kept', 'created', 'theirs', 'mine'].map((id) => ({ id, data: {} }));
+    expect(importCandidates(local, state, new Set(['theirs']))).toEqual(['mine']);
+  });
+});
+
+describe('sync meta', () => {
+  function memoryStorage(entries: Record<string, string>): MetaStorage {
+    const keys = Object.keys(entries);
+    return {
+      getItem: (key) => entries[key] ?? null,
+      setItem: (key, value) => {
+        entries[key] = value;
+      },
+      get length() {
+        return keys.length;
+      },
+      key: (index) => keys[index] ?? null,
+    };
+  }
+
+  test('parses defensively and round-trips', () => {
+    expect(parseSyncMeta(null)).toEqual(emptySyncMeta());
+    expect(parseSyncMeta('not json')).toEqual(emptySyncMeta());
+    expect(parseSyncMeta('{"importChoice":"maybe","collections":{"tournaments":{"tracked":{"a":{"version":"1"}}}}}')).toEqual(
+      emptySyncMeta()
+    );
+    const meta = emptySyncMeta();
+    meta.importChoice = 'declined';
+    meta.collections.tournaments.tracked.a = { version: 3, createdAt: C0, hash: 'h' };
+    meta.collections.tournaments.changes.a = { at: T0, hash: 'x' };
+    meta.collections.tournaments.changes.b = { at: T0, hash: null };
+    meta.collections.tournaments.pending = ['p'];
+    meta.collections['player-lists'].localOnly = ['l'];
+    expect(parseSyncMeta(JSON.stringify(meta))).toEqual(meta);
+  });
+
+  test("lists ids other accounts on this browser have synced, not this user's", () => {
+    const mine = emptySyncMeta();
+    mine.collections.tournaments.tracked.m = { version: 1, createdAt: C0, hash: 'h' };
+    const theirs = emptySyncMeta();
+    theirs.collections.tournaments.tracked.x = { version: 1, createdAt: C0, hash: 'h' };
+    theirs.collections['player-lists'].tracked.y = { version: 1, createdAt: C0, hash: 'h' };
+    const storage = memoryStorage({
+      [syncMetaKey('me')]: JSON.stringify(mine),
+      [syncMetaKey('them')]: JSON.stringify(theirs),
+      'bracket-maker-tournaments': '[]',
+    });
+    expect([...idsSyncedByOtherUsers(storage, 'me', 'tournaments')]).toEqual(['x']);
+    expect([...idsSyncedByOtherUsers(storage, 'me', 'player-lists')]).toEqual(['y']);
+    expect([...idsSyncedByOtherUsers(storage, 'them', 'tournaments')]).toEqual(['m']);
+  });
+
+  test("tells content other accounts hold for an id: synced, or an edit they haven't uploaded (Codex PR #7 second review)", () => {
+    const mine = emptySyncMeta();
+    mine.collections.tournaments.tracked.t = { version: 1, createdAt: C0, hash: 'mine' };
+    const theirs = emptySyncMeta();
+    theirs.collections.tournaments.tracked.t = { version: 1, createdAt: C0, hash: 'theirs' };
+    theirs.collections.tournaments.changes.t = { at: T0, hash: 'their edit' };
+    theirs.collections.tournaments.changes.gone = { at: T0, hash: null };
+    const storage = memoryStorage({ [syncMetaKey('me')]: JSON.stringify(mine), [syncMetaKey('them')]: JSON.stringify(theirs) });
+    const held = contentHeldByOtherUsers(storage, 'me', 'tournaments');
+    expect(held('t', 'theirs')).toBe('synced');
+    expect(held('t', 'their edit')).toBe('unsynced');
+    expect(held('t', 'mine')).toBeNull();
+    expect(held('t', 'anything else')).toBeNull();
+    expect(held('other', 'theirs')).toBeNull();
+    expect(contentHeldByOtherUsers(storage, 'me', 'player-lists')('t', 'theirs')).toBeNull();
+    expect(contentHeldByOtherUsers(storage, 'them', 'tournaments')('t', 'mine')).toBe('synced');
+  });
+});
+
+/**
+ * A browser: tournaments in memory (validated like localStorage reads), its sync state,
+ * and the real client talking to the real handlers in-process. `server` decides who
+ * the server thinks is signed in (defaults to the device's own user).
+ */
+function device(user: string, store: ReturnType<typeof createMemorySyncStore>, clock: { now: number }) {
+  const items = new Map<string, unknown>();
+  let storageFull = false;
+  const local: LocalCollection & { items: Map<string, unknown> } = {
+    items,
+    read: () => [...items].map(([id, data]) => ({ id, data })),
+    apply({ upsert, remove }) {
+      // Like localStorage over its quota: the write throws and nothing changes
+      if (storageFull) return { rejected: [], saved: false };
+      const { tournaments, rejected } = tournamentsFromRecords(upsert);
+      for (const t of tournaments) items.set(t.id, serializeTournament(t));
+      for (const id of remove) items.delete(id);
+      return { rejected, saved: true };
+    },
+  };
+  let online = true;
+  let sessionUser: string | null = user;
+  let state = emptyCollectionState();
+  const api: SyncApi = inProcessApi(
+    { getUserId: async () => sessionUser, getStore: () => store },
+    user,
+    { online: () => online }
+  );
+  return {
+    local,
+    api,
+    get state() {
+      return state;
+    },
+    setOnline(value: boolean) {
+      online = value;
+    },
+    /** This browser's storage is full: writes of downloaded data fail */
+    setStorageFull(value: boolean) {
+      storageFull = value;
+    },
+    /** Another account signs in on this browser (the server session changes) */
+    switchSession(next: string | null) {
+      sessionUser = next;
+    },
+    /** A user edit (or delete), noted the way the provider does on a local change */
+    write(id: string, data: unknown | undefined) {
+      if (data === undefined) {
+        items.delete(id);
+        state = noteLocalChanges(noteLocalDeletes(state, [id], clock.now), local.read(), clock.now);
+      } else {
+        items.set(id, data);
+        state = noteLocalChanges(state, local.read(), clock.now);
+      }
+    },
+    name(id: string) {
+      return (items.get(id) as { name?: string } | undefined)?.name;
+    },
+    async sync(options: { shouldUpload?: (id: string) => boolean; api?: SyncApi; isActive?: () => boolean } = {}) {
+      const result = await syncCollection({
+        collection: 'tournaments',
+        api: options.api ?? api,
+        local,
+        state,
+        now: () => clock.now,
+        shouldUpload: options.shouldUpload ?? (() => true),
+        isActive: options.isActive,
+      });
+      state = result.state;
+      return result.outcome;
+    },
+  };
+}
+
+function setup() {
+  const clock = { now: T0 };
+  const store = createMemorySyncStore(() => new Date(clock.now));
+  return { clock, store, laptop: device('alice', store, clock), phone: device('alice', store, clock) };
+}
+
+/** Wrap an API so `hook` runs once, right before the first call of `method` returns; it gets the call's arguments */
+function interceptOnce(api: SyncApi, method: keyof SyncApi, hook: (...args: unknown[]) => Promise<void> | void): SyncApi {
+  let done = false;
+  const wrapped = { ...api };
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  (wrapped as any)[method] = async (...args: unknown[]) => {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const result = await (api as any)[method](...args);
+    if (!done) {
+      done = true;
+      await hook(...args);
+    }
+    return result;
+  };
+  return wrapped;
+}
+
+describe('two devices through the sync API', () => {
+  test('a tournament created on one device appears on the other, and edits flow both ways', async () => {
+    const { clock, store, laptop, phone } = setup();
+    laptop.write('t1', tournamentData('t1', 'Friday cup'));
+    expect(await laptop.sync()).toBe('synced');
+    expect(laptop.state.tracked.t1.version).toBe(1);
+
+    clock.now += 1000;
+    expect(await phone.sync()).toBe('synced');
+    expect(phone.name('t1')).toBe('Friday cup');
+
+    clock.now += 1000;
+    phone.write('t1', tournamentData('t1', 'Friday finals'));
+    await phone.sync();
+    clock.now += 1000;
+    await laptop.sync();
+    expect(laptop.name('t1')).toBe('Friday finals');
+    expect((await store.get('tournaments', 'alice', 't1'))?.version).toBe(2);
+    // Steady state: another pass changes nothing
+    await laptop.sync();
+    await phone.sync();
+    expect((await store.get('tournaments', 'alice', 't1'))?.version).toBe(2);
+  });
+
+  test('concurrent edits: the later edit wins even when it syncs second', async () => {
+    const { clock, laptop, phone } = setup();
+    laptop.write('t1', tournamentData('t1', 'original'));
+    await laptop.sync();
+    await phone.sync();
+
+    clock.now += 1000;
+    laptop.write('t1', tournamentData('t1', 'laptop edit (older)'));
+    clock.now += 1000;
+    phone.write('t1', tournamentData('t1', 'phone edit (newer)'));
+    clock.now += 1000;
+    await laptop.sync();
+    clock.now += 1000;
+    await phone.sync();
+    await laptop.sync();
+    expect(phone.name('t1')).toBe('phone edit (newer)');
+    expect(laptop.name('t1')).toBe('phone edit (newer)');
+  });
+
+  test('concurrent edits: an older edit that syncs second takes the server copy', async () => {
+    const { clock, laptop, phone } = setup();
+    laptop.write('t1', tournamentData('t1', 'original'));
+    await laptop.sync();
+    await phone.sync();
+
+    clock.now += 1000;
+    phone.write('t1', tournamentData('t1', 'phone edit (older)'));
+    clock.now += 1000;
+    laptop.write('t1', tournamentData('t1', 'laptop edit (newer)'));
+    await laptop.sync();
+    clock.now += 1000;
+    await phone.sync();
+    expect(phone.name('t1')).toBe('laptop edit (newer)');
+    expect(phone.state.changes).toEqual({});
+  });
+
+  test('the latest of several offline edits is what competes (Codex BM-8 review)', async () => {
+    const { clock, laptop, phone } = setup();
+    laptop.write('t1', tournamentData('t1', 'original'));
+    await laptop.sync();
+    await phone.sync();
+
+    phone.setOnline(false);
+    clock.now += 1000;
+    phone.write('t1', tournamentData('t1', 'phone edit 1'));
+    clock.now += 1000;
+    laptop.write('t1', tournamentData('t1', 'laptop edit'));
+    await laptop.sync();
+    clock.now += 1000;
+    phone.write('t1', tournamentData('t1', 'phone edit 2 (latest)'));
+    phone.setOnline(true);
+    await phone.sync();
+    await laptop.sync();
+    expect(laptop.name('t1')).toBe('phone edit 2 (latest)');
+  });
+
+  test('a stale write gets 409 and is settled by last write wins', async () => {
+    const { clock, store, laptop, phone } = setup();
+    laptop.write('t1', tournamentData('t1', 'original'));
+    await laptop.sync();
+    await phone.sync();
+
+    // The phone's list says version 1, but the server moves to 2 before its upload lands
+    clock.now += 1000;
+    phone.write('t1', tournamentData('t1', 'phone (newer)'));
+    const row = await store.get('tournaments', 'alice', 't1');
+    const racing = interceptOnce(phone.api, 'list', async () => {
+      await store.update('tournaments', 'alice', { id: 't1', name: 'server', data: tournamentData('t1', 'server (older)'), editedAt: new Date(T0 + 500) }, row!);
+    });
+    expect(await phone.sync({ api: racing })).toBe('synced');
+    const after = await store.get('tournaments', 'alice', 't1');
+    expect((after?.data as { name: string }).name).toBe('phone (newer)');
+    expect(after?.version).toBe(3);
+  });
+
+  test('an edit made while a download is in flight is not overwritten (Codex BM-8 review)', async () => {
+    const { clock, laptop, phone } = setup();
+    laptop.write('t1', tournamentData('t1', 'original'));
+    await laptop.sync();
+    await phone.sync();
+
+    clock.now += 1000;
+    laptop.write('t1', tournamentData('t1', 'laptop edit'));
+    await laptop.sync();
+
+    // The phone starts downloading the laptop's edit; the user scores a match meanwhile
+    clock.now += 1000;
+    const racing = interceptOnce(phone.api, 'get', () => {
+      phone.write('t1', tournamentData('t1', 'score entered during download'));
+    });
+    await phone.sync({ api: racing });
+    expect(phone.name('t1')).toBe('score entered during download');
+    // The follow-up pass (the edit's change event) uploads it: it is the latest edit
+    clock.now += 1000;
+    await phone.sync();
+    await laptop.sync();
+    expect(laptop.name('t1')).toBe('score entered during download');
+  });
+
+  test('an edit made while the list is in flight is not lost to an older server copy (Codex PR #7 review)', async () => {
+    const { clock, laptop, phone } = setup();
+    laptop.write('t1', tournamentData('t1', 'original'));
+    await laptop.sync();
+    await phone.sync();
+
+    clock.now += 1000;
+    laptop.write('t1', tournamentData('t1', 'laptop edit (older)'));
+    await laptop.sync();
+
+    // The phone lists (seeing the laptop's edit); the user edits t1 before the list returns
+    clock.now += 1000;
+    const racing = interceptOnce(phone.api, 'list', () => {
+      phone.write('t1', tournamentData('t1', 'phone edit during the list (newer)'));
+    });
+    await phone.sync({ api: racing });
+    expect(phone.name('t1')).toBe('phone edit during the list (newer)');
+    await laptop.sync();
+    expect(laptop.name('t1')).toBe('phone edit during the list (newer)');
+  });
+
+  test('an edit made while an earlier download is in flight is not overwritten by its own download (Codex PR #7 second review)', async () => {
+    const { clock, laptop, phone } = setup();
+    laptop.write('t1', tournamentData('t1', 'original'));
+    laptop.write('t2', tournamentData('t2', 'original'));
+    await laptop.sync();
+    await phone.sync();
+
+    clock.now += 1000;
+    laptop.write('t1', tournamentData('t1', 'laptop edit'));
+    laptop.write('t2', tournamentData('t2', 'laptop edit (older)'));
+    await laptop.sync();
+
+    // The phone plans both downloads; while the first is in flight the user edits the other record
+    clock.now += 1000;
+    let edited = '';
+    const racing = interceptOnce(phone.api, 'get', (_collection, id) => {
+      edited = id === 't1' ? 't2' : 't1';
+      phone.write(edited, tournamentData(edited, 'phone edit during a download (newer)'));
+    });
+    expect(await phone.sync({ api: racing })).toBe('synced');
+    expect(phone.name(edited)).toBe('phone edit during a download (newer)');
+    clock.now += 1000;
+    await phone.sync();
+    await laptop.sync();
+    expect(laptop.name(edited)).toBe('phone edit during a download (newer)');
+  });
+
+  test('a download this browser cannot store (storage full) keeps its old revision and is retried (Codex PR #7 third review)', async () => {
+    const { clock, laptop, phone } = setup();
+    laptop.write('t1', tournamentData('t1', 'original'));
+    await laptop.sync();
+    await phone.sync();
+
+    clock.now += 1000;
+    laptop.write('t1', tournamentData('t1', 'laptop edit'));
+    await laptop.sync();
+
+    // The phone can't save the download: the pass reports it and the revision stays the one it has
+    clock.now += 1000;
+    phone.setStorageFull(true);
+    expect(await phone.sync()).toBe('error');
+    expect(phone.name('t1')).toBe('original');
+    expect(phone.state.tracked.t1.version).toBe(1);
+
+    // Once there is room, the next pass downloads it
+    phone.setStorageFull(false);
+    expect(await phone.sync()).toBe('synced');
+    expect(phone.name('t1')).toBe('laptop edit');
+    expect(phone.state.tracked.t1.version).toBe(2);
+  });
+
+  test('a delete from another device this browser cannot store is retried, never uploaded again (Codex PR #7 third review)', async () => {
+    const { clock, store, laptop, phone } = setup();
+    laptop.write('t1', tournamentData('t1'));
+    await laptop.sync();
+    await phone.sync();
+
+    clock.now += 1000;
+    laptop.write('t1', undefined);
+    await laptop.sync();
+    expect(await store.get('tournaments', 'alice', 't1')).toBeNull();
+
+    clock.now += 1000;
+    phone.setStorageFull(true);
+    expect(await phone.sync()).toBe('error');
+    expect(phone.state.tracked.t1).toBeDefined();
+    phone.setStorageFull(false);
+    expect(await phone.sync()).toBe('synced');
+    expect(phone.name('t1')).toBeUndefined();
+    expect(await phone.sync()).toBe('synced');
+    expect(await store.get('tournaments', 'alice', 't1')).toBeNull();
+  });
+
+  test('recorded deletes propagate; a record that only went missing comes back (Codex BM-8 review)', async () => {
+    const { clock, store, laptop, phone } = setup();
+    laptop.write('t1', tournamentData('t1'));
+    laptop.write('t2', tournamentData('t2'));
+    await laptop.sync();
+    await phone.sync();
+
+    // Another tab wrote an older list over t2: missing, but nobody deleted it
+    phone.local.items.delete('t2');
+    await phone.sync();
+    expect(phone.name('t2')).toBe('Tournament t2');
+    expect(await store.get('tournaments', 'alice', 't2')).not.toBeNull();
+
+    // A real delete
+    clock.now += 1000;
+    laptop.write('t1', undefined);
+    await laptop.sync();
+    expect(await store.get('tournaments', 'alice', 't1')).toBeNull();
+    await phone.sync();
+    expect(phone.local.items.has('t1')).toBe(false);
+  });
+
+  test('an edit made offline to a record deleted elsewhere comes back', async () => {
+    const { clock, laptop, phone } = setup();
+    laptop.write('t2', tournamentData('t2'));
+    await laptop.sync();
+    await phone.sync();
+    clock.now += 1000;
+    laptop.write('t2', undefined);
+    await laptop.sync();
+    clock.now += 1000;
+    phone.write('t2', tournamentData('t2', 'edited after the delete'));
+    await phone.sync();
+    expect(phone.name('t2')).toBe('edited after the delete');
+    await laptop.sync();
+    expect(laptop.name('t2')).toBe('edited after the delete');
+  });
+
+  test('a delete retried after a 409 stays conditional (Codex BM-8 review)', async () => {
+    const { clock, store, laptop, phone } = setup();
+    const tablet = device('alice', store, clock);
+    laptop.write('t1', tournamentData('t1', 'original'));
+    await laptop.sync();
+    await phone.sync();
+    await tablet.sync();
+
+    clock.now += 1000;
+    tablet.write('t1', tournamentData('t1', 'tablet edit (older than the delete)'));
+    clock.now += 1000;
+    laptop.write('t1', undefined);
+    clock.now += 1000;
+    // The tablet's older edit lands after the laptop listed, so the laptop's delete gets a 409.
+    // The delete is newer, so it is retried; before the retry the phone saves an even newer edit.
+    let retried = false;
+    const racing: SyncApi = {
+      ...interceptOnce(laptop.api, 'list', async () => {
+        await tablet.sync();
+      }),
+      remove: async (collection, id, base) => {
+        const result = await laptop.api.remove(collection, id, base);
+        if (!result.ok && result.status === 409 && !retried) {
+          retried = true;
+          clock.now += 1000;
+          phone.write('t1', tournamentData('t1', 'phone edit (newest)'));
+          await phone.sync();
+        }
+        return result;
+      },
+    };
+    await laptop.sync({ api: racing });
+    expect(retried).toBe(true);
+    // The retry named the revision it compared, so it couldn't delete the phone's newer edit
+    const row = await store.get('tournaments', 'alice', 't1');
+    expect((row?.data as { name: string }).name).toBe('phone edit (newest)');
+    // ...and the laptop, whose delete lost to the newer edit, gets that edit back
+    expect(laptop.name('t1')).toBe('phone edit (newest)');
+  });
+
+  test('a re-created row is downloaded instead of looking unchanged (Codex BM-8 review)', async () => {
+    const { clock, store, laptop, phone } = setup();
+    laptop.write('t1', tournamentData('t1', 'original'));
+    await laptop.sync();
+    await phone.sync();
+
+    // Between the phone's passes the row is deleted and created again: version 1 both times
+    clock.now += 1000;
+    laptop.write('t1', undefined);
+    await laptop.sync();
+    clock.now += 1000;
+    laptop.write('t1', tournamentData('t1', 'replacement'));
+    await laptop.sync();
+    expect((await store.get('tournaments', 'alice', 't1'))?.version).toBe(1);
+
+    await phone.sync();
+    expect(phone.name('t1')).toBe('replacement');
+  });
+
+  test('work for a signed-out account never lands in the next account (Codex BM-8 review)', async () => {
+    const { store, laptop } = setup();
+    laptop.write('t1', tournamentData('t1', "Alice's"));
+    // Bob signs in on this browser while Alice's pass is about to upload
+    laptop.switchSession('bob');
+    expect(await laptop.sync()).toBe('unauthorized');
+    expect(await store.list('tournaments', 'bob')).toEqual([]);
+    expect(await store.list('tournaments', 'alice')).toEqual([]);
+  });
+
+  test('a cancelled pass stops before its next request and writes nothing locally', async () => {
+    const { store, laptop } = setup();
+    await store.insert('tournaments', 'alice', { id: 't1', name: 'x', data: tournamentData('t1') });
+    let active = true;
+    const cancelling = interceptOnce(laptop.api, 'list', () => {
+      active = false; // signed out while the list was in flight
+    });
+    expect(await laptop.sync({ api: cancelling, isActive: () => active })).toBe('cancelled');
+    expect(laptop.local.items.size).toBe(0);
+  });
+
+  test('records this app cannot read are left alone', async () => {
+    const { store, phone } = setup();
+    await store.insert('tournaments', 'alice', { id: 'future', name: 'x', data: { id: 'future', format: 'from-the-future' } });
+    phone.write('future', tournamentData('future', 'local copy'));
+    expect(await phone.sync({ shouldUpload: () => false })).toBe('synced');
+    expect(phone.name('future')).toBe('local copy');
+    expect(phone.state.tracked.future).toBeUndefined();
+  });
+
+  test('offline, signed out and unconfigured passes keep local data and report why', async () => {
+    const { laptop, store } = setup();
+    laptop.write('t1', tournamentData('t1'));
+    laptop.setOnline(false);
+    expect(await laptop.sync()).toBe('offline');
+    expect(laptop.local.items.has('t1')).toBe(true);
+
+    const local = laptop.local;
+    const run = (api: SyncApi) =>
+      syncCollection({ collection: 'tournaments', api, local, state: emptyCollectionState(), now: () => T0, shouldUpload: () => true });
+    expect((await run(inProcessApi(depsFor(null, store), 'alice'))).outcome).toBe('unauthorized');
+    expect((await run(inProcessApi(depsFor('alice', null), 'alice'))).outcome).toBe('unavailable');
+    expect(store.rows.size).toBe(0);
+
+    laptop.setOnline(true);
+    expect(await laptop.sync()).toBe('synced');
+    expect(store.rows.size).toBe(1);
+  });
+
+  test("another account never sees or overwrites this account's rows", async () => {
+    const { clock, store, laptop } = setup();
+    const bobDevice = device('bob', store, clock);
+    laptop.write('shared-id', tournamentData('shared-id', 'Alice copy'));
+    bobDevice.write('shared-id', tournamentData('shared-id', 'Bob copy'));
+    await laptop.sync();
+    await bobDevice.sync();
+    expect((await store.get('tournaments', 'alice', 'shared-id'))?.name).toBe('Alice copy');
+    expect((await store.get('tournaments', 'bob', 'shared-id'))?.name).toBe('Bob copy');
+    await laptop.sync();
+    expect(laptop.name('shared-id')).toBe('Alice copy');
+  });
+
+  test('server stores the edit time, capped at its own clock', async () => {
+    const { clock, store, laptop } = setup();
+    laptop.write('t1', tournamentData('t1'));
+    await laptop.sync();
+    clock.now += 60_000;
+    const editedAt = clock.now;
+    laptop.write('t1', tournamentData('t1', 'edited offline'));
+    clock.now += 60_000;
+    await laptop.sync();
+    expect((await store.get('tournaments', 'alice', 't1'))?.updatedAt).toBe(new Date(editedAt).toISOString());
+
+    const future = await laptop.api.put('tournaments', 't9', tournamentData('t9'), null, clock.now + 86_400_000);
+    expect(future.ok && future.value.updatedAt).toBe(new Date(clock.now).toISOString());
+  });
+});
