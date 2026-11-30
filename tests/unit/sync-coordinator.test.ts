@@ -55,7 +55,7 @@ function browser() {
         for (const record of upsert) items.set(record.id, record.data);
       }
       for (const id of remove) items.delete(id);
-      return { rejected };
+      return { rejected, saved: true };
     },
   });
   const locals = { tournaments: collection(tournaments, 'tournaments'), 'player-lists': collection(lists, 'player-lists') };

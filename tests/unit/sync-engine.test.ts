@@ -365,14 +365,17 @@ describe('sync meta', () => {
  */
 function device(user: string, store: ReturnType<typeof createMemorySyncStore>, clock: { now: number }) {
   const items = new Map<string, unknown>();
+  let storageFull = false;
   const local: LocalCollection & { items: Map<string, unknown> } = {
     items,
     read: () => [...items].map(([id, data]) => ({ id, data })),
     apply({ upsert, remove }) {
+      // Like localStorage over its quota: the write throws and nothing changes
+      if (storageFull) return { rejected: [], saved: false };
       const { tournaments, rejected } = tournamentsFromRecords(upsert);
       for (const t of tournaments) items.set(t.id, serializeTournament(t));
       for (const id of remove) items.delete(id);
-      return { rejected };
+      return { rejected, saved: true };
     },
   };
   let online = true;
@@ -391,6 +394,10 @@ function device(user: string, store: ReturnType<typeof createMemorySyncStore>, c
     },
     setOnline(value: boolean) {
       online = value;
+    },
+    /** This browser's storage is full: writes of downloaded data fail */
+    setStorageFull(value: boolean) {
+      storageFull = value;
     },
     /** Another account signs in on this browser (the server session changes) */
     switchSession(next: string | null) {
@@ -617,6 +624,52 @@ describe('two devices through the sync API', () => {
     await phone.sync();
     await laptop.sync();
     expect(laptop.name(edited)).toBe('phone edit during a download (newer)');
+  });
+
+  test('a download this browser cannot store (storage full) keeps its old revision and is retried (Codex PR #7 third review)', async () => {
+    const { clock, laptop, phone } = setup();
+    laptop.write('t1', tournamentData('t1', 'original'));
+    await laptop.sync();
+    await phone.sync();
+
+    clock.now += 1000;
+    laptop.write('t1', tournamentData('t1', 'laptop edit'));
+    await laptop.sync();
+
+    // The phone can't save the download: the pass reports it and the revision stays the one it has
+    clock.now += 1000;
+    phone.setStorageFull(true);
+    expect(await phone.sync()).toBe('error');
+    expect(phone.name('t1')).toBe('original');
+    expect(phone.state.tracked.t1.version).toBe(1);
+
+    // Once there is room, the next pass downloads it
+    phone.setStorageFull(false);
+    expect(await phone.sync()).toBe('synced');
+    expect(phone.name('t1')).toBe('laptop edit');
+    expect(phone.state.tracked.t1.version).toBe(2);
+  });
+
+  test('a delete from another device this browser cannot store is retried, never uploaded again (Codex PR #7 third review)', async () => {
+    const { clock, store, laptop, phone } = setup();
+    laptop.write('t1', tournamentData('t1'));
+    await laptop.sync();
+    await phone.sync();
+
+    clock.now += 1000;
+    laptop.write('t1', undefined);
+    await laptop.sync();
+    expect(await store.get('tournaments', 'alice', 't1')).toBeNull();
+
+    clock.now += 1000;
+    phone.setStorageFull(true);
+    expect(await phone.sync()).toBe('error');
+    expect(phone.state.tracked.t1).toBeDefined();
+    phone.setStorageFull(false);
+    expect(await phone.sync()).toBe('synced');
+    expect(phone.name('t1')).toBeUndefined();
+    expect(await phone.sync()).toBe('synced');
+    expect(await store.get('tournaments', 'alice', 't1')).toBeNull();
   });
 
   test('recorded deletes propagate; a record that only went missing comes back (Codex BM-8 review)', async () => {

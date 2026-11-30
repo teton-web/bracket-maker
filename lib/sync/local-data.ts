@@ -85,8 +85,8 @@ export const localPlayerLists: LocalCollection = {
       else rejected.push(record.id);
     }
     for (const id of remove) byId.delete(id);
-    savePlayerLists([...byId.values()]);
+    if (!savePlayerLists([...byId.values()])) return { rejected, saved: false };
     announceDataChange(SYNCED_DATA_APPLIED_EVENT, 'player-lists');
-    return { rejected };
+    return { rejected, saved: true };
   },
 };

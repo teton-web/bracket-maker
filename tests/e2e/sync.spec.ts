@@ -46,6 +46,26 @@ async function seedGuestData(page: Page) {
 
 const syncStatus = (page: Page) => page.locator('header').getByTestId('sync-status').first();
 
+/** Make this page's localStorage refuse writes of saved data, as when it is over its quota. */
+async function setStorageFull(page: Page, full: boolean) {
+  await page.evaluate(
+    ({ keys, full }) => {
+      const w = window as unknown as { realSetItem?: Storage['setItem'] };
+      w.realSetItem ??= Storage.prototype.setItem;
+      const realSetItem = w.realSetItem;
+      Storage.prototype.setItem = full
+        ? function (this: Storage, key: string, value: string) {
+            if (key === keys.TOURNAMENTS || key === keys.PLAYER_LISTS) {
+              throw new DOMException('The quota has been exceeded.', 'QuotaExceededError');
+            }
+            return realSetItem.call(this, key, value);
+          }
+        : realSetItem;
+    },
+    { keys: STORAGE_KEYS, full }
+  );
+}
+
 test.describe('Sync API without a session', () => {
   test('answers 401 on every method', async ({ request }) => {
     for (const path of ['/api/sync/tournaments', '/api/sync/player-lists', '/api/sync/unknown']) {
@@ -263,6 +283,58 @@ test.describe('Signed in (mocked session)', () => {
     await expect.poll(() => api.records.get(key)?.version).toBe(3);
     expect(api.records.get(key)?.data).toMatchObject({ name: 'Friday league', players });
     await other.close();
+  });
+
+  test('downloads this browser cannot store (storage full) are retried, not reported synced (Codex PR #7 third review)', async ({
+    page,
+  }) => {
+    const api = await mockSyncApi(page);
+    await page.reload();
+    await page.getByTestId('import-prompt').getByRole('button', { name: 'Import to my account' }).click();
+    const keys = { tournament: 'tournaments/guest-tournament-1', list: 'player-lists/guest-list-1' };
+    await expect.poll(() => [api.records.get(keys.tournament)?.version, api.records.get(keys.list)?.version]).toEqual([1, 1]);
+    await page.goto('/tournament/guest-tournament-1');
+    const title = page.getByRole('heading', { level: 1 });
+    await expect(title).toHaveText('Guest Cup');
+    await expect(syncStatus(page)).toHaveAttribute('data-status', 'synced');
+
+    const storedNames = () =>
+      page.evaluate(
+        (k) => [k.TOURNAMENTS, k.PLAYER_LISTS].map((key) => JSON.parse(localStorage.getItem(key) ?? '[]')[0]?.name),
+        STORAGE_KEYS
+      );
+    const trackedVersions = () =>
+      page.evaluate((userId) => {
+        const { collections } = JSON.parse(localStorage.getItem(`bracket-maker-sync:${userId}`) ?? '{}');
+        return [collections.tournaments.tracked['guest-tournament-1']?.version, collections['player-lists'].tracked['guest-list-1']?.version];
+      }, USER.id);
+
+    // Another device renames both
+    for (const [key, name] of [
+      [keys.tournament, 'Guest Cup final'],
+      [keys.list, 'Friday league'],
+    ] as const) {
+      const record = api.records.get(key)!;
+      const updatedAt = new Date().toISOString();
+      api.records.set(key, { ...record, name, data: { ...(record.data as Record<string, unknown>), name }, version: 2, updatedAt });
+    }
+
+    // This browser's storage is full: the pass can't save either download and says so
+    await setStorageFull(page, true);
+    await page.evaluate(() => window.dispatchEvent(new Event('online')));
+    await expect(syncStatus(page)).toHaveAttribute('data-status', 'error');
+    expect(await trackedVersions()).toEqual([1, 1]);
+    expect(await storedNames()).toEqual(['Guest Cup', 'Friday regulars']);
+    // The page keeps showing what is saved
+    await expect(title).toHaveText('Guest Cup');
+
+    // With room again, the next pass downloads both
+    await setStorageFull(page, false);
+    await page.evaluate(() => window.dispatchEvent(new Event('online')));
+    await expect.poll(storedNames).toEqual(['Guest Cup final', 'Friday league']);
+    await expect(syncStatus(page)).toHaveAttribute('data-status', 'synced');
+    expect(await trackedVersions()).toEqual([2, 2]);
+    await expect(title).toHaveText('Guest Cup final');
   });
 
   test('shows Sync off when the server has no database', async ({ page }) => {

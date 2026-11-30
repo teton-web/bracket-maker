@@ -61,8 +61,9 @@ interface TournamentContextType {
   /**
    * Store server copies from cloud sync and drop tournaments deleted on another device.
    * Unlike the actions above it doesn't announce a local change, so sync doesn't upload it back.
+   * Returns false when they couldn't be saved (storage full); nothing changes then.
    */
-  applySyncedTournaments: (changes: { upsert: Tournament[]; remove: string[] }) => void;
+  applySyncedTournaments: (changes: { upsert: Tournament[]; remove: string[] }) => boolean;
 }
 
 // Helper to serialize tournaments for storage
@@ -151,9 +152,10 @@ export function TournamentProvider({
 
   const findTournament = (id: string) => tournamentsRef.current.find((t) => t.id === id);
 
-  const writeTournaments = useCallback((updated: Tournament[]) => {
-    tournamentsRef.current = updated;
-    setRawTournaments([...serializeTournaments(updated), ...invalidEntriesRef.current]);
+  const writeTournaments = useCallback((updated: Tournament[], options?: { onlyIfSaved?: boolean }) => {
+    const saved = setRawTournaments([...serializeTournaments(updated), ...invalidEntriesRef.current], options);
+    if (saved || !options?.onlyIfSaved) tournamentsRef.current = updated;
+    return saved;
   }, [setRawTournaments]);
 
   // Update localStorage when the user changes tournaments; `deleted` names ids the user removed
@@ -170,8 +172,10 @@ export function TournamentProvider({
         tournamentsRef.current.filter((t) => !removed.has(t.id)).map((t) => [t.id, t] as const)
       );
       for (const tournament of upsert) byId.set(tournament.id, tournament);
-      writeTournaments([...byId.values()]);
+      // Only if saved: sync then knows to keep the revision it had and try again later
+      if (!writeTournaments([...byId.values()], { onlyIfSaved: true })) return false;
       setCurrentTournamentState((current) => (current ? (byId.get(current.id) ?? null) : current));
+      return true;
     },
     [writeTournaments]
   );

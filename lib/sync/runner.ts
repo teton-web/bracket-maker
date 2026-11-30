@@ -37,8 +37,11 @@ export interface SyncApi {
 /** This browser's copy of one collection (localStorage in the app). */
 export interface LocalCollection {
   read(): LocalItem[];
-  /** Store server copies and drop deleted records. Returns the ids whose data it couldn't use. */
-  apply(changes: { upsert: SyncRecord[]; remove: string[] }): { rejected: string[] };
+  /**
+   * Store server copies and drop deleted records. `rejected`: the ids whose data it couldn't
+   * use. `saved`: false when the write failed (storage full) and nothing changed.
+   */
+  apply(changes: { upsert: SyncRecord[]; remove: string[] }): { rejected: string[]; saved: boolean };
 }
 
 export type SyncOutcome = 'synced' | 'unauthorized' | 'unavailable' | 'offline' | 'error' | 'cancelled';
@@ -126,6 +129,16 @@ export async function syncCollection(input: SyncCollectionInput): Promise<{ stat
   };
 
   /**
+   * Drop the local copy of a record deleted on the server. If it can't be stored, the
+   * record stays tracked so a later pass drops it, rather than uploading it again.
+   */
+  const dropLocal = (id: string): SyncOutcome => {
+    if (!local.apply({ upsert: [], remove: [id] }).saved) return 'error';
+    forget(id);
+    return 'synced';
+  };
+
+  /**
    * Store the server copy, unless the local record changed since `expectedHash` was read:
    * an edit made while a request was in flight is never overwritten. The edit's change
    * event schedules another pass, which settles it by last write wins.
@@ -133,7 +146,10 @@ export async function syncCollection(input: SyncCollectionInput): Promise<{ stat
   const takeServerCopy = (record: SyncRecord, expectedHash: string | null): SyncOutcome => {
     if (!active()) return 'cancelled';
     if (localHash(record.id) !== expectedHash) return 'synced';
-    const { rejected } = local.apply({ upsert: [record], remove: [] });
+    const { rejected, saved } = local.apply({ upsert: [record], remove: [] });
+    // Not stored (storage full): keep the revision this browser has, so a later pass
+    // downloads it again instead of taking the old copy for this revision
+    if (!saved) return 'error';
     if (rejected.includes(record.id)) {
       // Data this version of the app can't read: leave the local copy alone
       forget(record.id);
@@ -198,10 +214,7 @@ export async function syncCollection(input: SyncCollectionInput): Promise<{ stat
         if (result.status === 404) {
           // Deleted since the list: drop an unchanged local copy, keep anything else for the next pass
           const tracked = state.tracked[action.id];
-          if (tracked && localHash(action.id) === tracked.hash) {
-            local.apply({ upsert: [], remove: [action.id] });
-            forget(action.id);
-          }
+          if (tracked && localHash(action.id) === tracked.hash) return dropLocal(action.id);
           return 'synced';
         }
         return outcomeForStatus(result.status);
@@ -211,10 +224,7 @@ export async function syncCollection(input: SyncCollectionInput): Promise<{ stat
       case 'delete-local': {
         // Only an unchanged copy; an edit made since planning is uploaded by the next pass
         const tracked = state.tracked[action.id];
-        if (tracked && localHash(action.id) === tracked.hash) {
-          local.apply({ upsert: [], remove: [action.id] });
-          forget(action.id);
-        }
+        if (tracked && localHash(action.id) === tracked.hash) return dropLocal(action.id);
         return 'synced';
       }
       case 'forget':

@@ -140,8 +140,8 @@ export function SyncProvider({
         read: readLocalTournaments,
         apply({ upsert, remove }) {
           const { tournaments, rejected } = tournamentsFromRecords(upsert);
-          applyTournamentsRef.current({ upsert: tournaments, remove });
-          return { rejected };
+          const saved = applyTournamentsRef.current({ upsert: tournaments, remove });
+          return { rejected, saved };
         },
       },
       'player-lists': localPlayerLists,

@@ -14,10 +14,13 @@ function parseStored<T>(item: string | null, initialValue: T): T {
   }
 }
 
-export function useLocalStorage<T>(
-  key: string,
-  initialValue: T
-): [T, (value: T | ((val: T) => T)) => void] {
+/**
+ * `onlyIfSaved`: change the value only if it can be saved (otherwise the value changes in
+ * this tab even when the write fails). The setter returns whether the write succeeded.
+ */
+export type SetStoredValue<T> = (value: T | ((val: T) => T), options?: { onlyIfSaved?: boolean }) => boolean;
+
+export function useLocalStorage<T>(key: string, initialValue: T): [T, SetStoredValue<T>] {
   const [storedValue, setStoredValue] = useState<T>(() => {
     if (typeof window === 'undefined') {
       return initialValue;
@@ -50,16 +53,19 @@ export function useLocalStorage<T>(
     return () => window.removeEventListener('storage', onStorage);
   }, [key]);
 
-  const setValue = (value: T | ((val: T) => T)) => {
+  const setValue: SetStoredValue<T> = (value, options = {}) => {
     try {
       const valueToStore =
         value instanceof Function ? value(storedValue) : value;
-      setStoredValue(valueToStore);
+      if (!options.onlyIfSaved) setStoredValue(valueToStore);
       if (typeof window !== 'undefined') {
         window.localStorage.setItem(key, JSON.stringify(valueToStore));
       }
+      if (options.onlyIfSaved) setStoredValue(valueToStore);
+      return true;
     } catch (error) {
       console.error(error);
+      return false;
     }
   };
 
