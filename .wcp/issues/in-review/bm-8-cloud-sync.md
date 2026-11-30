@@ -34,13 +34,13 @@ files:
   - tests/e2e/sync.spec.ts
   - README.md
   - AGENTS.md
-commit: "c8cfc5029310c2168da1a3ace98f192c994b45f7"
+commit: "6d0d8bf4a8eb9ffb45e2461fac55ec5cc9468d2a"
 reason: ""
 ---
 
 Store signed-in users' tournaments and player lists in Neon Postgres. Teton BM-8. Plan: BM-5. Depends on Phase 1 (BM-7).
 
-Done on local `dev`, not pushed. Commits: a07b775 (feature), 423ddce and c8cfc50 (Codex review fixes, on top; existing commits not rewritten).
+Done on local `dev` (== origin/bm-8-9-sync-share at ecdf3b1, PR #7); the PR #7 review fix is on top, not pushed. Commits on `dev`: 5854eaf (feature), f1aa20b and 0515c0d (Codex review fixes), 6d0d8bf (PR #7 Codex review fixes). The ids below (a07b775, 423ddce, c8cfc50) are the same work before the rebase; they survive on `backup/dev-pre-rebase-20261129`.
 
 - Drizzle 0.45.4 + @neondatabase/serverless 1.2.1 (1.2.2 was 2 days old) + drizzle-kit 0.31.11. `drizzle/0000_sync_tables.sql`: tournaments and player_lists (id, owner_id, name, data jsonb, version, updated_at, created_at), primary key (id, owner_id) because ids are made in the browser, index on owner_id.
 - `app/api/sync/[collection]` and `/[id]` with injected deps (`lib/sync/handlers.ts`): 401 first, 403 when `X-Sync-User` isn't the session user, owner-scoped 404, 409 with the current record on a stale revision (version + created_at), 503 without DATABASE_URL. Lazy DB client (`lib/db/client.ts`).
@@ -55,3 +55,12 @@ Verified locally:
 - At c8cfc50 / HEAD bca7d6c: unit 144/144, lint, both typechecks, build, no-env build; Chromium e2e 85/85 with `--workers=2`. With the default 6 workers the machine's renderers crashed (`Target crashed`, `ERR_INSUFFICIENT_RESOURCES`) in the heavy elimination/data/pages specs; commit 44bbd02, which had passed 82/82, crashed the same way, so it is machine memory pressure, not these changes.
 - Against the dev branch with throwaway owner ids (rows removed, 0 left): create / revision update / stale 409 / delete + re-create / old-generation 409 / 403 for a switched session / millisecond revision on a microsecond created_at row.
 - Not verified end to end: a real signed-in browser session (no account created, no email sent). The signed-in UI ran in e2e against a mocked Neon Auth session and sync API.
+
+PR #7 Codex GitHub review (2026-11-29): 3 findings, all real, all fixed in 6d0d8bf with regression tests (each fails with its fix reverted). None declined.
+- P1 `lib/sync/runner.ts`, edit during the list request: planning used change notes from before `api.list()`, so an edit made while it was in flight had no (or an older) time, lost to a newer server copy, and the pull overwrote it. The runner now re-reads the stored notes once the list returns (`readNotes`, from the coordinator's localStorage copy, merged with `mergeConcurrentNotes`) and notes any unrecorded edit, then plans. Tests: coordinator "an edit made while the list request is in flight…" and engine "an edit made while the list is in flight…" fail without it; coordinator "…competes with the time it was made…" fails if only the `now()` fallback is kept (an older local edit would beat a newer remote one).
+- P2 `lib/sync/coordinator.ts`, delete during the first upload: `noteLocalChanges` dropped the deleted id from `pending` before `noteLocalDeletes` ran, so no delete was noted and the next pass downloaded the record again. `recordLocalChange` now records deletes first, and `noteLocalChanges` keeps a delete note for a pending record that isn't tracked yet while it stays gone; without that a later change in the same collection would drop it. After a pass, `mergeConcurrentNotes` keeps notes only for tracked records (a delete of a record that never uploaded is done) and not for content the server copy already has. Tests: coordinator "a new record deleted while its first upload is in flight stays deleted", "that delete survives other changes…", "…never uploaded leaves no bookkeeping behind", plus engine tests for both rules.
+- P2 `components/player/PlayerListManager.tsx`, stale editor: `listName` / `players` were set when a list was selected, so after sync updated it while being viewed, Edit opened the old values and Update wrote them over the download. Edit now loads the editor from the list as saved (also drops values left by a cancelled edit). Test: e2e sync.spec "editing a player list starts from the copy sync downloaded while it was open" (fails with `Friday regulars` instead of `Friday league` without the fix).
+- `codex review --commit HEAD` on 6d0d8bf: no actionable findings.
+
+Verified at 6d0d8bf: lint 0 errors / 1 warning (AccountMenu, existing), typecheck, test:typecheck, unit 152/152, `bun run build` (Next loads `.env.production.local` and `.env.local` for `next build` by default; the build makes no DB connection). E2E_RESULT_PLACEHOLDER No database touched: e2e ran with `DATABASE_URL` set to empty for `next dev` (`bun --env-file=test-results/no-database.env x playwright …`), so the share pages took the unconfigured 404 path; no db:migrate.
+- Suggestion from the bracket-maker-a3 seat (not changed here): sync.spec "a tournament created while signed in still uploads after a reload" spends ~29 s on setup under heavy load (two reloads plus cold compiles) and can hit the 30 s timeout; `test.slow()` on it would make it robust.
