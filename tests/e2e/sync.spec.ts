@@ -1,96 +1,12 @@
-import { expect, test, type Page, type Route } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
 import { createTournament, resetApp, STORAGE_KEYS } from '../fixtures/test-utils';
+import { E2E_USER as USER, mockSession, mockSyncApi } from '../fixtures/auth-mocks';
 
 // WCP bm-8: cloud sync. Guests are unchanged and never call the sync API; the real API
 // answers 401 without a session. The signed-in UI (import prompt, sync status) is driven
 // with a mocked Neon Auth session and a mocked sync API: no real account is created and
 // no email is sent. The real signed-in round trip to Postgres is covered by the unit
 // tests against the same handlers (tests/unit/sync-*.test.ts), not here.
-
-const USER = { id: 'e2e-user-1', email: 'player@example.test' };
-
-interface FakeRecord {
-  id: string;
-  name: string;
-  data: unknown;
-  version: number;
-  updatedAt: string;
-  createdAt: string;
-}
-
-/** Signed-in session for the browser's Neon Auth client. */
-async function mockSession(page: Page) {
-  await page.route('**/api/auth/get-session**', (route) =>
-    route.fulfill({
-      json: {
-        session: {
-          id: 'e2e-session',
-          userId: USER.id,
-          token: 'e2e-token',
-          expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
-          createdAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
-        },
-        user: {
-          id: USER.id,
-          email: USER.email,
-          emailVerified: true,
-          name: 'E2E Player',
-          createdAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
-        },
-      },
-    })
-  );
-}
-
-/** A minimal sync API in the test: the same responses as app/api/sync for one user. */
-async function mockSyncApi(page: Page, options: { status?: number } = {}) {
-  const records = new Map<string, FakeRecord>();
-  const writes: string[] = [];
-  await page.route('**/api/sync/**', async (route: Route) => {
-    if (options.status) return route.fulfill({ status: options.status, json: { error: 'mocked' } });
-    const request = route.request();
-    const [, , , collection, id] = new URL(request.url()).pathname.split('/');
-    const key = `${collection}/${id}`;
-    if (!id) {
-      const list = [...records.entries()]
-        .filter(([k]) => k.startsWith(`${collection}/`))
-        .map(([, { id, name, version, updatedAt, createdAt }]) => ({ id, name, version, updatedAt, createdAt }));
-      return route.fulfill({ json: { records: list } });
-    }
-    if (request.method() === 'GET') {
-      const record = records.get(key);
-      return record ? route.fulfill({ json: { record } }) : route.fulfill({ status: 404, json: { error: 'not-found' } });
-    }
-    if (request.method() === 'PUT') {
-      const body = request.postDataJSON() as { data: { name: string }; baseVersion: number | null };
-      const existing = records.get(key);
-      if (existing && existing.version !== body.baseVersion) {
-        return route.fulfill({ status: 409, json: { error: 'version-conflict', record: existing } });
-      }
-      const now = new Date().toISOString();
-      const record = {
-        id,
-        name: body.data.name,
-        data: body.data,
-        version: (existing?.version ?? 0) + 1,
-        updatedAt: now,
-        createdAt: existing?.createdAt ?? now,
-      };
-      records.set(key, record);
-      writes.push(key);
-      return route.fulfill({ status: existing ? 200 : 201, json: { record } });
-    }
-    if (request.method() === 'DELETE') {
-      records.delete(key);
-      writes.push(`delete ${key}`);
-      return route.fulfill({ status: 204 });
-    }
-    return route.fulfill({ status: 405 });
-  });
-  return { records, writes };
-}
 
 /** Guest data saved in this browser before signing in. */
 async function seedGuestData(page: Page) {

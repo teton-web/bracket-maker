@@ -27,6 +27,7 @@ Pick the format when you create a tournament (`lib/bracket.ts`):
 - **History and stats.** The History page lists completed tournaments. The Stats page ranks players by wins, losses, win rate and tournaments played.
 - **Export.** Download the bracket as a PNG image, and a completed tournament as JSON or CSV.
 - **Backup and restore.** Download all tournaments and player lists as one JSON file from the header. A restore can replace existing data or merge into it.
+- **Share links.** Signed-in owners can share a synced tournament as a read-only link (see [Share links](#share-links)).
 - **Light, dark and system themes.** Pick one from the header. The choice is saved in localStorage (`bracket-maker-theme`) and applied before the page paints. System follows the operating system setting and is the default.
 
 ## Accounts
@@ -62,6 +63,16 @@ bun --env-file=.env.local run db:migrate              # apply migrations
 ```
 
 `db:migrate` loads no `.env` file itself; pass one with `--env-file`. It prints only the Neon endpoint id from `DATABASE_URL` and refuses the production endpoint unless `ALLOW_PROD_MIGRATION=1` is set. `drizzle.config.ts` has no credentials, so `drizzle-kit migrate` and `push` can't skip that check.
+
+### Share links
+
+On a tournament page, **Share** lets a signed-in owner create, copy and revoke read-only links to a tournament that has synced to their account. Guests see a hint to sign in instead.
+
+- A link is `/t/<slug>`, where the slug is 128 random bits from the platform CSPRNG in base64url (22 characters). Anyone with it can view the bracket without signing in: the same bracket view with no score entry, overrides or advance buttons.
+- Revoking a link, deleting the tournament, an unknown slug, or a server with no `DATABASE_URL` all give a 404. The page and its OG / Twitter image are rendered per request and never cached, so a revoked link stops working at once and its image shows no data.
+- The page sets OG and Twitter metadata (tournament name, format, and status or champion), a generated 1200×630 image, and `noindex`.
+- `/api/shares` (create, list) and `/api/shares/[slug]` (revoke) follow the sync API's rules: 401 without a session, 404 for anything you don't own.
+- The `shares` table (`slug`, `tournament_id`, `owner_id`, `created_at`, `revoked_at`) references the tournament's `(id, owner_id)` key with `ON DELETE CASCADE`.
 
 ## Getting started
 
@@ -121,9 +132,11 @@ bracket-maker/
 │   ├── stats/            # Player statistics
 │   ├── auth/             # Sign in, sign up, verify email, password reset
 │   ├── account/          # Signed-in account page
+│   ├── t/[slug]/         # Public read-only share page and OG image
 │   ├── api/auth/         # Neon Auth route handler
-│   └── api/sync/         # Cloud sync API (signed-in users)
-├── components/           # React components (bracket, match, player, auth, layout, sync, ui)
+│   ├── api/sync/         # Cloud sync API (signed-in users)
+│   └── api/shares/       # Share link API (signed-in owners)
+├── components/           # React components (bracket, match, player, auth, layout, sync, share, ui)
 ├── contexts/             # Tournament state (TournamentContext)
 ├── hooks/                # useLocalStorage, useTheme, useHydrated
 ├── lib/
@@ -134,10 +147,11 @@ bracket-maker/
 │   ├── validators.ts     # Zod schemas for stored data
 │   ├── auth/             # Neon Auth setup
 │   ├── db/               # Drizzle schema, lazy Neon client, migration guard
-│   └── sync/             # Cloud sync: API handlers, stores, client engine
+│   ├── sync/             # Cloud sync: API handlers, stores, client engine
+│   └── share/            # Share links: slugs, API handlers, store, OG image
 ├── drizzle/              # Checked-in SQL migrations
 ├── scripts/db-migrate.ts # Guarded migration runner
-├── proxy.ts              # Protects /account only
+├── proxy.ts              # Protects /account only (/t share pages stay public)
 ├── types/                # Shared TypeScript types
 └── tests/                # Unit tests (tests/unit) and Playwright specs (tests/e2e)
 ```

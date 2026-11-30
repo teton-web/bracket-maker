@@ -55,7 +55,8 @@ interface ReactFlowBracketProps {
   groupStageComplete?: boolean;
   swissQualificationComplete?: boolean;
   winner?: Player | null;
-  onMatchClick: (match: Match) => void;
+  /** Omit for a read-only bracket */
+  onMatchClick?: (match: Match) => void;
   onOverrideClick?: (match: Match) => void;
   onAdvanceSwissRound?: () => void;
   onAdvanceToKnockout?: () => void;

@@ -125,11 +125,12 @@ function GroupNodeComponent({ data }: NodeProps & { data: GroupNodeData }) {
               return (
                 <motion.div
                   key={match.id}
-                  whileHover={{ scale: 1.02 }}
+                  whileHover={onMatchClick ? { scale: 1.02 } : undefined}
                   onClick={() => onMatchClick?.(match)}
                   className={cn(
-                    'flex items-center justify-between px-2 py-1.5 rounded cursor-pointer',
-                    'bg-white/5 hover:bg-white/10 transition-colors',
+                    'flex items-center justify-between px-2 py-1.5 rounded',
+                    onMatchClick ? 'cursor-pointer bg-white/5 hover:bg-white/10' : 'cursor-default bg-white/5',
+                    'transition-colors',
                     isActive && 'ring-1 ring-[var(--neon-cyan)]'
                   )}
                 >

@@ -13,7 +13,8 @@ interface BracketTreeProps {
   currentSwissRound?: number;
   groupStageComplete?: boolean;
   swissQualificationComplete?: boolean;
-  onMatchClick: (match: Match) => void;
+  /** Omit (with the other handlers) for a read-only bracket: no score entry, overrides or advance buttons */
+  onMatchClick?: (match: Match) => void;
   onOverrideClick?: (match: Match) => void;
   onAdvanceSwissRound?: () => void;
   onAdvanceToKnockout?: () => void;

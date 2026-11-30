@@ -12,6 +12,7 @@ import { ViewToggle } from '@/components/layout/ViewToggle';
 import { Modal } from '@/components/ui/Modal';
 import { Button } from '@/components/ui/Button';
 import { WinnerCelebration } from '@/components/tournament/WinnerCelebration';
+import { ShareButton } from '@/components/share/ShareButton';
 import {
   exportTournamentJSON,
   exportTournamentCSV,
@@ -256,6 +257,7 @@ export default function TournamentPage() {
                 Start Tournament
               </Button>
             )}
+            <ShareButton tournamentId={tournament.id} />
             <Button
               onClick={() => setShowDeleteModal(true)}
               variant="danger"
