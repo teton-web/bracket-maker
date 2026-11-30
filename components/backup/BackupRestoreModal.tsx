@@ -98,7 +98,7 @@ export function BackupRestoreModal({
                   Merge with existing data
                 </div>
                 <div className="mt-1 text-sm text-gray-600 dark:text-gray-400">
-                  Keep all existing tournaments and player lists. Only add items from the backup that don't already exist (by ID).
+                  Keep all existing tournaments and player lists. Only add items from the backup that don&apos;t already exist (by ID).
                 </div>
               </div>
             </label>

@@ -12,7 +12,9 @@ Issue status for David and the other seats is Teton Web MCP (`user-Teton-Web`): 
 
 ## Commands
 
-Project commands are in `README.md`. Production build is `bun run build`. Types are `bun run typecheck`. Unit tests are `bun test`.
+Project commands are in `README.md`. Production build is `bun run build`. Types are `bun run typecheck` and `bun run test:typecheck`. Lint is `bun run lint` (ESLint over the repo, 0 errors). Unit tests are `bun test`. End-to-end tests are `bun run test --project=chromium`.
+
+CI is `.github/workflows/ci.yml`: lint, both typechecks, unit tests and the production build on pull requests to `dev` and `main` and on pushes to `dev`. It uses no secrets, so the build must keep passing with auth and database env unset.
 
 ## Accounts
 

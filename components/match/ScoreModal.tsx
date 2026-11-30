@@ -23,23 +23,19 @@ export function ScoreModal({
   onSave,
   initialScores,
 }: ScoreModalProps) {
-  const [player1Score, setPlayer1Score] = useState<string>(
-    initialScores?.player1.toString() || ''
-  );
-  const [player2Score, setPlayer2Score] = useState<string>(
-    initialScores?.player2.toString() || ''
-  );
+  const initialPlayer1Score = initialScores?.player1.toString() || '';
+  const initialPlayer2Score = initialScores?.player2.toString() || '';
+  const [player1Score, setPlayer1Score] = useState<string>(isOpen ? initialPlayer1Score : '');
+  const [player2Score, setPlayer2Score] = useState<string>(isOpen ? initialPlayer2Score : '');
 
   // Reset scores when modal opens/closes or initialScores change
-  useEffect(() => {
-    if (isOpen) {
-      setPlayer1Score(initialScores?.player1.toString() || '');
-      setPlayer2Score(initialScores?.player2.toString() || '');
-    } else {
-      setPlayer1Score('');
-      setPlayer2Score('');
-    }
-  }, [isOpen, initialScores]);
+  const resetKey = isOpen ? `open:${initialPlayer1Score}:${initialPlayer2Score}` : 'closed';
+  const [appliedResetKey, setAppliedResetKey] = useState(resetKey);
+  if (appliedResetKey !== resetKey) {
+    setAppliedResetKey(resetKey);
+    setPlayer1Score(isOpen ? initialPlayer1Score : '');
+    setPlayer2Score(isOpen ? initialPlayer2Score : '');
+  }
 
   const player1 = players.find((p) => p.id === match.player1Id);
   const player2 = players.find((p) => p.id === match.player2Id);

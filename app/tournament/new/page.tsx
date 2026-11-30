@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { v4 as uuidv4 } from 'uuid';
 import { toast } from 'sonner';
@@ -12,6 +12,7 @@ import type { Player, TournamentFormat, TournamentFormatConfig } from '@/types/t
 import { cn } from '@/lib/utils';
 import { loadPlayerLists, savePlayerList } from '@/lib/storage';
 import type { PlayerList as SavedPlayerList } from '@/types/tournament';
+import { useHydrated } from '@/hooks/useHydrated';
 
 const FORMAT_OPTIONS: { value: TournamentFormat; label: string; description: string }[] = [
   {
@@ -49,9 +50,17 @@ export default function NewTournamentPage() {
   const [format, setFormat] = useState<TournamentFormat>('double-elimination');
   const [formatConfig, setFormatConfig] = useState<TournamentFormatConfig>({});
   const [swissMode, setSwissMode] = useState<'fixed' | 'qualification'>('fixed');
+  const hydrated = useHydrated();
   const [savedPlayerLists, setSavedPlayerLists] = useState<SavedPlayerList[]>([]);
+  const [savedListsLoaded, setSavedListsLoaded] = useState(false);
   const [showSaveListModal, setShowSaveListModal] = useState(false);
   const [listNameToSave, setListNameToSave] = useState('');
+
+  // Saved lists are in localStorage, which the server render can't see: read them once hydrated
+  if (hydrated && !savedListsLoaded) {
+    setSavedListsLoaded(true);
+    setSavedPlayerLists(loadPlayerLists());
+  }
 
   // Calculate default config values based on player count
   const defaultSwissRounds = Math.max(3, Math.ceil(Math.log2(players.length || 8)));
@@ -169,26 +178,33 @@ export default function NewTournamentPage() {
     }
   };
 
-  useEffect(() => {
-    setSavedPlayerLists(loadPlayerLists());
-  }, []);
+  // Clear the other Swiss mode's settings when Swiss is picked or its mode changes
+  const clearOtherSwissModeConfig = (mode: 'fixed' | 'qualification') => {
+    setFormatConfig((prev) => {
+      const next = { ...prev };
+      if (mode === 'qualification') {
+        // Clear fixed rounds config
+        delete next.numberOfRounds;
+      } else {
+        // Clear qualification config
+        delete next.winsToQualify;
+        delete next.qualifyingPlayers;
+      }
+      return next;
+    });
+  };
 
-  // Clear format config when switching Swiss modes
-  useEffect(() => {
-    if (format === 'swiss') {
-      setFormatConfig(prev => {
-        if (swissMode === 'qualification') {
-          // Clear fixed rounds config
-          const { numberOfRounds, ...rest } = prev;
-          return rest;
-        } else {
-          // Clear qualification config
-          const { winsToQualify, qualifyingPlayers, ...rest } = prev;
-          return rest;
-        }
-      });
-    }
-  }, [format, swissMode]);
+  const handleFormatChange = (newFormat: TournamentFormat) => {
+    if (newFormat === format) return;
+    setFormat(newFormat);
+    if (newFormat === 'swiss') clearOtherSwissModeConfig(swissMode);
+  };
+
+  const handleSwissModeChange = (mode: 'fixed' | 'qualification') => {
+    if (mode === swissMode) return;
+    setSwissMode(mode);
+    clearOtherSwissModeConfig(mode);
+  };
 
   const handleLoadPlayerList = (listId: string) => {
     const list = savedPlayerLists.find((l) => l.id === listId);
@@ -262,7 +278,7 @@ export default function NewTournamentPage() {
             {FORMAT_OPTIONS.map((option) => (
               <button
                 key={option.value}
-                onClick={() => setFormat(option.value)}
+                onClick={() => handleFormatChange(option.value)}
                 aria-pressed={format === option.value}
                 data-selected={format === option.value}
                 className={cn(
@@ -292,7 +308,7 @@ export default function NewTournamentPage() {
                 </label>
                 <div className="flex gap-2">
                   <button
-                    onClick={() => setSwissMode('fixed')}
+                    onClick={() => handleSwissModeChange('fixed')}
                     className={cn(
                       'rounded-lg border-2 px-4 py-2 text-sm font-medium transition-all',
                       swissMode === 'fixed'
@@ -303,7 +319,7 @@ export default function NewTournamentPage() {
                     Fixed Rounds
                   </button>
                   <button
-                    onClick={() => setSwissMode('qualification')}
+                    onClick={() => handleSwissModeChange('qualification')}
                     className={cn(
                       'rounded-lg border-2 px-4 py-2 text-sm font-medium transition-all',
                       swissMode === 'qualification'

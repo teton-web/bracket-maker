@@ -20,14 +20,32 @@ const CONFETTI_COLORS = [
   '#ff6b00', // orange
 ];
 
+// Random drift for the floating particles, picked once per celebration
+function createParticles() {
+  return Array.from({ length: 12 }, () => ({
+    x: Math.random() * 100 - 50 + '%',
+    duration: 3 + Math.random() * 2,
+    delay: Math.random() * 2,
+    left: `${10 + Math.random() * 80}%`,
+  }));
+}
+
 export function WinnerCelebration({ tournament }: WinnerCelebrationProps) {
-  const [showCelebration, setShowCelebration] = useState(false);
-  const [celebrationStage, setCelebrationStage] = useState(0);
-  
   // Find the winner based on format
   const winner = getWinner(tournament);
   const runnerUp = getRunnerUp(tournament);
   const winnerJourney = getWinnerJourney(tournament, winner);
+
+  // The sequence (re)starts at stage 1 (spotlight) whenever a completed
+  // tournament's winner is (re)computed; later stages run on timers below.
+  const celebrating = tournament.status === 'completed' ? winner : null;
+  const [celebrationStage, setCelebrationStage] = useState(1);
+  const [stagedFor, setStagedFor] = useState(celebrating);
+  if (stagedFor !== celebrating) {
+    setStagedFor(celebrating);
+    if (celebrating) setCelebrationStage(1);
+  }
+  const [particles] = useState(createParticles);
   
   // Multi-stage confetti burst
   const triggerConfettiBurst = useCallback(() => {
@@ -128,11 +146,7 @@ export function WinnerCelebration({ tournament }: WinnerCelebrationProps) {
   
   useEffect(() => {
     if (tournament.status === 'completed' && winner) {
-      // Start celebration sequence
-      setShowCelebration(true);
-      
-      // Stage 1: Spotlight appears
-      setCelebrationStage(1);
+      // Stage 1 (spotlight) is set while rendering
       
       // Stage 2: Trophy reveal (after 0.5s)
       setTimeout(() => setCelebrationStage(2), 500);
@@ -157,7 +171,7 @@ export function WinnerCelebration({ tournament }: WinnerCelebrationProps) {
   
   return (
     <AnimatePresence>
-      {showCelebration && (
+      {celebrating && (
         <>
           {/* Spotlight overlay */}
           <motion.div
@@ -340,12 +354,12 @@ export function WinnerCelebration({ tournament }: WinnerCelebrationProps) {
             
             {/* Particle effects */}
             <div className="absolute inset-0 pointer-events-none overflow-hidden">
-              {[...Array(12)].map((_, i) => (
+              {particles.map((particle, i) => (
                 <motion.div
                   key={i}
                   initial={{ 
                     opacity: 0,
-                    x: Math.random() * 100 - 50 + '%',
+                    x: particle.x,
                     y: '100%',
                   }}
                   animate={{ 
@@ -353,14 +367,14 @@ export function WinnerCelebration({ tournament }: WinnerCelebrationProps) {
                     y: '-100%',
                   }}
                   transition={{ 
-                    duration: 3 + Math.random() * 2,
+                    duration: particle.duration,
                     repeat: Infinity,
-                    delay: Math.random() * 2,
+                    delay: particle.delay,
                     ease: 'linear',
                   }}
                   className="absolute w-1 h-1 rounded-full"
                   style={{
-                    left: `${10 + Math.random() * 80}%`,
+                    left: particle.left,
                     background: CONFETTI_COLORS[i % CONFETTI_COLORS.length],
                     boxShadow: `0 0 6px ${CONFETTI_COLORS[i % CONFETTI_COLORS.length]}`,
                   }}

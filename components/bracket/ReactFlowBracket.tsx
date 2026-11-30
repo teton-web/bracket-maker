@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState, useImperativeHandle, forwardRef, useRef } from 'react';
+import { useCallback, useEffect, useMemo, useImperativeHandle, forwardRef, useRef } from 'react';
 import {
   ReactFlow,
   Background,
@@ -10,8 +10,6 @@ import {
   useEdgesState,
   useReactFlow,
   ReactFlowProvider,
-  type Node,
-  type Edge,
   type NodeTypes,
   type EdgeTypes,
   BackgroundVariant,
@@ -28,7 +26,6 @@ import { GroupNode } from './nodes/GroupNode';
 import { StandingsNode } from './nodes/StandingsNode';
 import { BracketEdge } from './edges/BracketEdge';
 import { Button } from '../ui/Button';
-import { cn } from '@/lib/utils';
 import { countQualifiedPlayers } from '@/lib/standings';
 
 // Define custom node types
@@ -82,7 +79,6 @@ function ReactFlowContent({
   activeMatchId,
   onExportReady,
 }: ReactFlowBracketProps & { onExportReady: (exportFn: () => Promise<Blob | null>) => void }) {
-  const [fitViewOnInit, setFitViewOnInit] = useState(true);
   const { fitView } = useReactFlow();
 
   // Export method exposed via ref
@@ -222,7 +218,7 @@ function ReactFlowContent({
         onEdgesChange={onEdgesChange}
         nodeTypes={nodeTypes}
         edgeTypes={edgeTypes}
-        fitView={fitViewOnInit}
+        fitView
         fitViewOptions={{
           padding: 0.2,
           maxZoom: 1.5,
@@ -357,7 +353,8 @@ function ReactFlowBracketInternal(
   const exportFunctionRef = useRef<(() => Promise<Blob | null>) | null>(null);
 
   // Export method exposed via ref
-  const exportToBlob = useCallback(async (options: { backgroundColor?: string; padding?: number; quality?: number } = {}) => {
+  // Options are not forwarded: the inner export function reads its own defaults
+  const exportToBlob = useCallback(async () => {
     if (exportFunctionRef.current) {
       return exportFunctionRef.current();
     }

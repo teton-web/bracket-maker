@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useMemo } from 'react';
 import { motion } from 'framer-motion';
 import type { Match } from '@/types/tournament';
 
@@ -23,9 +23,7 @@ export function BracketConnector({
   matchPositions,
   color = 'currentColor',
 }: BracketConnectorProps) {
-  const [paths, setPaths] = useState<Array<{ d: string; from: string; to: string }>>([]);
-
-  useEffect(() => {
+  const paths = useMemo(() => {
     const newPaths: Array<{ d: string; from: string; to: string }> = [];
 
     for (const match of matches) {
@@ -69,7 +67,7 @@ export function BracketConnector({
       }
     }
 
-    setPaths(newPaths);
+    return newPaths;
   }, [matches, matchPositions]);
 
   if (paths.length === 0) return null;

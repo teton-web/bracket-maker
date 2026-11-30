@@ -69,7 +69,7 @@ export function generateBracket(
     case 'round-robin':
       return generateRoundRobinBracket(players);
     case 'swiss':
-      return generateSwissFirstRound(players, config?.numberOfRounds);
+      return generateSwissFirstRound(players);
     case 'group-knockout':
       return generateGroupKnockoutBracket(players, config);
     default:
@@ -540,10 +540,7 @@ export function generateRoundRobinBracket(players: Player[]): Match[] {
 // SWISS SYSTEM
 // ============================================================================
 
-export function generateSwissFirstRound(
-  players: Player[],
-  totalRounds?: number
-): Match[] {
+export function generateSwissFirstRound(players: Player[]): Match[] {
   const seededPlayers = seedPlayers(players);
   const n = seededPlayers.length;
   const matches: Match[] = [];
@@ -727,10 +724,7 @@ export function generateSwissNextRound(
   return newMatches;
 }
 
-export function generateKnockoutFromSwiss(
-  qualifiedPlayers: Player[],
-  config?: TournamentFormatConfig
-): Match[] {
+export function generateKnockoutFromSwiss(qualifiedPlayers: Player[]): Match[] {
   // Seed the qualified players by assigning new seeds based on qualification order
   const seededPlayers = qualifiedPlayers.map((player, index) => ({
     ...player,
@@ -751,7 +745,6 @@ export function generateGroupKnockoutBracket(
 ): Match[] {
   const seededPlayers = seedPlayers(players);
   const groupCount = config?.groupCount || Math.min(4, Math.floor(seededPlayers.length / 2));
-  const advancePerGroup = config?.advancePerGroup || 2;
 
   // Assign players to groups using snake draft (for balanced seeding)
   const groups: Player[][] = Array.from({ length: groupCount }, () => []);
@@ -816,7 +809,7 @@ export function generateKnockoutFromGroups(
 
   groupIds.forEach((groupId) => {
     const groupMatchList = groupMatches.filter((m) => m.groupId === groupId);
-    const standings = calculateGroupStandings(groupMatchList, players);
+    const standings = calculateGroupStandings(groupMatchList);
 
     // Take top N from this group
     const topPlayers = standings.slice(0, advancePerGroup);
@@ -842,8 +835,7 @@ export function generateKnockoutFromGroups(
 }
 
 function calculateGroupStandings(
-  matches: Match[],
-  players: Player[]
+  matches: Match[]
 ): { playerId: string; wins: number; pointDiff: number }[] {
   const standings = new Map<string, { wins: number; pointsFor: number; pointsAgainst: number }>();
 
