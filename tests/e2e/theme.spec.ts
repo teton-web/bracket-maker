@@ -2,7 +2,9 @@ import { expect, test, type Page } from '@playwright/test';
 import { resetApp } from '../fixtures/test-utils';
 
 // WCP bm-3: a theme preference saved under the legacy `theme` key moves to bracket-maker-theme on page load.
-// The keep/ignore rules are unit-tested in tests/unit/theme.test.ts; this checks the app shell runs the migration.
+// WCP bm-theme-toggle: the header light / dark / system toggle sets the <html> class, persists it, and the
+// inline script in app/layout.tsx applies it before the app hydrates.
+// The keep/ignore and resolve rules are unit-tested in tests/unit/theme.test.ts.
 
 const THEME_KEY = 'bracket-maker-theme';
 const LEGACY_THEME_KEY = 'theme';
@@ -29,6 +31,22 @@ async function seedLegacyThemeOn(page: Page, path: string, value: string) {
   );
 }
 
+function themeToggle(page: Page) {
+  return page.getByRole('group', { name: 'Theme' });
+}
+
+/** Click an option the way a user does: the visible icon label over the visually hidden radio. */
+async function chooseTheme(page: Page, name: 'Light' | 'Dark' | 'System') {
+  await themeToggle(page).getByTitle(`${name} theme`).click();
+  await expect(themeToggle(page).getByRole('radio', { name })).toBeChecked();
+}
+
+async function expectHtmlTheme(page: Page, theme: 'light' | 'dark') {
+  const html = page.locator('html');
+  await expect(html).toHaveClass(new RegExp(`\\b${theme}\\b`));
+  await expect(html).not.toHaveClass(new RegExp(`\\b${theme === 'light' ? 'dark' : 'light'}\\b`));
+}
+
 test.beforeEach(async ({ page }) => {
   await resetApp(page);
 });
@@ -39,13 +57,70 @@ test.describe('Theme preference storage', () => {
     await seedLegacyThemeOn(page, '/', '"light"');
     await page.reload();
     await expect.poll(() => storedThemes(page)).toEqual({ current: 'light', legacy: null });
-    // The app still renders dark: there is no theme toggle to apply the preference
-    await expect(page.locator('html')).toHaveClass(/\bdark\b/);
+    // The migrated preference is applied
+    await expectHtmlTheme(page, 'light');
   });
 
   test('migrates on any page, not just the dashboard', async ({ page }) => {
     await seedLegacyThemeOn(page, '/stats', 'dark');
     await page.goto('/stats');
     await expect.poll(() => storedThemes(page)).toEqual({ current: 'dark', legacy: null });
+    await expectHtmlTheme(page, 'dark');
   });
+});
+
+test.describe('Theme toggle', () => {
+  test('changes the html class and persists across reload', async ({ page }) => {
+    const toggle = themeToggle(page);
+    await expect(toggle).toBeVisible();
+
+    await chooseTheme(page, 'Dark');
+    await expectHtmlTheme(page, 'dark');
+    await expect.poll(() => storedThemes(page)).toEqual({ current: 'dark', legacy: null });
+    await page.reload();
+    await expectHtmlTheme(page, 'dark');
+    await expect(themeToggle(page).getByRole('radio', { name: 'Dark' })).toBeChecked();
+
+    await chooseTheme(page, 'Light');
+    await expectHtmlTheme(page, 'light');
+    await page.reload();
+    await expectHtmlTheme(page, 'light');
+    await expect(themeToggle(page).getByRole('radio', { name: 'Light' })).toBeChecked();
+  });
+
+  test('System follows the operating system scheme', async ({ page }) => {
+    // System is the default; pick another theme first so choosing System is a change
+    await chooseTheme(page, 'Light');
+    await page.emulateMedia({ colorScheme: 'dark' });
+    await expectHtmlTheme(page, 'light');
+    await chooseTheme(page, 'System');
+    await expectHtmlTheme(page, 'dark');
+    await page.emulateMedia({ colorScheme: 'light' });
+    await expectHtmlTheme(page, 'light');
+    await expect.poll(() => storedThemes(page)).toEqual({ current: 'system', legacy: null });
+  });
+
+  test('is usable from the keyboard', async ({ page }) => {
+    const toggle = themeToggle(page);
+    await chooseTheme(page, 'Light');
+    await toggle.getByRole('radio', { name: 'Light' }).focus();
+    await page.keyboard.press('ArrowRight');
+    await expect(toggle.getByRole('radio', { name: 'Dark' })).toBeChecked();
+    await expect(toggle.getByRole('radio', { name: 'Dark' })).toBeFocused();
+    await expectHtmlTheme(page, 'dark');
+  });
+
+  for (const [saved, osScheme] of [
+    ['light', 'dark'],
+    ['dark', 'light'],
+  ] as const) {
+    test(`applies a saved ${saved} theme before the app's JavaScript runs`, async ({ page }) => {
+      await page.emulateMedia({ colorScheme: osScheme });
+      await page.evaluate(([key, value]) => localStorage.setItem(key, value), [THEME_KEY, saved] as const);
+      // With every bundle blocked React never hydrates, so only the inline <head> script can set the class
+      await page.route('**/_next/static/**/*.js', (route) => route.abort());
+      await page.reload();
+      await expectHtmlTheme(page, saved);
+    });
+  }
 });

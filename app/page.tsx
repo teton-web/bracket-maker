@@ -141,7 +141,7 @@ export default function Home() {
                         LIVE
                       </span>
                     </div>
-                    <h3 id={`tournament-title-${tournament.id}`} className="mb-2 text-xl font-bold text-white heading">
+                    <h3 id={`tournament-title-${tournament.id}`} className="mb-2 text-xl font-bold text-[var(--text-primary)] heading">
                       {tournament.name}
                     </h3>
                     <p className="mb-2 text-sm text-[var(--text-secondary)]">
@@ -210,7 +210,7 @@ export default function Home() {
                         COMPLETED
                       </span>
                     </div>
-                    <h3 id={`tournament-title-recent-${tournament.id}`} className="mb-2 text-xl font-bold text-white heading">
+                    <h3 id={`tournament-title-recent-${tournament.id}`} className="mb-2 text-xl font-bold text-[var(--text-primary)] heading">
                       {tournament.name}
                     </h3>
                     <p className="mb-2 text-sm text-[var(--text-secondary)]">

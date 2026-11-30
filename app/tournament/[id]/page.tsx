@@ -204,7 +204,7 @@ export default function TournamentPage() {
       <main className="mx-auto max-w-7xl px-4 py-8">
         <div className="mb-6 flex flex-col md:flex-row md:items-center justify-between gap-4">
           <div>
-            <h1 className="text-3xl md:text-4xl font-bold heading text-white">{tournament.name}</h1>
+            <h1 className="text-3xl md:text-4xl font-bold heading text-[var(--text-primary)]">{tournament.name}</h1>
             <div className="mt-2 flex items-center gap-3 text-[var(--text-secondary)]">
               <span className={cn(
                 'px-2 py-0.5 text-xs font-bold rounded uppercase',

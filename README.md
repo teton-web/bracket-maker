@@ -27,6 +27,7 @@ Pick the format when you create a tournament (`lib/bracket.ts`):
 - **History and stats.** The History page lists completed tournaments. The Stats page ranks players by wins, losses, win rate and tournaments played.
 - **Export.** Download the bracket as a PNG image, and a completed tournament as JSON or CSV.
 - **Backup and restore.** Download all tournaments and player lists as one JSON file from the header. A restore can replace existing data or merge into it.
+- **Light, dark and system themes.** Pick one from the header. The choice is saved in localStorage (`bracket-maker-theme`) and applied before the page paints. System follows the operating system setting and is the default.
 
 ## Accounts
 

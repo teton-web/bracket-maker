@@ -4,9 +4,10 @@ import "./globals.css";
 import { TournamentProvider } from "@/contexts/TournamentContext";
 import { Header } from "@/components/layout/Header";
 import { Footer } from "@/components/layout/Footer";
-import { Toaster } from "sonner";
 import { ErrorBoundaryWrapper } from "@/components/ErrorBoundaryWrapper";
 import { ThemeStorageMigration } from "@/components/layout/ThemeStorageMigration";
+import { ThemedToaster } from "@/components/layout/ThemedToaster";
+import { THEME_INIT_SCRIPT } from "@/lib/theme";
 import { JsonLd } from "@/components/seo/JsonLd";
 import { getWebApplicationSchema, getOrganizationSchema } from "@/lib/structured-data";
 import { Analytics } from "@vercel/analytics/react";
@@ -85,8 +86,11 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="en" className="h-full dark">
+    // `dark` is the no-JS default; THEME_INIT_SCRIPT swaps in the saved theme before first paint,
+    // so React must accept the class it finds on <html>
+    <html lang="en" className="h-full dark" suppressHydrationWarning>
       <head>
+        <script dangerouslySetInnerHTML={{ __html: THEME_INIT_SCRIPT }} />
         <JsonLd data={getWebApplicationSchema()} />
         <JsonLd data={getOrganizationSchema()} />
       </head>
@@ -101,7 +105,7 @@ export default function RootLayout({
             </main>
             <Footer />
           </TournamentProvider>
-          <Toaster theme="system" richColors />
+          <ThemedToaster />
         </ErrorBoundaryWrapper>
         <ThemeStorageMigration />
         <Analytics />

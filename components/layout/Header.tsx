@@ -10,6 +10,7 @@ import { cn } from '@/lib/utils';
 import { downloadBackup, parseBackupFile, readFileAsText, type BackupData } from '@/lib/backup';
 import { BackupRestoreModal } from '@/components/backup/BackupRestoreModal';
 import { AccountMenu } from '@/components/auth/AccountMenu';
+import { ThemeToggle } from '@/components/layout/ThemeToggle';
 
 export function Header() {
   const { currentTournament } = useTournament();
@@ -75,13 +76,23 @@ export function Header() {
             whileHover={{ scale: 1.02 }}
             className="relative"
           >
+            {/* White logo on the dark theme, colour logo on the light theme. Lazy (the default)
+                so only the displayed one loads; fetchPriority instead of preload, per next/image */}
             <Image
               src="/bracket-magic-banner-white.png"
               alt="Bracket Magic"
               width={400}
               height={210}
-              className="h-20 w-auto object-contain"
-              priority
+              className="hidden h-20 w-auto object-contain dark:block"
+              fetchPriority="high"
+            />
+            <Image
+              src="/bracket-magic-banner.png"
+              alt="Bracket Magic"
+              width={400}
+              height={210}
+              className="block h-20 w-auto object-contain dark:hidden"
+              fetchPriority="high"
             />
           </motion.div>
         </Link>
@@ -108,6 +119,8 @@ export function Header() {
 
         {/* Desktop Actions */}
         <div className="hidden md:flex items-center gap-2">
+          <ThemeToggle />
+
           {/* Export button */}
           <motion.button
             whileHover={{ scale: 1.05 }}
@@ -239,6 +252,10 @@ export function Header() {
             <div className="mx-auto max-w-7xl px-4 py-4 space-y-1">
               <div className="border-b border-[var(--border-dim)] pb-3">
                 <AccountMenu layout="menu" />
+              </div>
+              <div className="flex items-center justify-between border-b border-[var(--border-dim)] px-4 py-3">
+                <span className="heading text-sm uppercase tracking-wide text-[var(--text-secondary)]">Theme</span>
+                <ThemeToggle />
               </div>
               {navLinks.map((link, index) => (
                 <motion.div

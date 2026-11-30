@@ -1,8 +1,12 @@
 import { describe, expect, test } from 'bun:test';
 import {
+  DARK_SCHEME_QUERY,
   DEFAULT_THEME,
   LEGACY_THEME_STORAGE_KEY,
+  THEME_INIT_SCRIPT,
+  THEME_OPTIONS,
   THEME_STORAGE_KEY,
+  applyResolvedTheme,
   isTheme,
   migrateStoredTheme,
   parseStoredTheme,
@@ -114,5 +118,120 @@ describe('resolveTheme', () => {
     expect(resolveTheme('system', false)).toBe('light');
     expect(resolveTheme('light', true)).toBe('light');
     expect(resolveTheme('dark', false)).toBe('dark');
+  });
+});
+
+// WCP bm-theme-toggle: the header toggle and the no-flash inline script
+
+function fakeRoot(initial: string[] = []) {
+  const classes = new Set(initial);
+  return {
+    classes,
+    classList: {
+      add: (token: string) => {
+        classes.add(token);
+      },
+      remove: (...tokens: string[]) => {
+        tokens.forEach((token) => classes.delete(token));
+      },
+    },
+    style: { colorScheme: '' },
+  };
+}
+
+interface ScriptEnv {
+  stored?: Record<string, string>;
+  prefersDark?: boolean;
+  storageThrows?: boolean;
+  noMatchMedia?: boolean;
+}
+
+/** Run THEME_INIT_SCRIPT the way the browser does, against fake globals. */
+function runInitScript({ stored = {}, prefersDark = false, storageThrows = false, noMatchMedia = false }: ScriptEnv) {
+  // The server renders <html class="h-full dark">
+  const root = fakeRoot(['h-full', 'dark']);
+  const writes: string[] = [];
+  const queries: string[] = [];
+  const localStorage = {
+    getItem: (key: string) => {
+      if (storageThrows) throw new Error('SecurityError');
+      return stored[key] ?? null;
+    },
+    setItem: (key: string) => writes.push(key),
+    removeItem: (key: string) => writes.push(key),
+  };
+  const window = noMatchMedia
+    ? {}
+    : {
+        matchMedia: (query: string) => {
+          queries.push(query);
+          return { matches: prefersDark };
+        },
+      };
+  new Function('document', 'localStorage', 'window', THEME_INIT_SCRIPT)({ documentElement: root }, localStorage, window);
+  return { root, writes, queries };
+}
+
+describe('THEME_INIT_SCRIPT', () => {
+  const currentValues = [null, 'light', 'dark', 'system', '"dark"', '"light"', 'garbage', ''];
+  const legacyValues = [null, 'light', 'dark', '"dark"', '"system"', 'retro'];
+
+  test('agrees with planThemeMigration and resolveTheme for every stored combination', () => {
+    for (const current of currentValues) {
+      for (const legacy of legacyValues) {
+        for (const prefersDark of [true, false]) {
+          const stored: Record<string, string> = {};
+          if (current !== null) stored[THEME_STORAGE_KEY] = current;
+          if (legacy !== null) stored[LEGACY_THEME_STORAGE_KEY] = legacy;
+          const expected = resolveTheme(planThemeMigration(current, legacy).theme, prefersDark);
+          const { root } = runInitScript({ stored, prefersDark });
+          const resolved = root.classes.has('dark') ? 'dark' : root.classes.has('light') ? 'light' : null;
+          expect({ current, legacy, prefersDark, resolved }).toEqual({ current, legacy, prefersDark, resolved: expected });
+          expect(root.classes.has('light') && root.classes.has('dark')).toBe(false);
+          expect(root.style.colorScheme).toBe(expected);
+        }
+      }
+    }
+  });
+
+  test('keeps the other <html> classes and only reads storage', () => {
+    const { root, writes } = runInitScript({ stored: { [LEGACY_THEME_STORAGE_KEY]: '"light"' } });
+    expect([...root.classes].sort()).toEqual(['h-full', 'light']);
+    expect(writes).toEqual([]);
+  });
+
+  test('queries the same media query as useTheme', () => {
+    const { queries } = runInitScript({ stored: { [THEME_STORAGE_KEY]: 'system' }, prefersDark: true });
+    expect(queries).toEqual([DARK_SCHEME_QUERY]);
+  });
+
+  test('falls back to the system theme when storage is blocked', () => {
+    expect(runInitScript({ storageThrows: true, prefersDark: true }).root.classes.has('dark')).toBe(true);
+    expect(runInitScript({ storageThrows: true, prefersDark: false }).root.classes.has('light')).toBe(true);
+  });
+
+  test('treats a browser without matchMedia as light for the system theme', () => {
+    const { root } = runInitScript({ noMatchMedia: true });
+    expect(root.classes.has('light')).toBe(true);
+    expect(root.classes.has('dark')).toBe(false);
+  });
+});
+
+describe('applyResolvedTheme', () => {
+  test('swaps light and dark and sets color-scheme', () => {
+    const root = fakeRoot(['h-full', 'dark']);
+    applyResolvedTheme(root, 'light');
+    expect([...root.classes].sort()).toEqual(['h-full', 'light']);
+    expect(root.style.colorScheme).toBe('light');
+    applyResolvedTheme(root, 'dark');
+    expect([...root.classes].sort()).toEqual(['dark', 'h-full']);
+    expect(root.style.colorScheme).toBe('dark');
+  });
+});
+
+describe('THEME_OPTIONS', () => {
+  test('offers each theme once with a label', () => {
+    expect(THEME_OPTIONS.map((option) => option.value)).toEqual(['light', 'dark', 'system']);
+    expect(THEME_OPTIONS.every((option) => isTheme(option.value) && option.label.length > 0)).toBe(true);
   });
 });

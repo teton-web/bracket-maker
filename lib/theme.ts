@@ -79,3 +79,51 @@ export function resolveTheme(theme: Theme, systemPrefersDark: boolean): Resolved
   if (theme === 'system') return systemPrefersDark ? 'dark' : 'light';
   return theme;
 }
+
+/** The header toggle's choices, in display order. */
+export const THEME_OPTIONS: ReadonlyArray<{ value: Theme; label: string }> = [
+  { value: 'light', label: 'Light' },
+  { value: 'dark', label: 'Dark' },
+  { value: 'system', label: 'System' },
+];
+
+export const DARK_SCHEME_QUERY = '(prefers-color-scheme: dark)';
+
+export interface ThemeRoot {
+  classList: { add(token: string): void; remove(...tokens: string[]): void };
+  style: { colorScheme: string };
+}
+
+/** Put the resolved theme on <html> (document.documentElement in the app). */
+export function applyResolvedTheme(root: ThemeRoot, resolved: ResolvedTheme): void {
+  root.classList.remove('light', 'dark');
+  root.classList.add(resolved);
+  root.style.colorScheme = resolved;
+}
+
+/**
+ * Inline script for the root layout's <head>. It runs while the HTML is parsed,
+ * before first paint, and puts the same class on <html> that useTheme applies
+ * after hydration: planThemeMigration's choice (the current key, else a valid
+ * legacy value, else DEFAULT_THEME) resolved against prefers-color-scheme.
+ * It only reads storage; ThemeStorageMigration writes the legacy move.
+ * ES5 with no imports, because it runs before any bundle. tests/unit/theme.test.ts
+ * runs it against planThemeMigration and resolveTheme.
+ */
+export const THEME_INIT_SCRIPT = [
+  '(function(){',
+  'var d=document.documentElement;',
+  'function p(r){',
+  'if(r===null)return null;',
+  'if(r==="light"||r==="dark"||r==="system")return r;',
+  'try{var v=JSON.parse(r);return v==="light"||v==="dark"||v==="system"?v:null}catch(e){return null}',
+  '}',
+  'var t=null;',
+  `try{t=p(localStorage.getItem(${JSON.stringify(THEME_STORAGE_KEY)}))||p(localStorage.getItem(${JSON.stringify(LEGACY_THEME_STORAGE_KEY)}))}catch(e){}`,
+  `t=t||${JSON.stringify(DEFAULT_THEME)};`,
+  `var r=t==="system"?(window.matchMedia&&window.matchMedia(${JSON.stringify(DARK_SCHEME_QUERY)}).matches?"dark":"light"):t;`,
+  'd.classList.remove("light","dark");',
+  'd.classList.add(r);',
+  'd.style.colorScheme=r;',
+  '})()',
+].join('');

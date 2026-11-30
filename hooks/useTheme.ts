@@ -1,18 +1,18 @@
 'use client';
 
-import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
+import { useCallback, useLayoutEffect, useSyncExternalStore } from 'react';
 import { useHydrated } from './useHydrated';
 import {
+  DARK_SCHEME_QUERY,
   DEFAULT_THEME,
   LEGACY_THEME_STORAGE_KEY,
   THEME_STORAGE_KEY,
+  applyResolvedTheme,
   planThemeMigration,
   resolveTheme,
   type ResolvedTheme,
   type Theme,
 } from '@/lib/theme';
-
-const DARK_SCHEME_QUERY = '(prefers-color-scheme: dark)';
 
 function subscribeToSystemTheme(onChange: () => void) {
   const mediaQuery = window.matchMedia(DARK_SCHEME_QUERY);
@@ -28,9 +28,14 @@ function serverPrefersDark() {
   return false;
 }
 
+// One preference shared by every useTheme caller (header toggles, toaster) and other tabs
+const listeners = new Set<() => void>();
+// Holds the choice when localStorage refuses the write (private mode, quota)
+let unsavedTheme: Theme | null = null;
+
 // Read without writing; ThemeStorageMigration in the root layout moves the legacy key
-function readInitialTheme(): Theme {
-  if (typeof window === 'undefined') return DEFAULT_THEME;
+function readTheme(): Theme {
+  if (unsavedTheme) return unsavedTheme;
   try {
     return planThemeMigration(
       window.localStorage.getItem(THEME_STORAGE_KEY),
@@ -42,27 +47,58 @@ function readInitialTheme(): Theme {
   }
 }
 
+function readServerTheme(): Theme {
+  return DEFAULT_THEME;
+}
+
+function subscribeToTheme(onChange: () => void) {
+  listeners.add(onChange);
+  const onStorage = (event: StorageEvent) => {
+    if (event.key === null || event.key === THEME_STORAGE_KEY || event.key === LEGACY_THEME_STORAGE_KEY) {
+      onChange();
+    }
+  };
+  window.addEventListener('storage', onStorage);
+  return () => {
+    listeners.delete(onChange);
+    window.removeEventListener('storage', onStorage);
+  };
+}
+
+function writeTheme(theme: Theme) {
+  try {
+    window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+    unsavedTheme = null;
+  } catch (error) {
+    console.error(error);
+    unsavedTheme = theme;
+  }
+  listeners.forEach((listener) => listener());
+}
+
+/**
+ * The theme preference ('light' | 'dark' | 'system') and the theme it resolves to.
+ * The <html> class is set before first paint by THEME_INIT_SCRIPT in app/layout.tsx
+ * with the same rules; this hook keeps it current when the preference or the
+ * system scheme changes.
+ */
 export function useTheme() {
-  const [theme, setThemeState] = useState<Theme>(readInitialTheme);
+  // The server snapshot during hydration, so the toggle's first render matches the server HTML
+  const theme = useSyncExternalStore(subscribeToTheme, readTheme, readServerTheme);
   const hydrated = useHydrated();
   const prefersDark = useSyncExternalStore(subscribeToSystemTheme, systemPrefersDark, serverPrefersDark);
   // 'light' until hydrated, so the first client render matches the server
   const resolvedTheme: ResolvedTheme = hydrated ? resolveTheme(theme, prefersDark) : 'light';
 
-  useEffect(() => {
-    const root = window.document.documentElement;
-    root.classList.remove('light', 'dark');
-    // Query the media directly: during hydration `prefersDark` is still the server value
-    root.classList.add(resolveTheme(theme, systemPrefersDark()));
+  // Layout effect: runs before paint. It reads storage and the media query directly
+  // instead of `theme` / `prefersDark`, which hold server values during hydration.
+  // It also restores the class after React's dev Strict Mode remount resets <html>.
+  useLayoutEffect(() => {
+    applyResolvedTheme(window.document.documentElement, resolveTheme(readTheme(), systemPrefersDark()));
   }, [theme, prefersDark]);
 
   const setTheme = useCallback((newTheme: Theme) => {
-    setThemeState(newTheme);
-    try {
-      window.localStorage.setItem(THEME_STORAGE_KEY, newTheme);
-    } catch (error) {
-      console.error(error);
-    }
+    writeTheme(newTheme);
   }, []);
 
   const toggleTheme = () => {
