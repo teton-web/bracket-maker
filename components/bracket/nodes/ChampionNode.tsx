@@ -60,7 +60,7 @@ function ChampionNodeComponent({ data }: NodeProps & { data: ChampionNodeData })
           initial={{ opacity: 0, y: 10 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ delay: 0.9 }}
-          className="text-2xl font-bold text-white heading"
+          className="text-2xl font-bold text-[var(--text-primary)] heading"
         >
           {player.name}
         </motion.p>

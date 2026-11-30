@@ -1,0 +1,20 @@
+{
+  "version": "7",
+  "dialect": "postgresql",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "7",
+      "when": 1796008078215,
+      "tag": "0000_sync_tables",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1796009182054,
+      "tag": "0001_share_links",
+      "breakpoints": true
+    }
+  ]
+}

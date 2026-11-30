@@ -23,23 +23,19 @@ export function ScoreModal({
   onSave,
   initialScores,
 }: ScoreModalProps) {
-  const [player1Score, setPlayer1Score] = useState<string>(
-    initialScores?.player1.toString() || ''
-  );
-  const [player2Score, setPlayer2Score] = useState<string>(
-    initialScores?.player2.toString() || ''
-  );
+  const initialPlayer1Score = initialScores?.player1.toString() || '';
+  const initialPlayer2Score = initialScores?.player2.toString() || '';
+  const [player1Score, setPlayer1Score] = useState<string>(isOpen ? initialPlayer1Score : '');
+  const [player2Score, setPlayer2Score] = useState<string>(isOpen ? initialPlayer2Score : '');
 
   // Reset scores when modal opens/closes or initialScores change
-  useEffect(() => {
-    if (isOpen) {
-      setPlayer1Score(initialScores?.player1.toString() || '');
-      setPlayer2Score(initialScores?.player2.toString() || '');
-    } else {
-      setPlayer1Score('');
-      setPlayer2Score('');
-    }
-  }, [isOpen, initialScores]);
+  const resetKey = isOpen ? `open:${initialPlayer1Score}:${initialPlayer2Score}` : 'closed';
+  const [appliedResetKey, setAppliedResetKey] = useState(resetKey);
+  if (appliedResetKey !== resetKey) {
+    setAppliedResetKey(resetKey);
+    setPlayer1Score(isOpen ? initialPlayer1Score : '');
+    setPlayer2Score(isOpen ? initialPlayer2Score : '');
+  }
 
   const player1 = players.find((p) => p.id === match.player1Id);
   const player2 = players.find((p) => p.id === match.player2Id);
@@ -71,8 +67,9 @@ export function ScoreModal({
   ) => {
     if (e.key === 'ArrowUp') {
       e.preventDefault();
+      // An empty field counts as 0, so the first press gives 1
       const currentValue = parseInt(isPlayer1 ? player1Score : player2Score, 10);
-      const newValue = isNaN(currentValue) ? 0 : currentValue + 1;
+      const newValue = (isNaN(currentValue) ? 0 : currentValue) + 1;
       if (isPlayer1) {
         setPlayer1Score(newValue.toString());
       } else {
@@ -126,11 +123,12 @@ export function ScoreModal({
             <h2 className="mb-4 text-xl font-bold">Enter Match Score</h2>
 
             <div className="space-y-4">
-              <div>
-                <label className="mb-2 block text-sm font-medium">
+              <div data-testid="player1-score">
+                <label htmlFor="score-player1" className="mb-2 block text-sm font-medium">
                   {player1?.name || 'Player 1'}
                 </label>
                 <input
+                  id="score-player1"
                   type="number"
                   min="0"
                   value={player1Score}
@@ -142,11 +140,12 @@ export function ScoreModal({
                 />
               </div>
 
-              <div>
-                <label className="mb-2 block text-sm font-medium">
+              <div data-testid="player2-score">
+                <label htmlFor="score-player2" className="mb-2 block text-sm font-medium">
                   {player2?.name || 'Player 2'}
                 </label>
                 <input
+                  id="score-player2"
                   type="number"
                   min="0"
                   value={player2Score}

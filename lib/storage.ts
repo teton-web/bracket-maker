@@ -1,7 +1,64 @@
 import type { Tournament, PlayerList } from '@/types/tournament';
 
-const STORAGE_KEY = 'bracket-maker-tournaments';
-const PLAYER_LISTS_STORAGE_KEY = 'bracket-maker-player-lists';
+export const STORAGE_KEY = 'bracket-maker-tournaments';
+export const PLAYER_LISTS_STORAGE_KEY = 'bracket-maker-player-lists';
+
+export type StoredCollection = 'tournaments' | 'player-lists';
+
+/** The user changed saved data in this tab (the sync provider uploads it when signed in). */
+export const LOCAL_DATA_CHANGED_EVENT = 'bracket-maker:local-data-changed';
+/** Sync wrote server copies into localStorage (pages showing that data re-read it). */
+export const SYNCED_DATA_APPLIED_EVENT = 'bracket-maker:synced-data-applied';
+
+export interface StoredDataEventDetail {
+  collection: StoredCollection;
+  /** Ids the user deleted. Sync deletes server copies only for these, never for records that just went missing. */
+  deleted?: string[];
+}
+
+export function announceDataChange(
+  event: typeof LOCAL_DATA_CHANGED_EVENT | typeof SYNCED_DATA_APPLIED_EVENT,
+  collection: StoredCollection,
+  deleted?: string[]
+): void {
+  if (typeof window === 'undefined') return;
+  const detail: StoredDataEventDetail = deleted ? { collection, deleted } : { collection };
+  window.dispatchEvent(new CustomEvent<StoredDataEventDetail>(event, { detail }));
+}
+
+/** Call `listener` when `event` fires for `collection`. Returns the unsubscribe function. */
+export function onDataChange(
+  event: typeof LOCAL_DATA_CHANGED_EVENT | typeof SYNCED_DATA_APPLIED_EVENT,
+  collection: StoredCollection,
+  listener: (detail: StoredDataEventDetail) => void
+): () => void {
+  const handler = (e: Event) => {
+    const detail = (e as CustomEvent<StoredDataEventDetail>).detail;
+    if (detail?.collection === collection) listener(detail);
+  };
+  window.addEventListener(event, handler);
+  return () => window.removeEventListener(event, handler);
+}
+
+/**
+ * Call `listener` when the saved `collection` changed under this tab: sync wrote server
+ * copies here, or another tab wrote its key. Another tab's sync download only shows up
+ * here that way: the account's sync bookkeeping is shared, so this tab's own passes find
+ * nothing left to download. Returns the unsubscribe function.
+ */
+export function onSavedDataChange(collection: StoredCollection, listener: () => void): () => void {
+  const key = collection === 'tournaments' ? STORAGE_KEY : PLAYER_LISTS_STORAGE_KEY;
+  const unsubscribe = onDataChange(SYNCED_DATA_APPLIED_EVENT, collection, () => listener());
+  const onStorage = (event: StorageEvent) => {
+    if (event.storageArea !== window.localStorage) return;
+    if (event.key === null || event.key === key) listener();
+  };
+  window.addEventListener('storage', onStorage);
+  return () => {
+    unsubscribe();
+    window.removeEventListener('storage', onStorage);
+  };
+}
 
 export function saveTournaments(tournaments: Tournament[]): void {
   if (typeof window === 'undefined') return;
@@ -53,13 +110,16 @@ export function deleteTournament(id: string): void {
   saveTournaments(filtered);
 }
 
-export function savePlayerLists(playerLists: PlayerList[]): void {
-  if (typeof window === 'undefined') return;
+/** Returns false when the lists couldn't be saved (storage full) and nothing changed. */
+export function savePlayerLists(playerLists: PlayerList[]): boolean {
+  if (typeof window === 'undefined') return false;
   try {
     const serialized = JSON.stringify(playerLists);
     localStorage.setItem(PLAYER_LISTS_STORAGE_KEY, serialized);
+    return true;
   } catch (error) {
     console.error('Failed to save player lists:', error);
+    return false;
   }
 }
 
@@ -90,6 +150,7 @@ export function savePlayerList(playerList: PlayerList): void {
     playerLists.push(playerList);
   }
   savePlayerLists(playerLists);
+  announceDataChange(LOCAL_DATA_CHANGED_EVENT, 'player-lists');
 }
 
 export function getPlayerList(id: string): PlayerList | null {
@@ -101,4 +162,5 @@ export function deletePlayerList(id: string): void {
   const playerLists = loadPlayerLists();
   const filtered = playerLists.filter((l) => l.id !== id);
   savePlayerLists(filtered);
+  announceDataChange(LOCAL_DATA_CHANGED_EVENT, 'player-lists', [id]);
 }

@@ -1,7 +1,7 @@
 'use client';
 
 import { memo } from 'react';
-import { BaseEdge, getBezierPath, type EdgeProps } from '@xyflow/react';
+import { getBezierPath, type EdgeProps } from '@xyflow/react';
 import { motion } from 'framer-motion';
 
 interface BracketEdgeData {
@@ -11,7 +11,6 @@ interface BracketEdgeData {
 }
 
 function BracketEdgeComponent({
-  id,
   sourceX,
   sourceY,
   targetX,
@@ -19,8 +18,6 @@ function BracketEdgeComponent({
   sourcePosition,
   targetPosition,
   data,
-  style,
-  markerEnd,
 }: EdgeProps & { data?: BracketEdgeData }) {
   const { isWinnerPath = false, isLoserPath = false, isAnimated = true } = data || {};
   

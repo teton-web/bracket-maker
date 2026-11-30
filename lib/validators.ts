@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import type { Tournament, Player, Match, PlayerList, TournamentFormat } from '@/types/tournament';
+import type { Tournament, PlayerList, TournamentFormat } from '@/types/tournament';
 
 export const PlayerSchema = z.object({
   id: z.string(),
@@ -67,15 +67,22 @@ export const PlayerListSchema = z.object({
  * Migrate old tournament data to include format field
  * Existing tournaments without format are assumed to be double-elimination
  */
-function migrateTournament(data: any): any {
-  if (!data.format) {
-    // Infer format from existing matches if possible
-    const matches = data.matches || [];
-    const hasLosers = matches.some((m: any) => m.bracket === 'losers');
-    const hasGrandFinals = matches.some((m: any) => m.bracket === 'grand-finals');
-    const hasRoundRobin = matches.some((m: any) => m.bracket === 'round-robin');
-    const hasSwiss = matches.some((m: any) => m.bracket === 'swiss');
-    const hasGroup = matches.some((m: any) => m.bracket === 'group');
+function migrateTournament(data: unknown): unknown {
+  if (!data || typeof data !== 'object') return data;
+  const record = data as Record<string, unknown>;
+  if (!record.format) {
+    // Infer format from existing matches if possible. A non-list `matches`
+    // fails schema validation below and is kept as an unreadable entry.
+    const matches: unknown[] = Array.isArray(record.matches) ? record.matches : [];
+    const hasBracket = (bracket: string) =>
+      matches.some(
+        (m) => typeof m === 'object' && m !== null && (m as { bracket?: unknown }).bracket === bracket
+      );
+    const hasLosers = hasBracket('losers');
+    const hasGrandFinals = hasBracket('grand-finals');
+    const hasRoundRobin = hasBracket('round-robin');
+    const hasSwiss = hasBracket('swiss');
+    const hasGroup = hasBracket('group');
 
     let format: TournamentFormat = 'double-elimination';
 
@@ -97,34 +104,46 @@ function migrateTournament(data: any): any {
   return data;
 }
 
-export function validateTournament(data: unknown): Tournament | null {
+function parseTournament(data: unknown) {
   // Apply migration first
-  const migratedData = migrateTournament(data);
-  
-  const result = TournamentSchema.safeParse(migratedData);
-  if (result.success) {
-    // Ensure format has a default value
-    return {
-      ...result.data,
-      format: result.data.format || 'double-elimination',
-    } as Tournament;
-  }
-  console.warn('Invalid tournament data:', result.error);
-  return null;
+  const result = TournamentSchema.safeParse(migrateTournament(data));
+  if (!result.success) return { tournament: null, error: result.error };
+  // Ensure format has a default value
+  const tournament = {
+    ...result.data,
+    format: result.data.format || 'double-elimination',
+  } as Tournament;
+  return { tournament, error: null };
+}
+
+export function validateTournament(data: unknown): Tournament | null {
+  const { tournament, error } = parseTournament(data);
+  if (error) console.warn('Invalid tournament data:', error);
+  return tournament;
 }
 
 export function validateTournaments(data: unknown): Tournament[] {
-  if (!Array.isArray(data)) {
-    return [];
-  }
-  const validated: Tournament[] = [];
+  return partitionTournaments(data).valid;
+}
+
+/**
+ * Split stored tournament data into tournaments that pass validation and the raw
+ * entries that don't. Invalid entries are returned untouched so callers can keep
+ * them in storage instead of erasing data the app can't read yet.
+ */
+export function partitionTournaments(data: unknown): { valid: Tournament[]; invalid: unknown[] } {
+  if (data === null || data === undefined) return { valid: [], invalid: [] };
+  // Anything that isn't a list is unreadable as a whole; keep it as one entry
+  if (!Array.isArray(data)) return { valid: [], invalid: [data] };
+
+  const valid: Tournament[] = [];
+  const invalid: unknown[] = [];
   for (const item of data) {
-    const tournament = validateTournament(item);
-    if (tournament) {
-      validated.push(tournament);
-    }
+    const { tournament } = parseTournament(item);
+    if (tournament) valid.push(tournament);
+    else invalid.push(item);
   }
-  return validated;
+  return { valid, invalid };
 }
 
 export function validatePlayerList(data: unknown): PlayerList | null {

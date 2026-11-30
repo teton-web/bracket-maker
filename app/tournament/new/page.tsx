@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { v4 as uuidv4 } from 'uuid';
 import { toast } from 'sonner';
@@ -10,8 +10,9 @@ import { PlayerList } from '@/components/player/PlayerList';
 import { Button } from '@/components/ui/Button';
 import type { Player, TournamentFormat, TournamentFormatConfig } from '@/types/tournament';
 import { cn } from '@/lib/utils';
-import { loadPlayerLists, savePlayerList } from '@/lib/storage';
+import { loadPlayerLists, onSavedDataChange, savePlayerList } from '@/lib/storage';
 import type { PlayerList as SavedPlayerList } from '@/types/tournament';
+import { useHydrated } from '@/hooks/useHydrated';
 
 const FORMAT_OPTIONS: { value: TournamentFormat; label: string; description: string }[] = [
   {
@@ -49,9 +50,20 @@ export default function NewTournamentPage() {
   const [format, setFormat] = useState<TournamentFormat>('double-elimination');
   const [formatConfig, setFormatConfig] = useState<TournamentFormatConfig>({});
   const [swissMode, setSwissMode] = useState<'fixed' | 'qualification'>('fixed');
+  const hydrated = useHydrated();
   const [savedPlayerLists, setSavedPlayerLists] = useState<SavedPlayerList[]>([]);
+  const [savedListsLoaded, setSavedListsLoaded] = useState(false);
   const [showSaveListModal, setShowSaveListModal] = useState(false);
   const [listNameToSave, setListNameToSave] = useState('');
+
+  // Saved lists are in localStorage, which the server render can't see: read them once hydrated
+  if (hydrated && !savedListsLoaded) {
+    setSavedListsLoaded(true);
+    setSavedPlayerLists(loadPlayerLists());
+  }
+
+  // Cloud sync (signed-in users) can bring in lists from other devices, in this tab or another
+  useEffect(() => onSavedDataChange('player-lists', () => setSavedPlayerLists(loadPlayerLists())), []);
 
   // Calculate default config values based on player count
   const defaultSwissRounds = Math.max(3, Math.ceil(Math.log2(players.length || 8)));
@@ -169,26 +181,33 @@ export default function NewTournamentPage() {
     }
   };
 
-  useEffect(() => {
-    setSavedPlayerLists(loadPlayerLists());
-  }, []);
+  // Clear the other Swiss mode's settings when Swiss is picked or its mode changes
+  const clearOtherSwissModeConfig = (mode: 'fixed' | 'qualification') => {
+    setFormatConfig((prev) => {
+      const next = { ...prev };
+      if (mode === 'qualification') {
+        // Clear fixed rounds config
+        delete next.numberOfRounds;
+      } else {
+        // Clear qualification config
+        delete next.winsToQualify;
+        delete next.qualifyingPlayers;
+      }
+      return next;
+    });
+  };
 
-  // Clear format config when switching Swiss modes
-  useEffect(() => {
-    if (format === 'swiss') {
-      setFormatConfig(prev => {
-        if (swissMode === 'qualification') {
-          // Clear fixed rounds config
-          const { numberOfRounds, ...rest } = prev;
-          return rest;
-        } else {
-          // Clear qualification config
-          const { winsToQualify, qualifyingPlayers, ...rest } = prev;
-          return rest;
-        }
-      });
-    }
-  }, [format, swissMode]);
+  const handleFormatChange = (newFormat: TournamentFormat) => {
+    if (newFormat === format) return;
+    setFormat(newFormat);
+    if (newFormat === 'swiss') clearOtherSwissModeConfig(swissMode);
+  };
+
+  const handleSwissModeChange = (mode: 'fixed' | 'qualification') => {
+    if (mode === swissMode) return;
+    setSwissMode(mode);
+    clearOtherSwissModeConfig(mode);
+  };
 
   const handleLoadPlayerList = (listId: string) => {
     const list = savedPlayerLists.find((l) => l.id === listId);
@@ -239,10 +258,11 @@ export default function NewTournamentPage() {
         <h1 className="mb-8 text-4xl font-bold">Create New Tournament</h1>
 
         <div className="mb-8 rounded-lg border border-gray-200 bg-white p-6 dark:border-gray-700 dark:bg-gray-800">
-          <label className="mb-2 block text-sm font-medium">
+          <label htmlFor="tournament-name" className="mb-2 block text-sm font-medium">
             Tournament Name
           </label>
           <input
+            id="tournament-name"
             type="text"
             value={name}
             onChange={(e) => setName(e.target.value)}
@@ -261,7 +281,9 @@ export default function NewTournamentPage() {
             {FORMAT_OPTIONS.map((option) => (
               <button
                 key={option.value}
-                onClick={() => setFormat(option.value)}
+                onClick={() => handleFormatChange(option.value)}
+                aria-pressed={format === option.value}
+                data-selected={format === option.value}
                 className={cn(
                   'rounded-lg border-2 p-4 text-left transition-all',
                   format === option.value
@@ -289,7 +311,7 @@ export default function NewTournamentPage() {
                 </label>
                 <div className="flex gap-2">
                   <button
-                    onClick={() => setSwissMode('fixed')}
+                    onClick={() => handleSwissModeChange('fixed')}
                     className={cn(
                       'rounded-lg border-2 px-4 py-2 text-sm font-medium transition-all',
                       swissMode === 'fixed'
@@ -300,7 +322,7 @@ export default function NewTournamentPage() {
                     Fixed Rounds
                   </button>
                   <button
-                    onClick={() => setSwissMode('qualification')}
+                    onClick={() => handleSwissModeChange('qualification')}
                     className={cn(
                       'rounded-lg border-2 px-4 py-2 text-sm font-medium transition-all',
                       swissMode === 'qualification'
@@ -315,10 +337,11 @@ export default function NewTournamentPage() {
 
               {swissMode === 'fixed' && (
                 <div>
-                  <label className="mb-2 block text-sm font-medium">
+                  <label htmlFor="swiss-rounds" className="mb-2 block text-sm font-medium">
                     Number of Rounds
                   </label>
                   <input
+                    id="swiss-rounds"
                     type="number"
                     min={2}
                     max={10}
@@ -343,10 +366,11 @@ export default function NewTournamentPage() {
               {swissMode === 'qualification' && (
                 <div className="space-y-4">
                   <div>
-                    <label className="mb-2 block text-sm font-medium">
+                    <label htmlFor="swiss-wins-to-qualify" className="mb-2 block text-sm font-medium">
                       Wins to Qualify
                     </label>
                     <input
+                      id="swiss-wins-to-qualify"
                       type="number"
                       min={2}
                       max={10}
@@ -368,10 +392,11 @@ export default function NewTournamentPage() {
                   </div>
 
                   <div>
-                    <label className="mb-2 block text-sm font-medium">
+                    <label htmlFor="swiss-qualifiers" className="mb-2 block text-sm font-medium">
                       Number of Qualifiers
                     </label>
                     <select
+                      id="swiss-qualifiers"
                       value={formatConfig.qualifyingPlayers || 8}
                       onChange={(e) =>
                         setFormatConfig({
@@ -413,10 +438,11 @@ export default function NewTournamentPage() {
           {format === 'group-knockout' && (
             <div className="mt-6 space-y-4 rounded-lg border border-gray-200 bg-gray-50 p-4 dark:border-gray-600 dark:bg-gray-700/50">
               <div>
-                <label className="mb-2 block text-sm font-medium">
+                <label htmlFor="group-count" className="mb-2 block text-sm font-medium">
                   Number of Groups
                 </label>
                 <input
+                  id="group-count"
                   type="number"
                   min={2}
                   max={8}
@@ -434,10 +460,11 @@ export default function NewTournamentPage() {
                 />
               </div>
               <div>
-                <label className="mb-2 block text-sm font-medium">
+                <label htmlFor="advance-per-group" className="mb-2 block text-sm font-medium">
                   Players Advancing Per Group
                 </label>
                 <input
+                  id="advance-per-group"
                   type="number"
                   min={1}
                   max={4}
@@ -455,10 +482,11 @@ export default function NewTournamentPage() {
                 />
               </div>
               <div>
-                <label className="mb-2 block text-sm font-medium">
+                <label htmlFor="knockout-format" className="mb-2 block text-sm font-medium">
                   Knockout Format
                 </label>
                 <select
+                  id="knockout-format"
                   value={formatConfig.knockoutFormat || 'single-elimination'}
                   onChange={(e) =>
                     setFormatConfig({
@@ -561,10 +589,11 @@ export default function NewTournamentPage() {
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
             <div className="rounded-lg border border-gray-200 bg-white p-6 dark:border-gray-700 dark:bg-gray-800">
               <h3 className="mb-4 text-xl font-bold">Save Player List</h3>
-              <label className="mb-2 block text-sm font-medium">
+              <label htmlFor="list-name" className="mb-2 block text-sm font-medium">
                 List Name
               </label>
               <input
+                id="list-name"
                 type="text"
                 value={listNameToSave}
                 onChange={(e) => setListNameToSave(e.target.value)}

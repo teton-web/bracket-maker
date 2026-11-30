@@ -4,7 +4,6 @@ import { useMemo } from 'react';
 import type { Match, Player } from '@/types/tournament';
 import { StandingsTable } from './StandingsTable';
 import { MatchCard } from '../match/MatchCard';
-import { cn } from '@/lib/utils';
 
 interface RoundRobinViewProps {
   matches: Match[];

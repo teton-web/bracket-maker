@@ -1,7 +1,7 @@
 'use client';
 
 import { useMemo } from 'react';
-import type { Match, Player, TournamentFormatConfig } from '@/types/tournament';
+import type { Match, Player } from '@/types/tournament';
 import { StandingsTable } from './StandingsTable';
 import { MatchCard } from '../match/MatchCard';
 import { Button } from '../ui/Button';

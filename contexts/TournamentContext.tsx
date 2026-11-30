@@ -16,7 +16,10 @@ import {
 } from '@/lib/bracket';
 import { isGroupStageComplete, isRoundComplete, countQualifiedPlayers, getPlayerRecord } from '@/lib/standings';
 import { useLocalStorage } from '@/hooks/useLocalStorage';
-import { validateTournaments } from '@/lib/validators';
+import { useHydrated } from '@/hooks/useHydrated';
+import { partitionTournaments } from '@/lib/validators';
+import { LOCAL_DATA_CHANGED_EVENT, STORAGE_KEY, announceDataChange } from '@/lib/storage';
+import { serializeTournament } from '@/lib/sync/local-data';
 import { toast } from 'sonner';
 
 interface TournamentContextType {
@@ -55,33 +58,17 @@ interface TournamentContextType {
   advanceSwissRound: (tournamentId: string) => void;
   advanceSwissToKnockout: (tournamentId: string) => void;
   advanceToKnockout: (tournamentId: string) => void;
-}
-
-const STORAGE_KEY = 'bracket-maker-tournaments';
-
-// Helper to convert date strings back to Date objects and validate
-function hydrateTournaments(data: unknown): Tournament[] {
-  if (!Array.isArray(data)) return [];
-  
-  const validated = validateTournaments(data);
-  const invalidCount = data.length - validated.length;
-  
-  if (invalidCount > 0) {
-    toast.warning(
-      `Found ${invalidCount} invalid tournament${invalidCount > 1 ? 's' : ''} in storage. They have been removed.`
-    );
-  }
-  
-  return validated;
+  /**
+   * Store server copies from cloud sync and drop tournaments deleted on another device.
+   * Unlike the actions above it doesn't announce a local change, so sync doesn't upload it back.
+   * Returns false when they couldn't be saved (storage full); nothing changes then.
+   */
+  applySyncedTournaments: (changes: { upsert: Tournament[]; remove: string[] }) => boolean;
 }
 
 // Helper to serialize tournaments for storage
 function serializeTournaments(tournaments: Tournament[]): unknown[] {
-  return tournaments.map((t) => ({
-    ...t,
-    createdAt: t.createdAt.toISOString(),
-    completedAt: t.completedAt?.toISOString() || null,
-  }));
+  return tournaments.map(serializeTournament);
 }
 
 // Win/loss records derived from played matches (byes don't count). Recomputing
@@ -125,17 +112,35 @@ export function TournamentProvider({
     STORAGE_KEY,
     []
   );
-  const [isLoading, setIsLoading] = useState(true);
+  // Loading until hydrated, so pages render the server's loading state first
+  const isLoading = !useHydrated();
   const [currentTournament, setCurrentTournamentState] =
     useState<Tournament | null>(null);
 
-  // Hydrate tournaments from localStorage - memoize to prevent recreation on every render
-  const tournaments = useMemo(() => hydrateTournaments(rawTournaments), [rawTournaments]);
-
+  // Hydrate tournaments from localStorage - memoize to prevent recreation on every render.
+  // Entries that fail validation are set aside, not dropped: they are written back
+  // unchanged on every save, so a bad or newer-format record is never erased.
+  const { valid: tournaments, invalid: invalidEntries } = useMemo(
+    () => partitionTournaments(rawTournaments),
+    [rawTournaments]
+  );
+  const invalidEntriesRef = useRef<unknown[]>(invalidEntries);
+  const warnedAboutInvalidRef = useRef(false);
   useEffect(() => {
-    // Mark as loaded after initial hydration
-    setIsLoading(false);
-  }, []);
+    invalidEntriesRef.current = invalidEntries;
+    if (invalidEntries.length > 0 && !warnedAboutInvalidRef.current) {
+      warnedAboutInvalidRef.current = true;
+      const count = invalidEntries.length;
+      console.warn('Saved tournaments that failed validation (kept in storage):', invalidEntries);
+      // Deferred so the Toaster (mounted after this provider) has subscribed first
+      setTimeout(() => {
+        toast.warning(
+          `${count} saved tournament${count > 1 ? 's' : ''} couldn't be loaded. ` +
+            `${count > 1 ? "They're" : "It's"} kept in storage unchanged and included in backups.`
+        );
+      }, 0);
+    }
+  }, [invalidEntries]);
 
   // Latest tournaments, including writes made earlier in the same event handler.
   // Actions read from here instead of the render-time `tournaments`, so calling
@@ -147,11 +152,33 @@ export function TournamentProvider({
 
   const findTournament = (id: string) => tournamentsRef.current.find((t) => t.id === id);
 
-  // Update localStorage when tournaments change
-  const updateTournamentsStorage = useCallback((updated: Tournament[]) => {
-    tournamentsRef.current = updated;
-    setRawTournaments(serializeTournaments(updated));
+  const writeTournaments = useCallback((updated: Tournament[], options?: { onlyIfSaved?: boolean }) => {
+    const saved = setRawTournaments([...serializeTournaments(updated), ...invalidEntriesRef.current], options);
+    if (saved || !options?.onlyIfSaved) tournamentsRef.current = updated;
+    return saved;
   }, [setRawTournaments]);
+
+  // Update localStorage when the user changes tournaments; `deleted` names ids the user removed
+  const updateTournamentsStorage = useCallback((updated: Tournament[], deleted?: string[]) => {
+    writeTournaments(updated);
+    announceDataChange(LOCAL_DATA_CHANGED_EVENT, 'tournaments', deleted);
+  }, [writeTournaments]);
+
+  const applySyncedTournaments = useCallback(
+    ({ upsert, remove }: { upsert: Tournament[]; remove: string[] }) => {
+      const removed = new Set(remove);
+      // Map keeps each existing tournament's position; new ones go last
+      const byId = new Map(
+        tournamentsRef.current.filter((t) => !removed.has(t.id)).map((t) => [t.id, t] as const)
+      );
+      for (const tournament of upsert) byId.set(tournament.id, tournament);
+      // Only if saved: sync then knows to keep the revision it had and try again later
+      if (!writeTournaments([...byId.values()], { onlyIfSaved: true })) return false;
+      setCurrentTournamentState((current) => (current ? (byId.get(current.id) ?? null) : current));
+      return true;
+    },
+    [writeTournaments]
+  );
 
   const createTournament = (
     name: string,
@@ -245,7 +272,7 @@ export function TournamentProvider({
 
   const deleteTournament = (id: string) => {
     const updated = tournamentsRef.current.filter((t) => t.id !== id);
-    updateTournamentsStorage(updated);
+    updateTournamentsStorage(updated, [id]);
     if (currentTournament?.id === id) {
       setCurrentTournamentState(null);
     }
@@ -403,10 +430,7 @@ export function TournamentProvider({
     });
 
     // Generate knockout bracket from qualified players
-    const knockoutMatches = generateKnockoutFromSwiss(
-      sortedQualifiedPlayers,
-      tournament.formatConfig
-    );
+    const knockoutMatches = generateKnockoutFromSwiss(sortedQualifiedPlayers);
 
     const updated: Tournament = {
       ...tournament,
@@ -468,6 +492,7 @@ export function TournamentProvider({
         advanceSwissRound,
         advanceSwissToKnockout,
         advanceToKnockout,
+        applySyncedTournaments,
       }}
     >
       {children}

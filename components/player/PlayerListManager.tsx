@@ -1,19 +1,16 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import { v4 as uuidv4 } from 'uuid';
 import { toast } from 'sonner';
 import type { PlayerList } from '@/types/tournament';
-import {
-  loadPlayerLists,
-  savePlayerList,
-  deletePlayerList,
-} from '@/lib/storage';
+import { loadPlayerLists, savePlayerList, deletePlayerList, onSavedDataChange } from '@/lib/storage';
 import { ImportExportButtons } from './ImportExportButtons';
 import { PlayerForm } from './PlayerForm';
 import { PlayerList as PlayerListComponent } from './PlayerList';
 import type { Player } from '@/types/tournament';
 import { cn } from '@/lib/utils';
+import { useHydrated } from '@/hooks/useHydrated';
 import {
   type ImportedPlayerList,
   parseCSV,
@@ -22,15 +19,22 @@ import {
 } from '@/lib/playerListIO';
 
 export function PlayerListManager() {
+  const hydrated = useHydrated();
   const [playerLists, setPlayerLists] = useState<PlayerList[]>([]);
+  const [listsLoaded, setListsLoaded] = useState(false);
   const [selectedListId, setSelectedListId] = useState<string | null>(null);
   const [listName, setListName] = useState('');
   const [players, setPlayers] = useState<Player[]>([]);
   const [isEditing, setIsEditing] = useState(false);
 
-  useEffect(() => {
+  // Saved lists are in localStorage, which the server render can't see: read them once hydrated
+  if (hydrated && !listsLoaded) {
+    setListsLoaded(true);
     setPlayerLists(loadPlayerLists());
-  }, []);
+  }
+
+  // Cloud sync (signed-in users) can bring in lists from other devices, in this tab or another
+  useEffect(() => onSavedDataChange('player-lists', () => setPlayerLists(loadPlayerLists())), []);
 
   const selectedList = selectedListId
     ? playerLists.find((l) => l.id === selectedListId)
@@ -43,18 +47,22 @@ export function PlayerListManager() {
     setIsEditing(false);
   };
 
+  const loadEditor = (list: PlayerList) => {
+    setListName(list.name);
+    setPlayers(
+      list.players.map((p, idx) => ({
+        id: uuidv4(),
+        name: p.name,
+        seed: idx + 1,
+      }))
+    );
+  };
+
   const handleSelectList = (id: string) => {
     const list = playerLists.find((l) => l.id === id);
     if (list) {
       setSelectedListId(id);
-      setListName(list.name);
-      setPlayers(
-        list.players.map((p, idx) => ({
-          id: uuidv4(),
-          name: p.name,
-          seed: idx + 1,
-        }))
-      );
+      loadEditor(list);
       setIsEditing(false);
     }
   };
@@ -98,6 +106,9 @@ export function PlayerListManager() {
   };
 
   const handleEdit = () => {
+    // Edit the list as saved now: sync may have downloaded a newer copy since it was
+    // selected (or a cancelled edit left other values), and saving would write over it
+    if (selectedList) loadEditor(selectedList);
     setIsEditing(true);
   };
 
@@ -159,7 +170,7 @@ export function PlayerListManager() {
   };
 
   return (
-    <div className="grid gap-6 lg:grid-cols-2">
+    <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
       {/* Left column: List of saved player lists */}
       <section className="rounded-lg border border-gray-200 bg-white p-6 dark:border-gray-700 dark:bg-gray-800" aria-labelledby="saved-lists-title">
         <div className="mb-4 flex items-center justify-between">
@@ -261,10 +272,11 @@ export function PlayerListManager() {
         {(isEditing || !selectedListId) && (
           <>
             <div className="mb-4">
-              <label className="mb-2 block text-sm font-medium">
+              <label htmlFor="player-list-name" className="mb-2 block text-sm font-medium">
                 List Name
               </label>
               <input
+                id="player-list-name"
                 type="text"
                 value={listName}
                 onChange={(e) => setListName(e.target.value)}

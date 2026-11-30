@@ -3,6 +3,7 @@
 import { useEffect, useState, useCallback } from 'react';
 import confetti from 'canvas-confetti';
 import type { Tournament, Player, TournamentFormat } from '@/types/tournament';
+import { getFinalEliminationMatch, getTournamentWinner } from '@/lib/champion';
 import { motion, AnimatePresence } from 'framer-motion';
 import { cn } from '@/lib/utils';
 
@@ -19,14 +20,32 @@ const CONFETTI_COLORS = [
   '#ff6b00', // orange
 ];
 
+// Random drift for the floating particles, picked once per celebration
+function createParticles() {
+  return Array.from({ length: 12 }, () => ({
+    x: Math.random() * 100 - 50 + '%',
+    duration: 3 + Math.random() * 2,
+    delay: Math.random() * 2,
+    left: `${10 + Math.random() * 80}%`,
+  }));
+}
+
 export function WinnerCelebration({ tournament }: WinnerCelebrationProps) {
-  const [showCelebration, setShowCelebration] = useState(false);
-  const [celebrationStage, setCelebrationStage] = useState(0);
-  
   // Find the winner based on format
-  const winner = getWinner(tournament);
+  const winner = getTournamentWinner(tournament);
   const runnerUp = getRunnerUp(tournament);
   const winnerJourney = getWinnerJourney(tournament, winner);
+
+  // The sequence (re)starts at stage 1 (spotlight) whenever a completed
+  // tournament's winner is (re)computed; later stages run on timers below.
+  const celebrating = tournament.status === 'completed' ? winner : null;
+  const [celebrationStage, setCelebrationStage] = useState(1);
+  const [stagedFor, setStagedFor] = useState(celebrating);
+  if (stagedFor !== celebrating) {
+    setStagedFor(celebrating);
+    if (celebrating) setCelebrationStage(1);
+  }
+  const [particles] = useState(createParticles);
   
   // Multi-stage confetti burst
   const triggerConfettiBurst = useCallback(() => {
@@ -127,11 +146,7 @@ export function WinnerCelebration({ tournament }: WinnerCelebrationProps) {
   
   useEffect(() => {
     if (tournament.status === 'completed' && winner) {
-      // Start celebration sequence
-      setShowCelebration(true);
-      
-      // Stage 1: Spotlight appears
-      setCelebrationStage(1);
+      // Stage 1 (spotlight) is set while rendering
       
       // Stage 2: Trophy reveal (after 0.5s)
       setTimeout(() => setCelebrationStage(2), 500);
@@ -156,7 +171,7 @@ export function WinnerCelebration({ tournament }: WinnerCelebrationProps) {
   
   return (
     <AnimatePresence>
-      {showCelebration && (
+      {celebrating && (
         <>
           {/* Spotlight overlay */}
           <motion.div
@@ -168,6 +183,7 @@ export function WinnerCelebration({ tournament }: WinnerCelebrationProps) {
           
           {/* Main celebration card */}
           <motion.div
+            data-testid="winner-celebration"
             initial={{ opacity: 0, scale: 0.8, y: 20 }}
             animate={{ opacity: 1, scale: 1, y: 0 }}
             exit={{ opacity: 0, scale: 0.8 }}
@@ -241,7 +257,7 @@ export function WinnerCelebration({ tournament }: WinnerCelebrationProps) {
                   scale: celebrationStage >= 3 ? 1 : 0.8,
                 }}
                 transition={{ type: 'spring', stiffness: 200, delay: 0.2 }}
-                className="text-4xl md:text-6xl font-bold text-white heading text-glow-gold mb-4"
+                className="text-4xl md:text-6xl font-bold text-[var(--text-primary)] heading text-glow-gold mb-4"
               >
                 {winner.name}
               </motion.p>
@@ -338,12 +354,12 @@ export function WinnerCelebration({ tournament }: WinnerCelebrationProps) {
             
             {/* Particle effects */}
             <div className="absolute inset-0 pointer-events-none overflow-hidden">
-              {[...Array(12)].map((_, i) => (
+              {particles.map((particle, i) => (
                 <motion.div
                   key={i}
                   initial={{ 
                     opacity: 0,
-                    x: Math.random() * 100 - 50 + '%',
+                    x: particle.x,
                     y: '100%',
                   }}
                   animate={{ 
@@ -351,14 +367,14 @@ export function WinnerCelebration({ tournament }: WinnerCelebrationProps) {
                     y: '-100%',
                   }}
                   transition={{ 
-                    duration: 3 + Math.random() * 2,
+                    duration: particle.duration,
                     repeat: Infinity,
-                    delay: Math.random() * 2,
+                    delay: particle.delay,
                     ease: 'linear',
                   }}
                   className="absolute w-1 h-1 rounded-full"
                   style={{
-                    left: `${10 + Math.random() * 80}%`,
+                    left: particle.left,
                     background: CONFETTI_COLORS[i % CONFETTI_COLORS.length],
                     boxShadow: `0 0 6px ${CONFETTI_COLORS[i % CONFETTI_COLORS.length]}`,
                   }}
@@ -373,68 +389,11 @@ export function WinnerCelebration({ tournament }: WinnerCelebrationProps) {
 }
 
 // Helper functions
-function getWinner(tournament: Tournament): Player | null {
-  const { format, matches, players } = tournament;
-  
-  if (format === 'double-elimination') {
-    const grandFinals = matches.filter(m => m.bracket === 'grand-finals');
-    const finalMatch = grandFinals.filter(m => m.round === 2).find(m => m.winnerId) ||
-                       grandFinals.find(m => m.winnerId);
-    return finalMatch ? players.find(p => p.id === finalMatch.winnerId) || null : null;
-  }
-  
-  if (format === 'single-elimination' || format === 'group-knockout') {
-    const winnersMatches = matches.filter(m => m.bracket === 'winners');
-    const maxRound = Math.max(...winnersMatches.map(m => m.round), 0);
-    const finalMatch = winnersMatches.find(m => m.round === maxRound && m.winnerId);
-    return finalMatch ? players.find(p => p.id === finalMatch.winnerId) || null : null;
-  }
-  
-  if (format === 'round-robin' || format === 'swiss') {
-    // Winner is the player with most wins
-    const playerWins = new Map<string, number>();
-    players.forEach(p => playerWins.set(p.id, 0));
-    
-    matches.forEach(match => {
-      if (match.winnerId) {
-        playerWins.set(match.winnerId, (playerWins.get(match.winnerId) || 0) + 1);
-      }
-    });
-    
-    let maxWins = 0;
-    let winnerId = '';
-    playerWins.forEach((wins, id) => {
-      if (wins > maxWins) {
-        maxWins = wins;
-        winnerId = id;
-      }
-    });
-    
-    return players.find(p => p.id === winnerId) || null;
-  }
-  
-  return null;
-}
-
 function getRunnerUp(tournament: Tournament): Player | null {
-  const { format, matches, players } = tournament;
+  const { format, players } = tournament;
   
-  if (format === 'double-elimination') {
-    const grandFinals = matches.filter(m => m.bracket === 'grand-finals');
-    const finalMatch = grandFinals.filter(m => m.round === 2).find(m => m.winnerId) ||
-                       grandFinals.find(m => m.winnerId);
-    if (finalMatch) {
-      const loserId = finalMatch.player1Id === finalMatch.winnerId 
-        ? finalMatch.player2Id 
-        : finalMatch.player1Id;
-      return players.find(p => p.id === loserId) || null;
-    }
-  }
-  
-  if (format === 'single-elimination') {
-    const winnersMatches = matches.filter(m => m.bracket === 'winners');
-    const maxRound = Math.max(...winnersMatches.map(m => m.round), 0);
-    const finalMatch = winnersMatches.find(m => m.round === maxRound && m.winnerId);
+  if (format === 'double-elimination' || format === 'single-elimination' || format === 'group-knockout') {
+    const finalMatch = getFinalEliminationMatch(tournament);
     if (finalMatch) {
       const loserId = finalMatch.player1Id === finalMatch.winnerId 
         ? finalMatch.player2Id 
