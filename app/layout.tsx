@@ -6,6 +6,7 @@ import { Header } from "@/components/layout/Header";
 import { Footer } from "@/components/layout/Footer";
 import { Toaster } from "sonner";
 import { ErrorBoundaryWrapper } from "@/components/ErrorBoundaryWrapper";
+import { ThemeStorageMigration } from "@/components/layout/ThemeStorageMigration";
 import { JsonLd } from "@/components/seo/JsonLd";
 import { getWebApplicationSchema, getOrganizationSchema } from "@/lib/structured-data";
 import { Analytics } from "@vercel/analytics/react";
@@ -102,6 +103,7 @@ export default function RootLayout({
           </TournamentProvider>
           <Toaster theme="system" richColors />
         </ErrorBoundaryWrapper>
+        <ThemeStorageMigration />
         <Analytics />
       </body>
     </html>

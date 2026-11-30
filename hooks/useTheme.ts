@@ -6,7 +6,6 @@ import {
   DEFAULT_THEME,
   LEGACY_THEME_STORAGE_KEY,
   THEME_STORAGE_KEY,
-  migrateStoredTheme,
   planThemeMigration,
   resolveTheme,
   type ResolvedTheme,
@@ -29,7 +28,7 @@ function serverPrefersDark() {
   return false;
 }
 
-// Read without writing; the legacy key is migrated in an effect
+// Read without writing; ThemeStorageMigration in the root layout moves the legacy key
 function readInitialTheme(): Theme {
   if (typeof window === 'undefined') return DEFAULT_THEME;
   try {
@@ -49,14 +48,6 @@ export function useTheme() {
   const prefersDark = useSyncExternalStore(subscribeToSystemTheme, systemPrefersDark, serverPrefersDark);
   // 'light' until hydrated, so the first client render matches the server
   const resolvedTheme: ResolvedTheme = hydrated ? resolveTheme(theme, prefersDark) : 'light';
-
-  useEffect(() => {
-    try {
-      migrateStoredTheme(window.localStorage);
-    } catch (error) {
-      console.error(error);
-    }
-  }, []);
 
   useEffect(() => {
     const root = window.document.documentElement;
