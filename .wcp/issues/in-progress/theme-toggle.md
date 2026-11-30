@@ -16,6 +16,7 @@ files:
   - components/layout/ThemeStorageMigration.tsx
   - components/layout/Footer.tsx
   - components/bracket/nodes/ChampionNode.tsx
+  - components/tournament/WinnerCelebration.tsx
   - app/layout.tsx
   - app/globals.css
   - app/page.tsx

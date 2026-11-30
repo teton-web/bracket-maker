@@ -31,14 +31,28 @@ async function seedLegacyThemeOn(page: Page, path: string, value: string) {
   );
 }
 
-function themeToggle(page: Page) {
-  return page.getByRole('group', { name: 'Theme' });
+/**
+ * The theme radio group. From md up it is in the header bar; on phones (the Mobile Chrome
+ * and Mobile Safari projects) it is in the mobile menu, which starts closed and closes on
+ * every reload, so open the menu first when the group isn't showing.
+ */
+async function themeToggle(page: Page) {
+  const group = page.getByRole('group', { name: 'Theme' });
+  const menuButton = page.getByRole('button', { name: 'Toggle menu' });
+  // Hidden elements aren't matched by role, so this waits for whichever the layout shows
+  await expect(group.or(menuButton).first()).toBeVisible();
+  if (!(await group.isVisible())) {
+    await menuButton.click();
+    await expect(group).toBeVisible();
+  }
+  return group;
 }
 
 /** Click an option the way a user does: the visible icon label over the visually hidden radio. */
 async function chooseTheme(page: Page, name: 'Light' | 'Dark' | 'System') {
-  await themeToggle(page).getByTitle(`${name} theme`).click();
-  await expect(themeToggle(page).getByRole('radio', { name })).toBeChecked();
+  const toggle = await themeToggle(page);
+  await toggle.getByTitle(`${name} theme`).click();
+  await expect(toggle.getByRole('radio', { name })).toBeChecked();
 }
 
 async function expectHtmlTheme(page: Page, theme: 'light' | 'dark') {
@@ -71,7 +85,7 @@ test.describe('Theme preference storage', () => {
 
 test.describe('Theme toggle', () => {
   test('changes the html class and persists across reload', async ({ page }) => {
-    const toggle = themeToggle(page);
+    const toggle = await themeToggle(page);
     await expect(toggle).toBeVisible();
 
     await chooseTheme(page, 'Dark');
@@ -79,13 +93,13 @@ test.describe('Theme toggle', () => {
     await expect.poll(() => storedThemes(page)).toEqual({ current: 'dark', legacy: null });
     await page.reload();
     await expectHtmlTheme(page, 'dark');
-    await expect(themeToggle(page).getByRole('radio', { name: 'Dark' })).toBeChecked();
+    await expect((await themeToggle(page)).getByRole('radio', { name: 'Dark' })).toBeChecked();
 
     await chooseTheme(page, 'Light');
     await expectHtmlTheme(page, 'light');
     await page.reload();
     await expectHtmlTheme(page, 'light');
-    await expect(themeToggle(page).getByRole('radio', { name: 'Light' })).toBeChecked();
+    await expect((await themeToggle(page)).getByRole('radio', { name: 'Light' })).toBeChecked();
   });
 
   test('System follows the operating system scheme', async ({ page }) => {
@@ -101,7 +115,7 @@ test.describe('Theme toggle', () => {
   });
 
   test('is usable from the keyboard', async ({ page }) => {
-    const toggle = themeToggle(page);
+    const toggle = await themeToggle(page);
     await chooseTheme(page, 'Light');
     await toggle.getByRole('radio', { name: 'Light' }).focus();
     await page.keyboard.press('ArrowRight');

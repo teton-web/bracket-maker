@@ -257,7 +257,7 @@ export function WinnerCelebration({ tournament }: WinnerCelebrationProps) {
                   scale: celebrationStage >= 3 ? 1 : 0.8,
                 }}
                 transition={{ type: 'spring', stiffness: 200, delay: 0.2 }}
-                className="text-4xl md:text-6xl font-bold text-white heading text-glow-gold mb-4"
+                className="text-4xl md:text-6xl font-bold text-[var(--text-primary)] heading text-glow-gold mb-4"
               >
                 {winner.name}
               </motion.p>
