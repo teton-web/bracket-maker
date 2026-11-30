@@ -15,7 +15,6 @@ import { WinnerCelebration } from '@/components/tournament/WinnerCelebration';
 import {
   exportTournamentJSON,
   exportTournamentCSV,
-  exportTournamentImage,
 } from '@/lib/exportTournament';
 import type { Match } from '@/types/tournament';
 import { cn } from '@/lib/utils';
@@ -277,7 +276,7 @@ export default function TournamentPage() {
           <div className="rounded-xl border-2 border-dashed border-[var(--border-dim)] bg-[var(--bg-card)] p-12 text-center">
             <div className="text-5xl mb-4">🎯</div>
             <p className="mb-4 text-lg text-[var(--text-secondary)]">
-              Tournament is in draft mode. Click "Start Tournament" to begin.
+              Tournament is in draft mode. Click &quot;Start Tournament&quot; to begin.
             </p>
           </div>
         )}
@@ -404,7 +403,7 @@ export default function TournamentPage() {
           size="md"
         >
           <p className="mb-4 text-[var(--text-secondary)]">
-            Are you sure you want to delete "{tournament.name}"? This action cannot be undone and will permanently remove all tournament data including matches, players, and results.
+            Are you sure you want to delete &quot;{tournament.name}&quot;? This action cannot be undone and will permanently remove all tournament data including matches, players, and results.
           </p>
           <div className="flex gap-3">
             <Button

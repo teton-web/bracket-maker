@@ -45,3 +45,57 @@ describe('partitionTournaments', () => {
     expect(partitionTournaments([])).toEqual({ valid: [], invalid: [] });
   });
 });
+
+// WCP bm-6: tournaments saved before `format` existed still infer their format after the lint cleanup
+describe('legacy tournaments without a format', () => {
+  const match = (id: string, bracket: string) => ({
+    id,
+    bracket,
+    round: 1,
+    position: 1,
+    player1Id: 'p1',
+    player2Id: 'p2',
+    player1Score: null,
+    player2Score: null,
+    winnerId: null,
+    isBye: false,
+    nextMatchId: null,
+    nextMatchPosition: null,
+    loserNextMatchId: null,
+    loserNextMatchPosition: null,
+  });
+  const legacy = (id: string, matches: unknown) => {
+    const entry: Record<string, unknown> = { ...validTournament, id, matches };
+    delete entry.format;
+    return entry;
+  };
+
+  test('infers the format from the saved matches', () => {
+    const { valid } = partitionTournaments([
+      legacy('none', []),
+      legacy('winners', [match('w1', 'winners')]),
+      legacy('losers', [match('w1', 'winners'), match('l1', 'losers')]),
+      legacy('grand', [match('g1', 'grand-finals')]),
+      legacy('rr', [match('r1', 'round-robin')]),
+      legacy('swiss', [match('s1', 'swiss')]),
+      legacy('group', [match('g1', 'group'), match('w1', 'winners')]),
+    ]);
+    expect(Object.fromEntries(valid.map((t) => [t.id, t.format]))).toEqual({
+      none: 'double-elimination',
+      winners: 'single-elimination',
+      losers: 'double-elimination',
+      grand: 'double-elimination',
+      rr: 'round-robin',
+      swiss: 'swiss',
+      group: 'group-knockout',
+    });
+  });
+
+  test('keeps a legacy entry with unreadable matches instead of throwing', () => {
+    const notAList = legacy('bad-matches', { w1: match('w1', 'winners') });
+    const nullMatch = legacy('null-match', [null]);
+    const { valid, invalid } = partitionTournaments([notAList, nullMatch, validTournament]);
+    expect(valid.map((t) => t.id)).toEqual(['t-valid']);
+    expect(invalid).toEqual([notAList, nullMatch]);
+  });
+});

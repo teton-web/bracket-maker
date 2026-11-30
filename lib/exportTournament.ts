@@ -1,4 +1,4 @@
-import type { Tournament, Match, Player } from '@/types/tournament';
+import type { Tournament } from '@/types/tournament';
 
 export function exportToJSON(tournament: Tournament): string {
   const exportData = {

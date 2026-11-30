@@ -9,7 +9,6 @@ import { LosersBracket } from './LosersBracket';
 import { GrandFinals } from './GrandFinals';
 import { Button } from '../ui/Button';
 import { isGroupStageComplete } from '@/lib/standings';
-import { cn } from '@/lib/utils';
 
 interface GroupKnockoutViewProps {
   matches: Match[];

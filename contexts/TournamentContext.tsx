@@ -16,6 +16,7 @@ import {
 } from '@/lib/bracket';
 import { isGroupStageComplete, isRoundComplete, countQualifiedPlayers, getPlayerRecord } from '@/lib/standings';
 import { useLocalStorage } from '@/hooks/useLocalStorage';
+import { useHydrated } from '@/hooks/useHydrated';
 import { partitionTournaments } from '@/lib/validators';
 import { toast } from 'sonner';
 
@@ -109,7 +110,8 @@ export function TournamentProvider({
     STORAGE_KEY,
     []
   );
-  const [isLoading, setIsLoading] = useState(true);
+  // Loading until hydrated, so pages render the server's loading state first
+  const isLoading = !useHydrated();
   const [currentTournament, setCurrentTournamentState] =
     useState<Tournament | null>(null);
 
@@ -137,11 +139,6 @@ export function TournamentProvider({
       }, 0);
     }
   }, [invalidEntries]);
-
-  useEffect(() => {
-    // Mark as loaded after initial hydration
-    setIsLoading(false);
-  }, []);
 
   // Latest tournaments, including writes made earlier in the same event handler.
   // Actions read from here instead of the render-time `tournaments`, so calling
@@ -409,10 +406,7 @@ export function TournamentProvider({
     });
 
     // Generate knockout bracket from qualified players
-    const knockoutMatches = generateKnockoutFromSwiss(
-      sortedQualifiedPlayers,
-      tournament.formatConfig
-    );
+    const knockoutMatches = generateKnockoutFromSwiss(sortedQualifiedPlayers);
 
     const updated: Tournament = {
       ...tournament,

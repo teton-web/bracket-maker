@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useState } from 'react';
 import { v4 as uuidv4 } from 'uuid';
 import { toast } from 'sonner';
 import type { PlayerList } from '@/types/tournament';
@@ -14,6 +14,7 @@ import { PlayerForm } from './PlayerForm';
 import { PlayerList as PlayerListComponent } from './PlayerList';
 import type { Player } from '@/types/tournament';
 import { cn } from '@/lib/utils';
+import { useHydrated } from '@/hooks/useHydrated';
 import {
   type ImportedPlayerList,
   parseCSV,
@@ -22,15 +23,19 @@ import {
 } from '@/lib/playerListIO';
 
 export function PlayerListManager() {
+  const hydrated = useHydrated();
   const [playerLists, setPlayerLists] = useState<PlayerList[]>([]);
+  const [listsLoaded, setListsLoaded] = useState(false);
   const [selectedListId, setSelectedListId] = useState<string | null>(null);
   const [listName, setListName] = useState('');
   const [players, setPlayers] = useState<Player[]>([]);
   const [isEditing, setIsEditing] = useState(false);
 
-  useEffect(() => {
+  // Saved lists are in localStorage, which the server render can't see: read them once hydrated
+  if (hydrated && !listsLoaded) {
+    setListsLoaded(true);
     setPlayerLists(loadPlayerLists());
-  }, []);
+  }
 
   const selectedList = selectedListId
     ? playerLists.find((l) => l.id === selectedListId)

@@ -1,7 +1,7 @@
 'use client';
 
 import { useMemo } from 'react';
-import type { Match, Player, GroupStanding } from '@/types/tournament';
+import type { Match, Player } from '@/types/tournament';
 import { calculateStandings, formatRecord } from '@/lib/standings';
 import { cn } from '@/lib/utils';
 
@@ -68,8 +68,6 @@ export function StandingsTable({
           <tbody>
             {standings.map((standing, index) => {
               const isQualified = highlightQualified && standing.wins >= winsToQualify;
-              const player = players.find(p => p.id === standing.playerId);
-              const actualWins = player?.wins || 0;
 
               return (
                 <tr

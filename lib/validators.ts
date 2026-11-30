@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import type { Tournament, Player, Match, PlayerList, TournamentFormat } from '@/types/tournament';
+import type { Tournament, PlayerList, TournamentFormat } from '@/types/tournament';
 
 export const PlayerSchema = z.object({
   id: z.string(),
@@ -67,16 +67,22 @@ export const PlayerListSchema = z.object({
  * Migrate old tournament data to include format field
  * Existing tournaments without format are assumed to be double-elimination
  */
-function migrateTournament(data: any): any {
+function migrateTournament(data: unknown): unknown {
   if (!data || typeof data !== 'object') return data;
-  if (!data.format) {
-    // Infer format from existing matches if possible
-    const matches = data.matches || [];
-    const hasLosers = matches.some((m: any) => m.bracket === 'losers');
-    const hasGrandFinals = matches.some((m: any) => m.bracket === 'grand-finals');
-    const hasRoundRobin = matches.some((m: any) => m.bracket === 'round-robin');
-    const hasSwiss = matches.some((m: any) => m.bracket === 'swiss');
-    const hasGroup = matches.some((m: any) => m.bracket === 'group');
+  const record = data as Record<string, unknown>;
+  if (!record.format) {
+    // Infer format from existing matches if possible. A non-list `matches`
+    // fails schema validation below and is kept as an unreadable entry.
+    const matches: unknown[] = Array.isArray(record.matches) ? record.matches : [];
+    const hasBracket = (bracket: string) =>
+      matches.some(
+        (m) => typeof m === 'object' && m !== null && (m as { bracket?: unknown }).bracket === bracket
+      );
+    const hasLosers = hasBracket('losers');
+    const hasGrandFinals = hasBracket('grand-finals');
+    const hasRoundRobin = hasBracket('round-robin');
+    const hasSwiss = hasBracket('swiss');
+    const hasGroup = hasBracket('group');
 
     let format: TournamentFormat = 'double-elimination';
 
