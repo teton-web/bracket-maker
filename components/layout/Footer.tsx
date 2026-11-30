@@ -31,7 +31,7 @@ export function Footer() {
 
           {/* Center: Branding & Links */}
           <div className="flex flex-col items-center gap-3">
-            <Link href="/" className="flex items-center gap-3 text-xl font-bold text-white transition-opacity hover:opacity-80 heading">
+            <Link href="/" className="flex items-center gap-3 text-xl font-bold text-[var(--text-primary)] transition-opacity hover:opacity-80 heading">
               <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-[var(--neon-cyan)] to-[var(--neon-magenta)] flex items-center justify-center text-sm">
                 ⚔️
               </div>
@@ -68,7 +68,7 @@ export function Footer() {
               Created with <span className="text-[var(--neon-magenta)] animate-pulse">❤️</span> by{' '}
               <Link 
                 href="https://davidsolheim.com" 
-                className="font-medium text-white hover:text-[var(--neon-cyan)] transition-colors"
+                className="font-medium text-[var(--text-primary)] hover:text-[var(--neon-cyan)] transition-colors"
               >
                 David Solheim
               </Link>

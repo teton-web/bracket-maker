@@ -51,6 +51,66 @@
 .dark {
   --background: #0a0a0f;
   --foreground: #ffffff;
+  color-scheme: dark;
+}
+
+/*
+ * Light theme. The header toggle (components/layout/ThemeToggle.tsx) and the
+ * inline script in app/layout.tsx put `light` on <html> instead of `dark`.
+ * Neon accents are darkened so they keep contrast on light surfaces.
+ */
+html.light {
+  color-scheme: light;
+
+  --neon-cyan: #007f8f;
+  --neon-cyan-dim: #00636f;
+  --neon-magenta: #b000b0;
+  --neon-magenta-dim: #800080;
+  --neon-green: #1b8a06;
+  --neon-green-dim: #146805;
+  --neon-orange: #c25200;
+  --neon-gold: #9a7400;
+  --neon-purple: #8000b0;
+
+  --bg-dark: #f3f4f9;
+  --bg-darker: #e8eaf2;
+  --bg-card: #ffffff;
+  --bg-card-hover: #f1f2f8;
+  --bg-elevated: #e9ebf5;
+
+  --border-dim: rgba(15, 15, 40, 0.12);
+  --border-glow: rgba(0, 127, 143, 0.35);
+  --border-glow-magenta: rgba(176, 0, 176, 0.3);
+
+  --text-primary: #12121c;
+  --text-secondary: #4a4a5e;
+  --text-muted: #6c6c80;
+
+  --background: #f3f4f9;
+  --foreground: #12121c;
+}
+
+html.light body {
+  background-image:
+    radial-gradient(ellipse at 50% 0%, rgba(0, 127, 143, 0.05) 0%, transparent 50%),
+    radial-gradient(ellipse at 0% 100%, rgba(176, 0, 176, 0.03) 0%, transparent 40%),
+    radial-gradient(circle at 2px 2px, rgba(15, 15, 40, 0.05) 1px, transparent 0);
+}
+
+html.light .glass-card {
+  background: rgba(255, 255, 255, 0.85);
+}
+
+html.light .glass-card-hover:hover {
+  background: rgba(255, 255, 255, 0.95);
+}
+
+html.light .react-flow__background-pattern circle {
+  fill: rgba(15, 15, 40, 0.12) !important;
+}
+
+html.light .react-flow__minimap-mask {
+  fill: rgba(232, 234, 242, 0.7) !important;
 }
 
 body {
