@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from 'node:fs';
 
 // WCP bm-1: package.json pins Next to a release that accepts extensionless Google font URLs (BM-1 turbopack font build)
 // WCP bm-2: types/routes.d.ts is not a stale checked-in route map (BM-2 typecheck)
+// WCP bm-4: CI runs install, lint, typecheck, unit tests and build on bun with no secrets (BM-4 CI)
 
 function parseVersion(spec: string): [number, number, number] {
   const [major, minor, patch] = spec.replace(/^[\^~]/, '').split('.').map(Number);
@@ -48,5 +49,28 @@ describe('tooling', () => {
   test('bun test ignores Playwright specs', () => {
     const text = readFileSync('bunfig.toml', 'utf8');
     expect(text).toContain('tests/e2e/**');
+  });
+
+  test('CI runs every check on bun without secrets', () => {
+    const ci = readFileSync('.github/workflows/ci.yml', 'utf8');
+    for (const command of [
+      'bun install --frozen-lockfile',
+      'bun run lint',
+      'bun run typecheck',
+      'bun run test:typecheck',
+      'bun run test:unit',
+      'bun run build',
+    ]) {
+      expect(ci).toContain(`run: ${command}`);
+    }
+    expect(ci).toContain('branches: [dev, main]');
+    expect(ci).toContain('contents: read');
+    expect(ci).toContain('cancel-in-progress: true');
+    expect(ci).not.toContain('secrets.');
+  });
+
+  test('lint script checks the whole repo', () => {
+    const pkg = JSON.parse(readFileSync('package.json', 'utf8')) as { scripts: Record<string, string> };
+    expect(pkg.scripts.lint).toBe('eslint .');
   });
 });
