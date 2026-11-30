@@ -29,7 +29,7 @@ files:
   - tests/e2e/share.spec.ts
   - README.md
   - AGENTS.md
-commit: "44bbd02d0c2708a5bcbfa4317083647589c6f22e"
+commit: "4762d9560d6fc67c38e4540ea974cb8a672781ec"
 reason: ""
 ---
 
@@ -49,3 +49,6 @@ Verified locally:
 - Against the dev branch with a seeded completed tournament and share under a throwaway owner (rows removed after): page 200 read-only (14 match cards, 0 override buttons, 0 score hints, clicks open nothing), og/twitter tags and a 200 image/png, noindex; after revoke page 404 and image 404 with no name; link resolves to nothing after the tournament is deleted (cascade).
 - At HEAD bca7d6c: Chromium e2e 85/85 (`--workers=2`, see bm-8 for the machine note).
 - Not verified: the owner flow against a real signed-in account (no account created).
+
+PR #7 Codex GitHub review of e2ec310 (2026-11-29, review 6107666889), the one BM-9 finding (the other three are on bm-8):
+- P2 `components/share/ShareButton.tsx`: Create share link was enabled while the initial list request was pending; a POST that finished first was then replaced by the older list answer (`setLinks(shares)`), so the new link vanished from the dialog (reproduced). Create is now disabled until the links have loaded. Test: e2e share.spec "Create waits for the links made earlier, so their late answer never hides a new link" (fails with the fix reverted). Fixed in 4762d95, not pushed; verification on bm-8 (Chromium e2e 88/88).
