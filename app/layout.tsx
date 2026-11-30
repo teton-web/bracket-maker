@@ -7,6 +7,7 @@ import { Footer } from "@/components/layout/Footer";
 import { ErrorBoundaryWrapper } from "@/components/ErrorBoundaryWrapper";
 import { ThemeStorageMigration } from "@/components/layout/ThemeStorageMigration";
 import { ThemedToaster } from "@/components/layout/ThemedToaster";
+import { SyncProvider } from "@/components/sync/SyncProvider";
 import { THEME_INIT_SCRIPT } from "@/lib/theme";
 import { JsonLd } from "@/components/seo/JsonLd";
 import { getWebApplicationSchema, getOrganizationSchema } from "@/lib/structured-data";
@@ -99,11 +100,13 @@ export default function RootLayout({
       >
         <ErrorBoundaryWrapper>
           <TournamentProvider>
-            <Header />
-            <main className="flex-1">
-              {children}
-            </main>
-            <Footer />
+            <SyncProvider>
+              <Header />
+              <main className="flex-1">
+                {children}
+              </main>
+              <Footer />
+            </SyncProvider>
           </TournamentProvider>
           <ThemedToaster />
         </ErrorBoundaryWrapper>

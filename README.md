@@ -33,7 +33,7 @@ Pick the format when you create a tournament (`lib/bracket.ts`):
 
 Signing in is optional. Bracket Magic uses Neon Auth (`@neon/auth`) for email and password accounts, with sign up, email verification, sign in, forgot and reset password, and an `/account` page.
 
-Guest mode is unchanged. Every tournament page works without a session, and tournaments and player lists stay in localStorage (`bracket-maker-tournaments`, `bracket-maker-player-lists`) whether you're signed in or not. Nothing is synced to an account yet.
+Guest mode is unchanged. Every tournament page works without a session, and guests' tournaments and player lists stay in localStorage (`bracket-maker-tournaments`, `bracket-maker-player-lists`) only.
 
 Auth reads two environment variables from `.env.local`:
 
@@ -41,6 +41,27 @@ Auth reads two environment variables from `.env.local`:
 - `NEON_AUTH_COOKIE_SECRET`
 
 Without them, guest pages and the production build still work, but nobody can sign in, and `/account` redirects to the sign-in page. `.env.example` lists the variable names.
+
+### Cloud sync
+
+Signed-in users' tournaments and player lists also sync to Neon Postgres, so they show up on every device they sign in on. localStorage stays the working copy and the offline cache.
+
+- **First sign-in.** If the browser already has tournaments or player lists from before you signed in, Bracket Magic asks whether to import them to your account or keep them on this device. The answer is remembered for that account in this browser. Anything you create while signed in syncs without asking.
+- **Status.** The header shows Synced, Syncing, Offline, Sync error, or Sync off (no database configured). Click it to sync now. Sync also runs a second after a change, when you come back online or return to the tab, and every minute.
+- **Conflicts.** Last write wins by edit time. Every upload carries when the edit was made; the server keeps it as `updated_at` (never later than its own clock) and bumps `version`. A write against an old `version` gets 409, and the client keeps whichever edit is newer, its own or the server's. A tie goes to the server. An edit to a tournament that another device deleted brings it back instead of being lost.
+- **Server.** `app/api/sync/[collection]` and `app/api/sync/[collection]/[id]` (`tournaments`, `player-lists`) check the Neon Auth session first (401 without one) and only ever read or write the caller's own rows, so another user's tournament is a 404. Rows are keyed by `(id, owner_id)` because ids are made in the browser.
+- **No database.** The app reads `DATABASE_URL` only when a request needs it. Without it the build and tests still pass, the sync API answers 503, and signed-in users keep working locally.
+- **Signing out** leaves the synced copies in this browser's localStorage, as guest data always was.
+
+The schema is `lib/db/schema.ts`, with Drizzle migrations checked in under `drizzle/`:
+
+```bash
+bun run db:generate                            # write a migration after changing lib/db/schema.ts
+bun --env-file=.env.local run db:migrate -- --check   # print the target Neon endpoint id, change nothing
+bun --env-file=.env.local run db:migrate              # apply migrations
+```
+
+`db:migrate` loads no `.env` file itself; pass one with `--env-file`. It prints only the Neon endpoint id from `DATABASE_URL` and refuses the production endpoint unless `ALLOW_PROD_MIGRATION=1` is set. `drizzle.config.ts` has no credentials, so `drizzle-kit migrate` and `push` can't skip that check.
 
 ## Getting started
 
@@ -65,10 +86,12 @@ Open [http://localhost:3000](http://localhost:3000).
 | `bun run start` | Serve the production build |
 | `bun run typecheck` | Generate Next route types and run `tsc --noEmit` |
 | `bun run lint` | ESLint over the whole repo |
-| `bun run test:unit` | Unit tests for the bracket engine, layout, storage validation, theme and auth helpers (`bun test`) |
+| `bun run test:unit` | Unit tests for the bracket engine, layout, storage validation, theme, auth helpers and cloud sync (`bun test`) |
 | `bun run test:typecheck` | Type-check the Playwright tests |
 | `bun run test` | Playwright end-to-end tests (starts the dev server) |
 | `bun run test:install` | Download the Playwright browsers |
+| `bun run db:generate` | Generate a Drizzle migration from `lib/db/schema.ts` |
+| `bun run db:migrate` | Apply migrations (guarded; see [Cloud sync](#cloud-sync)) |
 
 For a quicker single-browser end-to-end run, use `bun run test --project=chromium`.
 
@@ -83,6 +106,7 @@ For a quicker single-browser end-to-end run, use `bun run test --project=chromiu
 - Sonner for toasts
 - html-to-image for PNG export
 - Neon Auth (`@neon/auth`)
+- Neon Postgres with Drizzle ORM (`drizzle-orm`, `@neondatabase/serverless`, `drizzle-kit`)
 - Playwright and `bun test`
 
 ## Project structure
@@ -97,8 +121,9 @@ bracket-maker/
 │   ├── stats/            # Player statistics
 │   ├── auth/             # Sign in, sign up, verify email, password reset
 │   ├── account/          # Signed-in account page
-│   └── api/auth/         # Neon Auth route handler
-├── components/           # React components (bracket, match, player, auth, layout, ui)
+│   ├── api/auth/         # Neon Auth route handler
+│   └── api/sync/         # Cloud sync API (signed-in users)
+├── components/           # React components (bracket, match, player, auth, layout, sync, ui)
 ├── contexts/             # Tournament state (TournamentContext)
 ├── hooks/                # useLocalStorage, useTheme, useHydrated
 ├── lib/
@@ -107,7 +132,11 @@ bracket-maker/
 │   ├── standings.ts      # Standings and records
 │   ├── storage.ts        # localStorage helpers
 │   ├── validators.ts     # Zod schemas for stored data
-│   └── auth/             # Neon Auth setup
+│   ├── auth/             # Neon Auth setup
+│   ├── db/               # Drizzle schema, lazy Neon client, migration guard
+│   └── sync/             # Cloud sync: API handlers, stores, client engine
+├── drizzle/              # Checked-in SQL migrations
+├── scripts/db-migrate.ts # Guarded migration runner
 ├── proxy.ts              # Protects /account only
 ├── types/                # Shared TypeScript types
 └── tests/                # Unit tests (tests/unit) and Playwright specs (tests/e2e)

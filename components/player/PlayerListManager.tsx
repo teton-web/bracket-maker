@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { v4 as uuidv4 } from 'uuid';
 import { toast } from 'sonner';
 import type { PlayerList } from '@/types/tournament';
@@ -8,6 +8,8 @@ import {
   loadPlayerLists,
   savePlayerList,
   deletePlayerList,
+  onDataChange,
+  SYNCED_DATA_APPLIED_EVENT,
 } from '@/lib/storage';
 import { ImportExportButtons } from './ImportExportButtons';
 import { PlayerForm } from './PlayerForm';
@@ -36,6 +38,12 @@ export function PlayerListManager() {
     setListsLoaded(true);
     setPlayerLists(loadPlayerLists());
   }
+
+  // Cloud sync (signed-in users) can bring in lists from other devices
+  useEffect(
+    () => onDataChange(SYNCED_DATA_APPLIED_EVENT, 'player-lists', () => setPlayerLists(loadPlayerLists())),
+    []
+  );
 
   const selectedList = selectedListId
     ? playerLists.find((l) => l.id === selectedListId)

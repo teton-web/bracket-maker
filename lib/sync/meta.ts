@@ -1,0 +1,101 @@
+import { emptyCollectionState, type CollectionSyncState } from '@/lib/sync/engine';
+import { SYNC_COLLECTIONS, type SyncCollection } from '@/lib/sync/types';
+
+/**
+ * Per-user sync bookkeeping in localStorage under `bracket-maker-sync:<user id>`.
+ * The tournaments and player lists themselves stay under their usual keys.
+ */
+export const SYNC_META_PREFIX = 'bracket-maker-sync:';
+
+/** The answer to the first-sign-in import prompt, remembered per user (null: not asked yet). */
+export type ImportChoice = 'imported' | 'declined';
+
+export interface SyncMeta {
+  importChoice: ImportChoice | null;
+  collections: Record<SyncCollection, CollectionSyncState>;
+}
+
+export function emptySyncMeta(): SyncMeta {
+  return {
+    importChoice: null,
+    collections: { tournaments: emptyCollectionState(), 'player-lists': emptyCollectionState() },
+  };
+}
+
+export function syncMetaKey(userId: string): string {
+  return `${SYNC_META_PREFIX}${userId}`;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function parseCollection(value: unknown): CollectionSyncState {
+  const state = emptyCollectionState();
+  if (!isRecord(value)) return state;
+  if (isRecord(value.tracked)) {
+    for (const [id, item] of Object.entries(value.tracked)) {
+      if (isRecord(item) && Number.isInteger(item.version) && typeof item.hash === 'string') {
+        state.tracked[id] = { version: item.version as number, hash: item.hash };
+      }
+    }
+  }
+  if (isRecord(value.changedAt)) {
+    for (const [id, at] of Object.entries(value.changedAt)) {
+      if (typeof at === 'number' && Number.isFinite(at)) state.changedAt[id] = at;
+    }
+  }
+  if (Array.isArray(value.localOnly)) {
+    state.localOnly = value.localOnly.filter((id): id is string => typeof id === 'string');
+  }
+  return state;
+}
+
+/** Unreadable or missing bookkeeping starts fresh; synced data is then matched by id again. */
+export function parseSyncMeta(raw: string | null): SyncMeta {
+  const meta = emptySyncMeta();
+  if (!raw) return meta;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return meta;
+  }
+  if (!isRecord(parsed)) return meta;
+  if (parsed.importChoice === 'imported' || parsed.importChoice === 'declined') meta.importChoice = parsed.importChoice;
+  const collections = isRecord(parsed.collections) ? parsed.collections : {};
+  for (const collection of SYNC_COLLECTIONS) {
+    meta.collections[collection] = parseCollection(collections[collection]);
+  }
+  return meta;
+}
+
+export interface MetaStorage {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  readonly length: number;
+  key(index: number): string | null;
+}
+
+export function loadSyncMeta(storage: MetaStorage, userId: string): SyncMeta {
+  return parseSyncMeta(storage.getItem(syncMetaKey(userId)));
+}
+
+export function saveSyncMeta(storage: MetaStorage, userId: string, meta: SyncMeta): void {
+  storage.setItem(syncMetaKey(userId), JSON.stringify(meta));
+}
+
+/**
+ * Ids another account on this browser has synced. They're cached here too (local data is
+ * shared), but this user must never import or upload them.
+ */
+export function idsSyncedByOtherUsers(storage: MetaStorage, userId: string, collection: SyncCollection): Set<string> {
+  const ids = new Set<string>();
+  const own = syncMetaKey(userId);
+  for (let i = 0; i < storage.length; i++) {
+    const key = storage.key(i);
+    if (!key || !key.startsWith(SYNC_META_PREFIX) || key === own) continue;
+    for (const id of Object.keys(parseSyncMeta(storage.getItem(key)).collections[collection].tracked)) ids.add(id);
+  }
+  return ids;
+}

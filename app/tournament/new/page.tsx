@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { v4 as uuidv4 } from 'uuid';
 import { toast } from 'sonner';
@@ -10,7 +10,7 @@ import { PlayerList } from '@/components/player/PlayerList';
 import { Button } from '@/components/ui/Button';
 import type { Player, TournamentFormat, TournamentFormatConfig } from '@/types/tournament';
 import { cn } from '@/lib/utils';
-import { loadPlayerLists, savePlayerList } from '@/lib/storage';
+import { loadPlayerLists, onDataChange, savePlayerList, SYNCED_DATA_APPLIED_EVENT } from '@/lib/storage';
 import type { PlayerList as SavedPlayerList } from '@/types/tournament';
 import { useHydrated } from '@/hooks/useHydrated';
 
@@ -61,6 +61,12 @@ export default function NewTournamentPage() {
     setSavedListsLoaded(true);
     setSavedPlayerLists(loadPlayerLists());
   }
+
+  // Cloud sync (signed-in users) can bring in lists from other devices
+  useEffect(
+    () => onDataChange(SYNCED_DATA_APPLIED_EVENT, 'player-lists', () => setSavedPlayerLists(loadPlayerLists())),
+    []
+  );
 
   // Calculate default config values based on player count
   const defaultSwissRounds = Math.max(3, Math.ceil(Math.log2(players.length || 8)));
