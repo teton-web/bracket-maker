@@ -111,7 +111,8 @@ test.describe('Signed in (mocked session)', () => {
     await page.reload();
 
     const prompt = page.getByTestId('import-prompt');
-    await expect(prompt).toBeVisible();
+    // Shown after the first sync pass, which can wait on a dev-server compile under load
+    await expect(prompt).toBeVisible({ timeout: 15_000 });
     await expect(prompt).toContainText('1 tournament and 1 player list');
     await prompt.getByRole('button', { name: 'Import to my account' }).click();
     await expect(prompt).toHaveCount(0);

@@ -29,6 +29,7 @@ files:
   - tests/unit/helpers/sync.ts
   - tests/unit/sync-engine.test.ts
   - tests/unit/sync-server.test.ts
+  - tests/unit/sync-coordinator.test.ts
   - tests/unit/db-guard.test.ts
   - tests/e2e/sync.spec.ts
   - README.md

@@ -38,13 +38,11 @@ function parseCollection(value: unknown): CollectionSyncState {
   if (!isRecord(value)) return state;
   if (isRecord(value.tracked)) {
     for (const [id, item] of Object.entries(value.tracked)) {
-      if (
-        isRecord(item) &&
-        Number.isInteger(item.version) &&
-        typeof item.createdAt === 'string' &&
-        typeof item.hash === 'string'
-      ) {
-        state.tracked[id] = { version: item.version as number, createdAt: item.createdAt, hash: item.hash };
+      if (isRecord(item) && Number.isInteger(item.version) && typeof item.hash === 'string') {
+        // Bookkeeping from before revisions had createdAt: keep it (an empty createdAt matches
+        // on version alone), so an offline edit made then is still recognised as an edit
+        const createdAt = typeof item.createdAt === 'string' ? item.createdAt : '';
+        state.tracked[id] = { version: item.version as number, createdAt, hash: item.hash };
       }
     }
   }
@@ -58,6 +56,12 @@ function parseCollection(value: unknown): CollectionSyncState {
       ) {
         state.changes[id] = { at: change.at, hash: change.hash };
       }
+    }
+  }
+  // Earlier bookkeeping kept only the first change time per record: keep it as an edit
+  if (isRecord(value.changedAt)) {
+    for (const [id, at] of Object.entries(value.changedAt)) {
+      if (typeof at === 'number' && Number.isFinite(at) && !state.changes[id]) state.changes[id] = { at, hash: '' };
     }
   }
   state.localOnly = strings(value.localOnly);

@@ -4,20 +4,25 @@ import { createContext, useContext, useEffect, useMemo, useRef, useState } from 
 import { useTournament } from '@/contexts/TournamentContext';
 import { authClient } from '@/lib/auth/client';
 import { sessionUserId } from '@/lib/auth/session-user';
-import { LOCAL_DATA_CHANGED_EVENT, onDataChange, type StoredDataEventDetail } from '@/lib/storage';
+import { LOCAL_DATA_CHANGED_EVENT, onDataChange } from '@/lib/storage';
 import { createSyncApi } from '@/lib/sync/api';
 import {
-  importCandidates,
-  mergeConcurrentNotes,
-  noteLocalChanges,
-  noteLocalDeletes,
-  notePendingCreates,
-} from '@/lib/sync/engine';
+  applyRememberedChoice,
+  importAll,
+  importOffer,
+  keepLocal,
+  recordLocalChange,
+  runSyncPass,
+  syncedTournamentIds,
+  type ImportOffer,
+  type SyncSessionDeps,
+} from '@/lib/sync/coordinator';
 import { localPlayerLists, readLocalPlayerLists, readLocalTournaments, tournamentsFromRecords } from '@/lib/sync/local-data';
-import { idsSyncedByOtherUsers, loadSyncMeta, saveSyncMeta, type SyncMeta } from '@/lib/sync/meta';
-import { syncCollection, type LocalCollection, type SyncApi, type SyncOutcome } from '@/lib/sync/runner';
+import type { LocalCollection, SyncApi, SyncOutcome } from '@/lib/sync/runner';
 import { SYNC_COLLECTIONS, type SyncCollection } from '@/lib/sync/types';
 import { ImportPrompt } from './ImportPrompt';
+
+export type { ImportOffer } from '@/lib/sync/coordinator';
 
 /**
  * Cloud sync for signed-in users (BM-8). Guests never reach any of this: without a
@@ -31,15 +36,10 @@ import { ImportPrompt } from './ImportPrompt';
  * each pass uploads local changes, downloads changes from other devices and settles
  * conflicts by last write wins (lib/sync/engine.ts). Passes run on sign-in, a second
  * after a local change, when the browser comes back online or the tab regains focus,
- * and every minute.
+ * and every minute; the user's tabs take turns (lib/sync/coordinator.ts).
  */
 
 export type SyncStatus = 'signed-out' | 'syncing' | 'synced' | 'offline' | 'error' | 'unavailable';
-
-export interface ImportOffer {
-  tournaments: number;
-  playerLists: number;
-}
 
 interface SyncView {
   userId: string;
@@ -74,14 +74,16 @@ export function useSync(): SyncContextValue {
   return useContext(SyncContext);
 }
 
-const DETAILS: Record<Exclude<SyncOutcome, 'synced' | 'cancelled'>, string> = {
+type ReportedOutcome = Exclude<SyncOutcome, 'cancelled'>;
+
+const DETAILS: Record<Exclude<ReportedOutcome, 'synced'>, string> = {
   offline: "You're offline. Changes are saved in this browser and sync when you reconnect.",
   unauthorized: 'Your session has expired. Sign in again to sync; changes are saved in this browser.',
   unavailable: "Cloud sync isn't available right now. Your data is saved in this browser.",
   error: "Some changes couldn't sync. They're saved in this browser and sync will retry.",
 };
 
-function statusFor(outcome: Exclude<SyncOutcome, 'cancelled'>): SyncView['status'] {
+function statusFor(outcome: ReportedOutcome): SyncView['status'] {
   if (outcome === 'synced') return 'synced';
   if (outcome === 'offline') return 'offline';
   if (outcome === 'unavailable') return 'unavailable';
@@ -90,6 +92,14 @@ function statusFor(outcome: Exclude<SyncOutcome, 'cancelled'>): SyncView['status
 
 const PASS_INTERVAL_MS = 60_000;
 const CHANGE_DEBOUNCE_MS = 1_000;
+
+/** Passes of one user's tabs take turns (Web Locks); without Web Locks a tab runs alone. */
+function lockFor(userId: string): SyncSessionDeps['withLock'] {
+  return <T,>(pass: () => Promise<T>): Promise<T> =>
+    typeof navigator !== 'undefined' && navigator.locks
+      ? (navigator.locks.request(`bracket-maker-sync:${userId}`, pass) as Promise<T>)
+      : pass();
+}
 
 interface Controls {
   importNow(): void;
@@ -119,14 +129,11 @@ export function SyncProvider({
 
   useEffect(() => {
     if (!userId) return;
-    const storage = window.localStorage;
-    const api = createApi(userId);
     let disposed = false;
     let running = false;
     let again = false;
     let dismissed = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    let meta: SyncMeta = loadSyncMeta(storage, userId);
 
     const locals: Record<SyncCollection, LocalCollection> = {
       tournaments: {
@@ -140,48 +147,23 @@ export function SyncProvider({
       'player-lists': localPlayerLists,
     };
 
-    // Records already in this browser at sign-in need the import prompt; anything created
-    // after that while signed in is uploaded without asking
-    const baseline: Record<SyncCollection, Set<string>> = {
-      tournaments: new Set(readLocalTournaments().map((item) => item.id)),
-      'player-lists': new Set(readLocalPlayerLists().map((item) => item.id)),
+    const deps: SyncSessionDeps = {
+      storage: window.localStorage,
+      userId,
+      api: createApi(userId),
+      locals,
+      // Records already in this browser at sign-in need the import prompt; anything created
+      // after that while signed in is uploaded without asking
+      baseline: {
+        tournaments: new Set(readLocalTournaments().map((item) => item.id)),
+        'player-lists': new Set(readLocalPlayerLists().map((item) => item.id)),
+      },
+      now: Date.now,
+      isActive: () => !disposed,
+      withLock: lockFor(userId),
     };
 
-    const save = () => {
-      try {
-        saveSyncMeta(storage, userId, meta);
-      } catch (error) {
-        console.error('Could not save sync state:', error);
-      }
-    };
-
-    // importCandidates leaves out records created while signed in (pending)
-    const candidates = (collection: SyncCollection) =>
-      importCandidates(
-        locals[collection].read(),
-        meta.collections[collection],
-        idsSyncedByOtherUsers(storage, userId, collection)
-      ).filter((id) => baseline[collection].has(id));
-
-    const keepCandidatesLocal = () => {
-      for (const collection of SYNC_COLLECTIONS) {
-        const state = meta.collections[collection];
-        const localOnly = [...new Set([...state.localOnly, ...candidates(collection)])];
-        meta = { ...meta, collections: { ...meta.collections, [collection]: { ...state, localOnly } } };
-      }
-      save();
-    };
-
-    // "Keep on this device" is remembered: later records from guest sessions stay local too
-    if (meta.importChoice === 'declined') keepCandidatesLocal();
-
-    const currentOffer = (): ImportOffer | null => {
-      if (meta.importChoice !== null || dismissed) return null;
-      const offer = { tournaments: candidates('tournaments').length, playerLists: candidates('player-lists').length };
-      return offer.tournaments + offer.playerLists > 0 ? offer : null;
-    };
-
-    const syncedIds = () => new Set(Object.keys(meta.collections.tournaments.tracked));
+    applyRememberedChoice(deps);
 
     const publish = (patch: Partial<Omit<SyncView, 'userId'>>) => {
       if (disposed) return;
@@ -191,7 +173,7 @@ export function SyncProvider({
         detail: null,
         lastSyncedAt: null,
         offer: null,
-        syncedTournamentIds: syncedIds(),
+        syncedTournamentIds: syncedTournamentIds(deps),
         ...(previous?.userId === userId ? previous : {}),
         ...patch,
       }));
@@ -209,48 +191,25 @@ export function SyncProvider({
       }
       running = true;
       publish({ status: 'syncing', detail: null });
-      let outcome: SyncOutcome = 'synced';
+      let outcome: SyncOutcome;
       try {
-        for (const collection of SYNC_COLLECTIONS) {
-          const exclude = idsSyncedByOtherUsers(storage, userId, collection);
-          const before = meta.collections[collection];
-          const result = await syncCollection({
-            collection,
-            api,
-            local: locals[collection],
-            state: before,
-            now: Date.now,
-            isActive: () => !disposed,
-            shouldUpload: (id) =>
-              !exclude.has(id) &&
-              (meta.importChoice === 'imported' ||
-                !baseline[collection].has(id) ||
-                meta.collections[collection].pending.includes(id)),
-          });
-          // Keep what the user did while the pass ran (edits, deletes, new records, Keep on this device)
-          const merged = mergeConcurrentNotes(result.state, before, meta.collections[collection]);
-          meta = { ...meta, collections: { ...meta.collections, [collection]: merged } };
-          save();
-          if (result.outcome === 'cancelled') return;
-          if (result.outcome !== 'synced') {
-            outcome = result.outcome;
-            if (outcome !== 'error') break;
-          }
-        }
+        outcome = await runSyncPass(deps);
       } catch (error) {
         console.error('Sync failed:', error);
         outcome = 'error';
       } finally {
         running = false;
       }
-      if (disposed) return;
+      if (disposed || outcome === 'cancelled') return;
       // The connection dropped while this pass ran (the offline event already published)
       if (!navigator.onLine) outcome = 'offline';
       publish({
         status: statusFor(outcome),
         detail: outcome === 'synced' ? null : DETAILS[outcome],
-        ...(outcome === 'synced' ? { lastSyncedAt: Date.now(), offer: currentOffer() } : {}),
-        syncedTournamentIds: syncedIds(),
+        ...(outcome === 'synced'
+          ? { lastSyncedAt: Date.now(), offer: dismissed ? null : importOffer(deps) }
+          : {}),
+        syncedTournamentIds: syncedTournamentIds(deps),
       });
       if (again && !disposed) {
         again = false;
@@ -263,32 +222,14 @@ export function SyncProvider({
       timer = setTimeout(() => void runPass(), delay);
     };
 
-    const noteChange = (collection: SyncCollection) => (detail: StoredDataEventDetail) => {
-      const now = Date.now();
-      const items = locals[collection].read();
-      let state = noteLocalChanges(meta.collections[collection], items, now);
-      if (detail.deleted?.length) state = noteLocalDeletes(state, detail.deleted, now);
-      // New records made while signed in: remembered so they upload even after a reload
-      const created = items
-        .map((item) => item.id)
-        .filter((id) => !baseline[collection].has(id) && !state.tracked[id] && !state.localOnly.includes(id));
-      state = notePendingCreates(state, created);
-      meta = { ...meta, collections: { ...meta.collections, [collection]: state } };
-      save();
-      schedule(CHANGE_DEBOUNCE_MS);
-    };
-
     controlsRef.current = {
       importNow() {
-        meta = { ...meta, importChoice: 'imported' };
-        save();
+        importAll(deps);
         publish({ offer: null });
         schedule(0);
       },
       keepLocal() {
-        keepCandidatesLocal();
-        meta = { ...meta, importChoice: 'declined' };
-        save();
+        keepLocal(deps);
         publish({ offer: null });
       },
       later() {
@@ -301,7 +242,10 @@ export function SyncProvider({
     };
 
     const unsubscribers = SYNC_COLLECTIONS.map((collection) =>
-      onDataChange(LOCAL_DATA_CHANGED_EVENT, collection, noteChange(collection))
+      onDataChange(LOCAL_DATA_CHANGED_EVENT, collection, (detail) => {
+        recordLocalChange(deps, collection, detail.deleted);
+        schedule(CHANGE_DEBOUNCE_MS);
+      })
     );
     const onOnline = () => schedule(0);
     const onOffline = () => publish({ status: 'offline', detail: DETAILS.offline });

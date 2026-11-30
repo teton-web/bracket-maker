@@ -63,8 +63,13 @@ export function revisionOf(record: Revision): Revision {
   return { version: record.version, createdAt: record.createdAt };
 }
 
+/**
+ * Same server row and version. An empty createdAt (bookkeeping saved before revisions
+ * had one) matches on version alone until the next sync records the real one.
+ */
 export function sameRevision(a: Revision, b: Revision): boolean {
-  return a.version === b.version && a.createdAt === b.createdAt;
+  if (a.version !== b.version) return false;
+  return a.createdAt === '' || b.createdAt === '' || a.createdAt === b.createdAt;
 }
 
 export type ConflictWinner = 'local' | 'remote';
@@ -94,7 +99,10 @@ export function noteLocalChanges(state: CollectionSyncState, local: LocalItem[],
     }
     const hash = hashRecord(item.data);
     if (hash === tracked.hash) continue;
-    changes[id] = previous && previous.hash === hash ? previous : { at: now, hash };
+    if (previous && previous.hash === hash) changes[id] = previous;
+    // hash '' is an edit noted by older bookkeeping without its content: keep its time
+    else if (previous && previous.hash === '') changes[id] = { at: previous.at, hash };
+    else changes[id] = { at: now, hash };
   }
   const pending = state.pending.filter((id) => items.has(id) && !state.tracked[id]);
   return { ...state, changes, pending };
@@ -119,8 +127,8 @@ export function notePendingCreates(state: CollectionSyncState, ids: string[]): C
 
 /**
  * Combine a finished pass's state with notes taken while it ran. `before` is the state
- * the pass started from and `during` the provider's state now (with edits, deletes,
- * creates and Keep-on-this-device choices made meanwhile); notes that are new since
+ * the pass started from and `during` the stored state now (with edits, deletes, creates
+ * and Keep-on-this-device choices any tab made meanwhile); notes that are new since
  * `before` are kept on top of `result`.
  */
 export function mergeConcurrentNotes(
@@ -130,7 +138,8 @@ export function mergeConcurrentNotes(
 ): CollectionSyncState {
   const changes = { ...result.changes };
   for (const [id, change] of Object.entries(during.changes)) {
-    if (before.changes[id] === change || !result.tracked[id]) continue;
+    const old = before.changes[id];
+    if ((old && old.at === change.at && old.hash === change.hash) || !result.tracked[id]) continue;
     const current = changes[id];
     if (!current || change.at >= current.at) changes[id] = change;
   }

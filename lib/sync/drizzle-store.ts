@@ -17,6 +17,12 @@ function updatedAtFor(editedAt: Date | undefined) {
   return editedAt ? sql`least(${editedAt.toISOString()}::timestamptz, now())` : sql`now()`;
 }
 
+// Revisions travel as JavaScript dates (milliseconds). Compare at that precision, so a row
+// whose created_at has microseconds (rows written before inserts set it explicitly) still matches.
+function createdAtIs(table: typeof tournaments, createdAt: string) {
+  return sql`date_trunc('milliseconds', ${table.createdAt}) = ${new Date(createdAt).toISOString()}::timestamptz`;
+}
+
 function toRecord(row: Row): SyncRecord {
   return {
     id: row.id,
@@ -98,7 +104,7 @@ export function createDrizzleSyncStore(db: Database): SyncStore {
             eq(table.ownerId, ownerId),
             eq(table.id, write.id),
             eq(table.version, expected.version),
-            eq(table.createdAt, new Date(expected.createdAt))
+            createdAtIs(table, expected.createdAt)
           )
         )
         .returning();
@@ -112,7 +118,7 @@ export function createDrizzleSyncStore(db: Database): SyncStore {
         .delete(table)
         .where(
           expected
-            ? and(owned, eq(table.version, expected.version), eq(table.createdAt, new Date(expected.createdAt)))
+            ? and(owned, eq(table.version, expected.version), createdAtIs(table, expected.createdAt))
             : owned
         )
         .returning({ id: table.id });
