@@ -1,6 +1,7 @@
 'use client';
 
 import React, { createContext, useContext, useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import { usePathname } from 'next/navigation';
 import { v4 as uuidv4 } from 'uuid';
 import type { Tournament, Player, Match, TournamentFormat, TournamentFormatConfig } from '@/types/tournament';
 import {
@@ -18,8 +19,19 @@ import { isGroupStageComplete, isRoundComplete, countQualifiedPlayers, getPlayer
 import { useLocalStorage } from '@/hooks/useLocalStorage';
 import { useHydrated } from '@/hooks/useHydrated';
 import { partitionTournaments, sanitizeTournamentFormatConfig } from '@/lib/validators';
-import { LOCAL_DATA_CHANGED_EVENT, STORAGE_KEY, announceDataChange } from '@/lib/storage';
-import { serializeTournament } from '@/lib/sync/local-data';
+import {
+  LOCAL_DATA_CHANGED_EVENT,
+  STORAGE_KEY,
+  SYNCED_DATA_APPLIED_EVENT,
+  announceDataChange,
+  onDataChange,
+  storageKeyFor,
+} from '@/lib/storage';
+import { authClient } from '@/lib/auth/client';
+import { sessionUserId } from '@/lib/auth/session-user';
+import { isSharePath } from '@/lib/share/privacy';
+import { migrateLegacyAccountStorage, serializeTournament } from '@/lib/sync/local-data';
+import { bindPendingRecord, hiddenGuestIdsForUser, syncMetaKey } from '@/lib/sync/meta';
 import { toast } from 'sonner';
 
 interface TournamentContextType {
@@ -63,7 +75,9 @@ interface TournamentContextType {
    * Unlike the actions above it doesn't announce a local change, so sync doesn't upload it back.
    * Returns false when they couldn't be saved (storage full); nothing changes then.
    */
-  applySyncedTournaments: (changes: { upsert: Tournament[]; remove: string[] }) => boolean;
+  applySyncedTournaments: (changes: { upsert: Tournament[]; remove: string[] }, expectedUserId?: string) => boolean;
+  /** Re-read the active account's tournament key from localStorage (e.g. after legacy migration). */
+  reloadAccountTournaments: (expectedUserId?: string) => void;
 }
 
 // Helper to serialize tournaments for storage
@@ -103,31 +117,141 @@ const TournamentContext = createContext<TournamentContextType | undefined>(
   undefined
 );
 
+type SessionHook = () => { data: unknown; isPending: boolean };
+
+const defaultUseSession: SessionHook = () => authClient.useSession();
+
+function SessionBridge({
+  useSession,
+  onChange,
+}: {
+  useSession: SessionHook;
+  onChange: (next: { userId: string | null; isPending: boolean }) => void;
+}) {
+  const { data: session, isPending } = useSession();
+  const userId = sessionUserId(session);
+  useEffect(() => {
+    onChange({ userId, isPending });
+  }, [userId, isPending, onChange]);
+  return null;
+}
+
 export function TournamentProvider({
   children,
+  useSession = defaultUseSession,
 }: {
   children: React.ReactNode;
+  /** Session hook override for tests */
+  useSession?: SessionHook;
 }) {
-  const [rawTournaments, setRawTournaments] = useLocalStorage<unknown[]>(
+  const pathname = usePathname();
+  const sharePage = isSharePath(pathname);
+  const [sessionState, setSessionState] = useState<{ userId: string | null; isPending: boolean }>(() => ({
+    userId: null,
+    isPending: !sharePage,
+  }));
+  const handleSessionChange = useCallback((next: { userId: string | null; isPending: boolean }) => {
+    if (next.userId && typeof window !== 'undefined') {
+      migrateLegacyAccountStorage(window.localStorage, next.userId);
+    }
+    setSessionState((prev) =>
+      prev.userId === next.userId && prev.isPending === next.isPending ? prev : next
+    );
+  }, []);
+
+  const userId = sharePage ? null : sessionState.userId;
+  const isSessionPending = sharePage ? false : sessionState.isPending;
+
+  return (
+    <>
+      {sharePage ? null : <SessionBridge useSession={useSession} onChange={handleSessionChange} />}
+      <TournamentProviderInner userId={userId} isSessionPending={isSessionPending}>
+        {children}
+      </TournamentProviderInner>
+    </>
+  );
+}
+
+function TournamentProviderInner({
+  userId,
+  isSessionPending,
+  children,
+}: {
+  userId: string | null;
+  isSessionPending: boolean;
+  children: React.ReactNode;
+}) {
+  const [rawGuestTournaments, setRawGuestTournaments, reloadGuestStorage] = useLocalStorage<unknown[]>(
     STORAGE_KEY,
     []
   );
-  // Loading until hydrated, so pages render the server's loading state first
-  const isLoading = !useHydrated();
+  const accountKey = userId ? storageKeyFor('tournaments', userId) : STORAGE_KEY;
+  const [rawAccountTournaments, setRawAccountTournaments, reloadAccountStorage] = useLocalStorage<unknown[]>(
+    accountKey,
+    []
+  );
+  // Loading until hydrated (and until session resolves on non-share pages so signed-in
+  // tournament pages don't flash "not found" before switching to the account working copy)
+  const hydrated = useHydrated();
+  const isLoading = !hydrated || isSessionPending;
   const [currentTournament, setCurrentTournamentState] =
     useState<Tournament | null>(null);
+  const [metaVersion, setMetaVersion] = useState(0);
+
+  // Refresh guest storage on scope changes (e.g. legacy migration removing migrated entries)
+  useEffect(() => {
+    reloadGuestStorage();
+  }, [userId, reloadGuestStorage]);
+
+  // Refresh account storage and guest-visibility filter when sync updates bookkeeping or migrated data
+  useEffect(() => {
+    if (!userId) return;
+    const unsubscribe = onDataChange(SYNCED_DATA_APPLIED_EVENT, 'tournaments', (detail) => {
+      if (detail.ownerId !== undefined && detail.ownerId !== userId) return;
+      reloadAccountStorage();
+      reloadGuestStorage();
+      setMetaVersion((v) => v + 1);
+    });
+    const metaKey = syncMetaKey(userId);
+    const onStorage = (event: StorageEvent) => {
+      if (event.storageArea !== window.localStorage) return;
+      if (event.key === null || event.key === metaKey) setMetaVersion((v) => v + 1);
+    };
+    window.addEventListener('storage', onStorage);
+    return () => {
+      unsubscribe();
+      window.removeEventListener('storage', onStorage);
+    };
+  }, [userId, reloadAccountStorage, reloadGuestStorage]);
 
   // Hydrate tournaments from localStorage - memoize to prevent recreation on every render.
   // Entries that fail validation are set aside, not dropped: they are written back
   // unchanged on every save, so a bad or newer-format record is never erased.
-  const { valid: tournaments, invalid: invalidEntries } = useMemo(
-    () => partitionTournaments(rawTournaments),
-    [rawTournaments]
+  const guestParsed = useMemo(
+    () => partitionTournaments(rawGuestTournaments),
+    [rawGuestTournaments]
   );
-  const invalidEntriesRef = useRef<unknown[]>(invalidEntries);
+  const accountParsed = useMemo(
+    () => (userId ? partitionTournaments(rawAccountTournaments) : guestParsed),
+    [userId, rawAccountTournaments, guestParsed]
+  );
+
+  const tournaments = useMemo(() => {
+    void metaVersion;
+    if (!userId || typeof window === 'undefined') return guestParsed.valid;
+    const accountIds = new Set(accountParsed.valid.map((t) => t.id));
+    const hidden = hiddenGuestIdsForUser(window.localStorage, userId, 'tournaments');
+    const visibleGuest = guestParsed.valid.filter((t) => !accountIds.has(t.id) && !hidden.has(t.id));
+    return [...accountParsed.valid, ...visibleGuest];
+  }, [userId, accountParsed.valid, guestParsed.valid, metaVersion]);
+
+  const invalidEntries = userId ? accountParsed.invalid : guestParsed.invalid;
+  const accountInvalidRef = useRef<unknown[]>(accountParsed.invalid);
+  const guestInvalidRef = useRef<unknown[]>(guestParsed.invalid);
   const warnedAboutInvalidRef = useRef(false);
   useEffect(() => {
-    invalidEntriesRef.current = invalidEntries;
+    accountInvalidRef.current = accountParsed.invalid;
+    guestInvalidRef.current = guestParsed.invalid;
     if (invalidEntries.length > 0 && !warnedAboutInvalidRef.current) {
       warnedAboutInvalidRef.current = true;
       const count = invalidEntries.length;
@@ -140,44 +264,119 @@ export function TournamentProvider({
         );
       }, 0);
     }
-  }, [invalidEntries]);
+  }, [accountParsed.invalid, guestParsed.invalid, invalidEntries]);
 
   // Latest tournaments, including writes made earlier in the same event handler.
   // Actions read from here instead of the render-time `tournaments`, so calling
   // two of them in a row (e.g. create then start) doesn't lose the first write.
+  const userIdRef = useRef<string | null>(userId);
+  const accountTournamentsRef = useRef<Tournament[]>(accountParsed.valid);
+  const guestTournamentsRef = useRef<Tournament[]>(guestParsed.valid);
   const tournamentsRef = useRef<Tournament[]>(tournaments);
   useEffect(() => {
+    userIdRef.current = userId;
+    accountTournamentsRef.current = accountParsed.valid;
+    guestTournamentsRef.current = guestParsed.valid;
     tournamentsRef.current = tournaments;
-  }, [tournaments]);
+  }, [userId, accountParsed.valid, guestParsed.valid, tournaments]);
+
+  const syncVisibleRef = useCallback((account: Tournament[], guest: Tournament[]) => {
+    const activeUser = userIdRef.current;
+    if (!activeUser || typeof window === 'undefined') {
+      tournamentsRef.current = guest;
+      return;
+    }
+    const accountIds = new Set(account.map((t) => t.id));
+    const hidden = hiddenGuestIdsForUser(window.localStorage, activeUser, 'tournaments');
+    tournamentsRef.current = [...account, ...guest.filter((t) => !accountIds.has(t.id) && !hidden.has(t.id))];
+  }, []);
 
   const findTournament = (id: string) => tournamentsRef.current.find((t) => t.id === id);
 
-  const writeTournaments = useCallback((updated: Tournament[], options?: { onlyIfSaved?: boolean }) => {
-    const saved = setRawTournaments([...serializeTournaments(updated), ...invalidEntriesRef.current], options);
-    if (saved || !options?.onlyIfSaved) tournamentsRef.current = updated;
-    return saved;
-  }, [setRawTournaments]);
+  const writeAccountTournaments = useCallback(
+    (updated: Tournament[], options?: { onlyIfSaved?: boolean }) => {
+      const saved = setRawAccountTournaments(
+        [...serializeTournaments(updated), ...accountInvalidRef.current],
+        options
+      );
+      if (saved || !options?.onlyIfSaved) {
+        accountTournamentsRef.current = updated;
+        syncVisibleRef(updated, guestTournamentsRef.current);
+      }
+      return saved;
+    },
+    [setRawAccountTournaments, syncVisibleRef]
+  );
 
-  // Update localStorage when the user changes tournaments; `deleted` names ids the user removed
-  const updateTournamentsStorage = useCallback((updated: Tournament[], deleted?: string[]) => {
-    writeTournaments(updated);
-    announceDataChange(LOCAL_DATA_CHANGED_EVENT, 'tournaments', deleted);
-  }, [writeTournaments]);
+  const writeGuestTournaments = useCallback(
+    (updated: Tournament[], options?: { onlyIfSaved?: boolean }) => {
+      const saved = setRawGuestTournaments(
+        [...serializeTournaments(updated), ...guestInvalidRef.current],
+        options
+      );
+      if (saved || !options?.onlyIfSaved) {
+        guestTournamentsRef.current = updated;
+        syncVisibleRef(accountTournamentsRef.current, updated);
+      }
+      return saved;
+    },
+    [setRawGuestTournaments, syncVisibleRef]
+  );
+
+  const reloadAccountTournaments = useCallback(
+    (expectedUserId?: string) => {
+      if (!userId || (expectedUserId && expectedUserId !== userId)) return;
+      reloadAccountStorage();
+      reloadGuestStorage();
+      setMetaVersion((v) => v + 1);
+    },
+    [userId, reloadAccountStorage, reloadGuestStorage]
+  );
 
   const applySyncedTournaments = useCallback(
-    ({ upsert, remove }: { upsert: Tournament[]; remove: string[] }) => {
+    ({ upsert, remove }: { upsert: Tournament[]; remove: string[] }, expectedUserId?: string) => {
+      const activeUser = userIdRef.current;
+      if (!activeUser || (expectedUserId && expectedUserId !== activeUser)) return false;
+      let baseValid = accountTournamentsRef.current;
+      let baseInvalid = accountInvalidRef.current;
+      if (typeof window !== 'undefined') {
+        try {
+          const raw = window.localStorage.getItem(storageKeyFor('tournaments', activeUser));
+          if (raw !== null) {
+            const parsed = partitionTournaments(JSON.parse(raw));
+            baseValid = parsed.valid;
+            baseInvalid = parsed.invalid;
+          }
+        } catch {
+          // Keep current in-memory copies if storage cannot be parsed
+        }
+      }
       const removed = new Set(remove);
       // Map keeps each existing tournament's position; new ones go last
       const byId = new Map(
-        tournamentsRef.current.filter((t) => !removed.has(t.id)).map((t) => [t.id, t] as const)
+        baseValid.filter((t) => !removed.has(t.id)).map((t) => [t.id, t] as const)
       );
       for (const tournament of upsert) byId.set(tournament.id, tournament);
+      const updated = [...byId.values()];
       // Only if saved: sync then knows to keep the revision it had and try again later
-      if (!writeTournaments([...byId.values()], { onlyIfSaved: true })) return false;
-      setCurrentTournamentState((current) => (current ? (byId.get(current.id) ?? null) : current));
+      const saved = setRawAccountTournaments(
+        [...serializeTournaments(updated), ...baseInvalid],
+        { onlyIfSaved: true }
+      );
+      if (!saved) return false;
+      accountTournamentsRef.current = updated;
+      accountInvalidRef.current = baseInvalid;
+      syncVisibleRef(updated, guestTournamentsRef.current);
+      setMetaVersion((v) => v + 1);
+      setCurrentTournamentState((current) => {
+        if (!current) return current;
+        if (byId.has(current.id)) return byId.get(current.id)!;
+        if (removed.has(current.id)) return null;
+        return current;
+      });
       return true;
     },
-    [writeTournaments]
+    [setRawAccountTournaments, syncVisibleRef]
   );
 
   const createTournament = (
@@ -201,8 +400,19 @@ export function TournamentProvider({
       completedAt: null,
     };
 
-    const updated = [...tournamentsRef.current, tournament];
-    updateTournamentsStorage(updated);
+    const activeUser = userIdRef.current;
+    if (activeUser) {
+      const updated = [...accountTournamentsRef.current, tournament];
+      if (typeof window !== 'undefined') {
+        bindPendingRecord(window.localStorage, activeUser, 'tournaments', tournament.id);
+      }
+      writeAccountTournaments(updated);
+      announceDataChange(LOCAL_DATA_CHANGED_EVENT, 'tournaments', undefined, activeUser);
+    } else {
+      const updated = [...guestTournamentsRef.current, tournament];
+      writeGuestTournaments(updated);
+      announceDataChange(LOCAL_DATA_CHANGED_EVENT, 'tournaments', undefined, null);
+    }
     return tournament;
   };
 
@@ -212,10 +422,22 @@ export function TournamentProvider({
       sanitizedConfig === tournament.formatConfig
         ? tournament
         : { ...tournament, formatConfig: sanitizedConfig };
-    const updated = tournamentsRef.current.map((t) =>
-      t.id === normalized.id ? normalized : t
-    );
-    updateTournamentsStorage(updated);
+    const activeUser = userIdRef.current;
+    if (activeUser && accountTournamentsRef.current.some((t) => t.id === normalized.id)) {
+      const updated = accountTournamentsRef.current.map((t) =>
+        t.id === normalized.id ? normalized : t
+      );
+      writeAccountTournaments(updated);
+      announceDataChange(LOCAL_DATA_CHANGED_EVENT, 'tournaments', undefined, activeUser);
+    } else {
+      const updated = guestTournamentsRef.current.map((t) =>
+        t.id === normalized.id ? normalized : t
+      );
+      writeGuestTournaments(updated);
+      if (!activeUser) {
+        announceDataChange(LOCAL_DATA_CHANGED_EVENT, 'tournaments', undefined, null);
+      }
+    }
     if (currentTournament?.id === normalized.id) {
       setCurrentTournamentState(normalized);
     }
@@ -276,8 +498,18 @@ export function TournamentProvider({
   };
 
   const deleteTournament = (id: string) => {
-    const updated = tournamentsRef.current.filter((t) => t.id !== id);
-    updateTournamentsStorage(updated, [id]);
+    const activeUser = userIdRef.current;
+    if (activeUser && accountTournamentsRef.current.some((t) => t.id === id)) {
+      const updated = accountTournamentsRef.current.filter((t) => t.id !== id);
+      writeAccountTournaments(updated);
+      announceDataChange(LOCAL_DATA_CHANGED_EVENT, 'tournaments', [id], activeUser);
+    } else {
+      const updated = guestTournamentsRef.current.filter((t) => t.id !== id);
+      writeGuestTournaments(updated);
+      if (!activeUser) {
+        announceDataChange(LOCAL_DATA_CHANGED_EVENT, 'tournaments', [id], null);
+      }
+    }
     if (currentTournament?.id === id) {
       setCurrentTournamentState(null);
     }
@@ -498,6 +730,7 @@ export function TournamentProvider({
         advanceSwissToKnockout,
         advanceToKnockout,
         applySyncedTournaments,
+        reloadAccountTournaments,
       }}
     >
       {children}

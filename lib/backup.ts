@@ -1,5 +1,16 @@
 import type { Tournament, PlayerList } from '@/types/tournament';
-import { loadTournaments, saveTournaments, loadPlayerLists, savePlayerLists } from './storage';
+import { noteLocalChanges, notePendingCreates, type LocalItem } from '@/lib/sync/engine';
+import { readLocalPlayerLists, readLocalTournaments } from '@/lib/sync/local-data';
+import { loadSyncMeta, saveSyncMeta, type MetaStorage } from '@/lib/sync/meta';
+import type { SyncCollection } from '@/lib/sync/types';
+import {
+  loadTournaments,
+  loadVisibleTournaments,
+  saveTournaments,
+  loadPlayerLists,
+  loadVisiblePlayerLists,
+  savePlayerLists,
+} from './storage';
 
 // Serialized versions of Tournament and PlayerList with dates as strings
 type SerializedTournament = Omit<Tournament, 'createdAt' | 'completedAt'> & {
@@ -25,13 +36,13 @@ export interface BackupData {
 /**
  * Export all tournaments and player lists to a backup JSON string
  */
-export function exportFullBackup(): string {
+export function exportFullBackup(userId?: string | null): string {
   if (typeof window === 'undefined') {
     throw new Error('Backup can only be created in browser environment');
   }
 
-  const tournaments = loadTournaments();
-  const playerLists = loadPlayerLists();
+  const tournaments = loadVisibleTournaments(userId);
+  const playerLists = loadVisiblePlayerLists(userId);
 
   const backup: BackupData = {
     version: 1,
@@ -57,9 +68,9 @@ export function exportFullBackup(): string {
 /**
  * Download backup file
  */
-export function downloadBackup(): void {
+export function downloadBackup(userId?: string | null): void {
   try {
-    const backupJson = exportFullBackup();
+    const backupJson = exportFullBackup(userId);
     const blob = new Blob([backupJson], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
@@ -135,12 +146,53 @@ export function parseBackupFile(content: string): BackupData {
   }
 }
 
+function recordRestoredChanges(
+  storage: MetaStorage,
+  userId: string,
+  saved: { tournaments: boolean; playerLists: boolean },
+  timestamp: number
+): void {
+  try {
+    let meta = loadSyncMeta(storage, userId);
+    const recordCollection = (collection: SyncCollection, items: LocalItem[]) => {
+      let state = meta.collections[collection];
+      const restoredIds = new Set(items.map((item) => item.id));
+      if (state.localOnly.some((id) => restoredIds.has(id))) {
+        state = {
+          ...state,
+          localOnly: state.localOnly.filter((id) => !restoredIds.has(id)),
+        };
+      }
+      const created = items.map((item) => item.id).filter((id) => !state.tracked[id]);
+      state = notePendingCreates(state, created);
+      state = noteLocalChanges(state, items, timestamp, undefined, { preserveReverts: true });
+      meta = { ...meta, collections: { ...meta.collections, [collection]: state } };
+    };
+
+    if (saved.tournaments) {
+      recordCollection('tournaments', readLocalTournaments(userId));
+    }
+    if (saved.playerLists) {
+      recordCollection('player-lists', readLocalPlayerLists(userId));
+    }
+
+    saveSyncMeta(storage, userId, meta);
+  } catch (error) {
+    console.error('Could not save sync state:', error);
+  }
+}
+
 /**
  * Restore backup data to localStorage
  * @param backup - Parsed backup data
  * @param mode - 'replace' clears all existing data, 'merge' keeps existing and adds new
  */
-export function restoreBackup(backup: BackupData, mode: 'replace' | 'merge'): void {
+export function restoreBackup(
+  backup: BackupData,
+  mode: 'replace' | 'merge',
+  userId?: string | null,
+  now: () => number = Date.now
+): void {
   if (typeof window === 'undefined') {
     throw new Error('Restore can only be performed in browser environment');
   }
@@ -159,14 +211,17 @@ export function restoreBackup(backup: BackupData, mode: 'replace' | 'merge'): vo
       updatedAt: new Date(list.updatedAt),
     }));
 
+    let savedTournaments = false;
+    let savedPlayerLists = false;
+
     if (mode === 'replace') {
-      // Clear and replace all data
-      saveTournaments(tournaments);
-      savePlayerLists(playerLists);
+      // Clear and replace all data for the active scope
+      savedTournaments = saveTournaments(tournaments, userId);
+      savedPlayerLists = savePlayerLists(playerLists, userId);
     } else {
       // Merge mode: keep existing, add new items (skip duplicates by ID)
-      const existingTournaments = loadTournaments();
-      const existingPlayerLists = loadPlayerLists();
+      const existingTournaments = loadTournaments(userId);
+      const existingPlayerLists = loadPlayerLists(userId);
 
       const tournamentMap = new Map(existingTournaments.map((t) => [t.id, t]));
       tournaments.forEach((t) => {
@@ -182,8 +237,21 @@ export function restoreBackup(backup: BackupData, mode: 'replace' | 'merge'): vo
         }
       });
 
-      saveTournaments(Array.from(tournamentMap.values()));
-      savePlayerLists(Array.from(playerListMap.values()));
+      savedTournaments = saveTournaments(Array.from(tournamentMap.values()), userId);
+      savedPlayerLists = savePlayerLists(Array.from(playerListMap.values()), userId);
+    }
+
+    if (userId && (savedTournaments || savedPlayerLists)) {
+      recordRestoredChanges(
+        window.localStorage,
+        userId,
+        { tournaments: savedTournaments, playerLists: savedPlayerLists },
+        now()
+      );
+    }
+
+    if (!savedTournaments || !savedPlayerLists) {
+      throw new Error('Could not save backup data to local storage');
     }
   } catch (error) {
     throw new Error(`Failed to restore backup: ${error instanceof Error ? error.message : 'Unknown error'}`);

@@ -10,7 +10,8 @@ import { PlayerList } from '@/components/player/PlayerList';
 import { Button } from '@/components/ui/Button';
 import type { Player, TournamentFormat, TournamentFormatConfig } from '@/types/tournament';
 import { cn } from '@/lib/utils';
-import { loadPlayerLists, onSavedDataChange, savePlayerList } from '@/lib/storage';
+import { loadVisiblePlayerLists, onSavedDataChange, savePlayerList } from '@/lib/storage';
+import { useSync } from '@/components/sync/SyncProvider';
 import {
   MAX_SWISS_CONFIGURED_ROUNDS,
   MIN_SWISS_CONFIGURED_ROUNDS,
@@ -57,19 +58,23 @@ export default function NewTournamentPage() {
   const [formatConfig, setFormatConfig] = useState<TournamentFormatConfig>({});
   const [swissMode, setSwissMode] = useState<'fixed' | 'qualification'>('fixed');
   const hydrated = useHydrated();
+  const { userId } = useSync();
   const [savedPlayerLists, setSavedPlayerLists] = useState<SavedPlayerList[]>([]);
-  const [savedListsLoaded, setSavedListsLoaded] = useState(false);
+  const [savedListsLoadedFor, setSavedListsLoadedFor] = useState<string | null | undefined>(undefined);
   const [showSaveListModal, setShowSaveListModal] = useState(false);
   const [listNameToSave, setListNameToSave] = useState('');
 
   // Saved lists are in localStorage, which the server render can't see: read them once hydrated
-  if (hydrated && !savedListsLoaded) {
-    setSavedListsLoaded(true);
-    setSavedPlayerLists(loadPlayerLists());
+  if (hydrated && savedListsLoadedFor !== userId) {
+    setSavedListsLoadedFor(userId);
+    setSavedPlayerLists(loadVisiblePlayerLists(userId));
   }
 
   // Cloud sync (signed-in users) can bring in lists from other devices, in this tab or another
-  useEffect(() => onSavedDataChange('player-lists', () => setSavedPlayerLists(loadPlayerLists())), []);
+  useEffect(
+    () => onSavedDataChange('player-lists', () => setSavedPlayerLists(loadVisiblePlayerLists(userId)), userId),
+    [userId]
+  );
 
   // Calculate default config values based on player count
   const defaultSwissRounds = Math.min(
@@ -253,8 +258,8 @@ export default function NewTournamentPage() {
       updatedAt: now,
     };
 
-    savePlayerList(playerList);
-    setSavedPlayerLists(loadPlayerLists());
+    savePlayerList(playerList, userId);
+    setSavedPlayerLists(loadVisiblePlayerLists(userId));
     setShowSaveListModal(false);
     setListNameToSave('');
     toast.success('Player list saved successfully!');

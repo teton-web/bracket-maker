@@ -12,9 +12,11 @@ import { BackupRestoreModal } from '@/components/backup/BackupRestoreModal';
 import { AccountMenu } from '@/components/auth/AccountMenu';
 import { ThemeToggle } from '@/components/layout/ThemeToggle';
 import { SyncStatusBadge } from '@/components/sync/SyncStatusBadge';
+import { useSync } from '@/components/sync/SyncProvider';
 
 export function Header() {
   const { currentTournament } = useTournament();
+  const { userId } = useSync();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [backupModalOpen, setBackupModalOpen] = useState(false);
   const [backupData, setBackupData] = useState<BackupData | null>(null);
@@ -30,7 +32,7 @@ export function Header() {
 
   const handleExportBackup = () => {
     try {
-      downloadBackup();
+      downloadBackup(userId);
       toast.success('Backup downloaded successfully');
     } catch (error) {
       toast.error(`Failed to export backup: ${error instanceof Error ? error.message : 'Unknown error'}`);

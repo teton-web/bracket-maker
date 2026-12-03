@@ -1,9 +1,19 @@
 import type { Tournament, PlayerList } from '@/types/tournament';
+import { bindPendingRecord, hiddenGuestIdsForUser, syncMetaKey } from '@/lib/sync/meta';
 
 export const STORAGE_KEY = 'bracket-maker-tournaments';
 export const PLAYER_LISTS_STORAGE_KEY = 'bracket-maker-player-lists';
 
 export type StoredCollection = 'tournaments' | 'player-lists';
+
+/**
+ * Storage key for one collection and scope: guests keep the base keys; signed-in accounts
+ * use a per-user working copy so guest edits and account caches stay separate.
+ */
+export function storageKeyFor(collection: StoredCollection, userId?: string | null): string {
+  const base = collection === 'tournaments' ? STORAGE_KEY : PLAYER_LISTS_STORAGE_KEY;
+  return userId ? `${base}:${userId}` : base;
+}
 
 /** The user changed saved data in this tab (the sync provider uploads it when signed in). */
 export const LOCAL_DATA_CHANGED_EVENT = 'bracket-maker:local-data-changed';
@@ -14,15 +24,22 @@ export interface StoredDataEventDetail {
   collection: StoredCollection;
   /** Ids the user deleted. Sync deletes server copies only for these, never for records that just went missing. */
   deleted?: string[];
+  /** Owner scope for this write (`null` for guest storage, user id for an account working copy). */
+  ownerId?: string | null;
 }
 
 export function announceDataChange(
   event: typeof LOCAL_DATA_CHANGED_EVENT | typeof SYNCED_DATA_APPLIED_EVENT,
   collection: StoredCollection,
-  deleted?: string[]
+  deleted?: string[],
+  ownerId?: string | null
 ): void {
   if (typeof window === 'undefined') return;
-  const detail: StoredDataEventDetail = deleted ? { collection, deleted } : { collection };
+  const detail: StoredDataEventDetail = {
+    collection,
+    ...(deleted ? { deleted } : {}),
+    ...(ownerId !== undefined ? { ownerId } : {}),
+  };
   window.dispatchEvent(new CustomEvent<StoredDataEventDetail>(event, { detail }));
 }
 
@@ -46,12 +63,24 @@ export function onDataChange(
  * here that way: the account's sync bookkeeping is shared, so this tab's own passes find
  * nothing left to download. Returns the unsubscribe function.
  */
-export function onSavedDataChange(collection: StoredCollection, listener: () => void): () => void {
-  const key = collection === 'tournaments' ? STORAGE_KEY : PLAYER_LISTS_STORAGE_KEY;
+export function onSavedDataChange(
+  collection: StoredCollection,
+  listener: () => void,
+  userId?: string | null
+): () => void {
+  const activeKey = storageKeyFor(collection, userId);
+  const guestKey = storageKeyFor(collection, null);
+  const metaKey = userId ? syncMetaKey(userId) : null;
   const unsubscribe = onDataChange(SYNCED_DATA_APPLIED_EVENT, collection, () => listener());
   const onStorage = (event: StorageEvent) => {
     if (event.storageArea !== window.localStorage) return;
-    if (event.key === null || event.key === key) listener();
+    if (
+      event.key === null ||
+      event.key === activeKey ||
+      (userId && (event.key === guestKey || event.key === metaKey))
+    ) {
+      listener();
+    }
   };
   window.addEventListener('storage', onStorage);
   return () => {
@@ -60,20 +89,23 @@ export function onSavedDataChange(collection: StoredCollection, listener: () => 
   };
 }
 
-export function saveTournaments(tournaments: Tournament[]): void {
-  if (typeof window === 'undefined') return;
+/** Returns false when tournaments couldn't be saved (storage full) and nothing changed. */
+export function saveTournaments(tournaments: Tournament[], userId?: string | null): boolean {
+  if (typeof window === 'undefined') return false;
   try {
     const serialized = JSON.stringify(tournaments);
-    localStorage.setItem(STORAGE_KEY, serialized);
+    localStorage.setItem(storageKeyFor('tournaments', userId), serialized);
+    return true;
   } catch (error) {
     console.error('Failed to save tournaments:', error);
+    return false;
   }
 }
 
-export function loadTournaments(): Tournament[] {
+export function loadTournaments(userId?: string | null): Tournament[] {
   if (typeof window === 'undefined') return [];
   try {
-    const serialized = localStorage.getItem(STORAGE_KEY);
+    const serialized = localStorage.getItem(storageKeyFor('tournaments', userId));
     if (!serialized) return [];
     const tournaments = JSON.parse(serialized) as Tournament[];
     // Convert date strings back to Date objects
@@ -88,34 +120,43 @@ export function loadTournaments(): Tournament[] {
   }
 }
 
-export function saveTournament(tournament: Tournament): void {
-  const tournaments = loadTournaments();
+export function loadVisibleTournaments(userId?: string | null): Tournament[] {
+  if (!userId) return loadTournaments(null);
+  const account = loadTournaments(userId);
+  const accountIds = new Set(account.map((t) => t.id));
+  const hidden = hiddenGuestIdsForUser(localStorage, userId, 'tournaments');
+  const guest = loadTournaments(null).filter((t) => !accountIds.has(t.id) && !hidden.has(t.id));
+  return [...account, ...guest];
+}
+
+export function saveTournament(tournament: Tournament, userId?: string | null): void {
+  const tournaments = loadTournaments(userId);
   const index = tournaments.findIndex((t) => t.id === tournament.id);
   if (index >= 0) {
     tournaments[index] = tournament;
   } else {
     tournaments.push(tournament);
   }
-  saveTournaments(tournaments);
+  saveTournaments(tournaments, userId);
 }
 
-export function getTournament(id: string): Tournament | null {
-  const tournaments = loadTournaments();
+export function getTournament(id: string, userId?: string | null): Tournament | null {
+  const tournaments = loadVisibleTournaments(userId);
   return tournaments.find((t) => t.id === id) || null;
 }
 
-export function deleteTournament(id: string): void {
-  const tournaments = loadTournaments();
+export function deleteTournament(id: string, userId?: string | null): void {
+  const tournaments = loadTournaments(userId);
   const filtered = tournaments.filter((t) => t.id !== id);
-  saveTournaments(filtered);
+  saveTournaments(filtered, userId);
 }
 
 /** Returns false when the lists couldn't be saved (storage full) and nothing changed. */
-export function savePlayerLists(playerLists: PlayerList[]): boolean {
+export function savePlayerLists(playerLists: PlayerList[], userId?: string | null): boolean {
   if (typeof window === 'undefined') return false;
   try {
     const serialized = JSON.stringify(playerLists);
-    localStorage.setItem(PLAYER_LISTS_STORAGE_KEY, serialized);
+    localStorage.setItem(storageKeyFor('player-lists', userId), serialized);
     return true;
   } catch (error) {
     console.error('Failed to save player lists:', error);
@@ -123,10 +164,10 @@ export function savePlayerLists(playerLists: PlayerList[]): boolean {
   }
 }
 
-export function loadPlayerLists(): PlayerList[] {
+export function loadPlayerLists(userId?: string | null): PlayerList[] {
   if (typeof window === 'undefined') return [];
   try {
-    const serialized = localStorage.getItem(PLAYER_LISTS_STORAGE_KEY);
+    const serialized = localStorage.getItem(storageKeyFor('player-lists', userId));
     if (!serialized) return [];
     const playerLists = JSON.parse(serialized) as PlayerList[];
     // Convert date strings back to Date objects
@@ -141,26 +182,70 @@ export function loadPlayerLists(): PlayerList[] {
   }
 }
 
-export function savePlayerList(playerList: PlayerList): void {
-  const playerLists = loadPlayerLists();
-  const index = playerLists.findIndex((l) => l.id === playerList.id);
-  if (index >= 0) {
-    playerLists[index] = playerList;
-  } else {
-    playerLists.push(playerList);
-  }
-  savePlayerLists(playerLists);
-  announceDataChange(LOCAL_DATA_CHANGED_EVENT, 'player-lists');
+/** Account lists plus browser-local guest lists kept on this device. */
+export function loadVisiblePlayerLists(userId?: string | null): PlayerList[] {
+  if (!userId) return loadPlayerLists(null);
+  const account = loadPlayerLists(userId);
+  const accountIds = new Set(account.map((l) => l.id));
+  const hidden = hiddenGuestIdsForUser(localStorage, userId, 'player-lists');
+  const guest = loadPlayerLists(null).filter((l) => !accountIds.has(l.id) && !hidden.has(l.id));
+  return [...account, ...guest];
 }
 
-export function getPlayerList(id: string): PlayerList | null {
-  const playerLists = loadPlayerLists();
+export function savePlayerList(playerList: PlayerList, userId?: string | null): void {
+  if (!userId) {
+    const playerLists = loadPlayerLists(null);
+    const index = playerLists.findIndex((l) => l.id === playerList.id);
+    if (index >= 0) playerLists[index] = playerList;
+    else playerLists.push(playerList);
+    savePlayerLists(playerLists, null);
+    announceDataChange(LOCAL_DATA_CHANGED_EVENT, 'player-lists', undefined, null);
+    return;
+  }
+
+  const accountLists = loadPlayerLists(userId);
+  const accountIndex = accountLists.findIndex((l) => l.id === playerList.id);
+  const hidden = hiddenGuestIdsForUser(localStorage, userId, 'player-lists');
+  const guestLists = loadPlayerLists(null);
+  const guestIndex = guestLists.findIndex((l) => l.id === playerList.id);
+
+  // Editing a guest list that was kept local on this device updates guest storage only
+  if (accountIndex < 0 && guestIndex >= 0 && !hidden.has(playerList.id)) {
+    guestLists[guestIndex] = playerList;
+    savePlayerLists(guestLists, null);
+    return;
+  }
+
+  if (accountIndex >= 0) {
+    accountLists[accountIndex] = playerList;
+  } else {
+    accountLists.push(playerList);
+    bindPendingRecord(localStorage, userId, 'player-lists', playerList.id);
+  }
+  savePlayerLists(accountLists, userId);
+  announceDataChange(LOCAL_DATA_CHANGED_EVENT, 'player-lists', undefined, userId);
+}
+
+export function getPlayerList(id: string, userId?: string | null): PlayerList | null {
+  const playerLists = loadVisiblePlayerLists(userId);
   return playerLists.find((l) => l.id === id) || null;
 }
 
-export function deletePlayerList(id: string): void {
-  const playerLists = loadPlayerLists();
-  const filtered = playerLists.filter((l) => l.id !== id);
-  savePlayerLists(filtered);
-  announceDataChange(LOCAL_DATA_CHANGED_EVENT, 'player-lists', [id]);
+export function deletePlayerList(id: string, userId?: string | null): void {
+  if (!userId) {
+    const playerLists = loadPlayerLists(null);
+    savePlayerLists(playerLists.filter((l) => l.id !== id), null);
+    announceDataChange(LOCAL_DATA_CHANGED_EVENT, 'player-lists', [id], null);
+    return;
+  }
+
+  const accountLists = loadPlayerLists(userId);
+  if (accountLists.some((l) => l.id === id)) {
+    savePlayerLists(accountLists.filter((l) => l.id !== id), userId);
+    announceDataChange(LOCAL_DATA_CHANGED_EVENT, 'player-lists', [id], userId);
+    return;
+  }
+
+  const guestLists = loadPlayerLists(null);
+  savePlayerLists(guestLists.filter((l) => l.id !== id), null);
 }

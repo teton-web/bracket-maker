@@ -66,6 +66,8 @@ function parseCollection(value: unknown): CollectionSyncState {
   }
   state.localOnly = strings(value.localOnly);
   state.pending = strings(value.pending);
+  const imported = strings(value.imported);
+  if (imported.length > 0) state.imported = imported;
   return state;
 }
 
@@ -116,26 +118,71 @@ function otherUsersStates(storage: MetaStorage, userId: string, collection: Sync
 }
 
 /**
- * Ids another account on this browser has synced. They're cached here too (local data is
- * shared), but this user must never import or upload them.
+ * Ids owned by another account on this browser: synced records, pending records awaiting
+ * their first upload, and records with unsynced changes. This user must never offer,
+ * import, or upload them.
  */
-export function idsSyncedByOtherUsers(storage: MetaStorage, userId: string, collection: SyncCollection): Set<string> {
-  return new Set(otherUsersStates(storage, userId, collection).flatMap((state) => Object.keys(state.tracked)));
+export function idsOwnedByOtherUsers(storage: MetaStorage, userId: string, collection: SyncCollection): Set<string> {
+  return new Set(
+    otherUsersStates(storage, userId, collection).flatMap((state) => [
+      ...Object.keys(state.tracked),
+      ...state.pending,
+      ...Object.keys(state.changes),
+    ])
+  );
+}
+
+/** Backwards-compatible alias covering all ids owned by other accounts on this browser. */
+export const idsSyncedByOtherUsers = idsOwnedByOtherUsers;
+
+/**
+ * Guest storage ids that a signed-in user should not display from the guest working copy
+ * (already imported/tracked/pending in this account, or owned by another account).
+ */
+export function hiddenGuestIdsForUser(storage: MetaStorage, userId: string, collection: SyncCollection): Set<string> {
+  const own = loadSyncMeta(storage, userId).collections[collection];
+  const hidden = idsOwnedByOtherUsers(storage, userId, collection);
+  for (const id of Object.keys(own.tracked)) hidden.add(id);
+  for (const id of own.pending) hidden.add(id);
+  for (const id of own.imported ?? []) hidden.add(id);
+  return hidden;
+}
+
+/**
+ * Bind a newly created record id to its owner's pending list immediately upon creation,
+ * so even an immediate reload or account switch keeps it exclusively with its creator.
+ */
+export function bindPendingRecord(storage: MetaStorage, userId: string, collection: SyncCollection, id: string): void {
+  try {
+    const meta = loadSyncMeta(storage, userId);
+    const state = meta.collections[collection];
+    if (state.tracked[id] || state.pending.includes(id)) return;
+    saveSyncMeta(storage, userId, {
+      ...meta,
+      collections: {
+        ...meta.collections,
+        [collection]: { ...state, pending: [...state.pending, id] },
+      },
+    });
+  } catch (error) {
+    console.error('Could not save sync state:', error);
+  }
 }
 
 /**
  * Content other accounts on this browser hold, by record id: what each last agreed with
- * its server, and its edits not uploaded yet. Two accounts can hold the same id (both
- * restored the same backup); when one signs in after the other, the local copy is the
- * other account's, not an edit of its own.
+ * its server, its edits not uploaded yet, and its pending creates awaiting first upload.
  */
 export function contentHeldByOtherUsers(storage: MetaStorage, userId: string, collection: SyncCollection): ForeignContent {
   const synced = new Set<string>();
   const unsynced = new Set<string>();
+  const pendingIds = new Set<string>();
   const key = (id: string, hash: string) => `${id}\u0000${hash}`;
   for (const state of otherUsersStates(storage, userId, collection)) {
     for (const [id, tracked] of Object.entries(state.tracked)) synced.add(key(id, tracked.hash));
     for (const [id, change] of Object.entries(state.changes)) if (change.hash) unsynced.add(key(id, change.hash));
+    for (const id of state.pending) pendingIds.add(id);
   }
-  return (id, hash) => (unsynced.has(key(id, hash)) ? 'unsynced' : synced.has(key(id, hash)) ? 'synced' : null);
+  return (id, hash) =>
+    pendingIds.has(id) || unsynced.has(key(id, hash)) ? 'unsynced' : synced.has(key(id, hash)) ? 'synced' : null;
 }

@@ -11,7 +11,7 @@ import { SyncProvider } from "@/components/sync/SyncProvider";
 import { THEME_INIT_SCRIPT } from "@/lib/theme";
 import { JsonLd } from "@/components/seo/JsonLd";
 import { getWebApplicationSchema, getOrganizationSchema } from "@/lib/structured-data";
-import { Analytics } from "@vercel/analytics/react";
+import { AppAnalytics } from "@/components/layout/AppAnalytics";
 
 const rajdhani = Rajdhani({
   variable: "--font-heading",
@@ -111,7 +111,7 @@ export default function RootLayout({
           <ThemedToaster />
         </ErrorBoundaryWrapper>
         <ThemeStorageMigration />
-        <Analytics />
+        <AppAnalytics />
       </body>
     </html>
   );

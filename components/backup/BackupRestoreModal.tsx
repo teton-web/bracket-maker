@@ -6,6 +6,7 @@ import { Modal } from '@/components/ui/Modal';
 import { Button } from '@/components/ui/Button';
 import type { BackupData } from '@/lib/backup';
 import { restoreBackup } from '@/lib/backup';
+import { useSync } from '@/components/sync/SyncProvider';
 import { cn } from '@/lib/utils';
 
 interface BackupRestoreModalProps {
@@ -21,6 +22,7 @@ export function BackupRestoreModal({
   backup,
   onRestoreComplete,
 }: BackupRestoreModalProps) {
+  const { userId } = useSync();
   const [restoreMode, setRestoreMode] = useState<'replace' | 'merge'>('merge');
   const [isRestoring, setIsRestoring] = useState(false);
 
@@ -31,7 +33,7 @@ export function BackupRestoreModal({
   const handleRestore = async () => {
     setIsRestoring(true);
     try {
-      restoreBackup(backup, restoreMode);
+      restoreBackup(backup, restoreMode, userId);
       toast.success(
         restoreMode === 'replace'
           ? 'Backup restored successfully. All existing data has been replaced.'
