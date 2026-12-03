@@ -5,10 +5,11 @@ status: in-review
 priority: medium
 assignee: "agy"
 lease_expires: ""
-scope: Load the LeetLytics tracking script with its public workspace key across non-share pages via AppAnalytics using next/script while keeping /t/* share routes (including unknown-slug 404s) completely free of the script tag, preload hints, workspace key, and script requests
-acceptance: LeetLytics script loads on / with src https://leetlytics.com/js/leetlytics.js and the single-constant workspace key; /t/* share routes (including /t/missing, random unknown slugs, and /t) contain no LeetLytics script, workspace key, or script requests in HTML or after hydration; existing Vercel analytics, referrer, and CSP assertions stay intact; lint, typecheck, test:typecheck, unit tests, production build, and Chromium e2e pass
+scope: Load the LeetLytics tracking script with its public workspace key across non-share pages via AppAnalytics using next/script while keeping /t/* share routes (including unknown-slug 404s and client-side navigations from tracked pages) completely free of the script tag, preload hints, workspace key, and script/tracker requests
+acceptance: LeetLytics script loads on / with src https://leetlytics.com/js/leetlytics.js and the single-constant workspace key; /t/* share routes (including /t/missing, random unknown slugs, and /t) contain no LeetLytics script, workspace key, or script requests in HTML or after hydration on direct visits or client-side navigations from tracked pages; existing Vercel analytics, referrer, and CSP assertions stay intact; lint, typecheck, test:typecheck, unit tests, production build, and Chromium e2e pass
 files:
   - lib/share/privacy.ts
+  - lib/share/leetlytics-guard.ts
   - components/layout/AppAnalytics.tsx
   - tests/unit/share.test.ts
   - tests/e2e/share.spec.ts
@@ -18,12 +19,14 @@ created: "2026-12-03T20:03:03Z"
 Added LeetLytics analytics on all non-share pages on local branch `bm-leetlytics`:
 
 - Added `shouldLoadAnalytics(pathname)` in `lib/share/privacy.ts`, failing closed on missing pathnames, `/t` and `/t/*` share paths, and the prerendered `/_not-found` template (which can also serve unmatched `/t/*` paths).
-- Extended `components/layout/AppAnalytics.tsx` with single-definition constants (`LEETLYTICS_SCRIPT_SRC`, `LEETLYTICS_WORKSPACE_KEY`) and `<Script id="leetlytics" src={LEETLYTICS_SCRIPT_SRC} strategy="afterInteractive" async data-workspace-key={LEETLYTICS_WORKSPACE_KEY} />`, gated alongside Vercel Web Analytics so `/t/*` routes never emit, preload, or request the script.
-- Added unit tests in `tests/unit/share.test.ts` and a Chromium E2E test in `tests/e2e/share.spec.ts` verifying script presence on `/` and complete absence (document HTML, DOM, and network requests) on `/t/missing`, `/t/<randomSlug>`, `/t`, and `/t/missing/extra`, leaving existing Vercel analytics, referrer, and CSP assertions intact.
+- Added `lib/share/leetlytics-guard.ts` and wired an always-mounted share-navigation boundary in `components/layout/AppAnalytics.tsx` alongside single-definition constants (`LEETLYTICS_SCRIPT_ID`, `LEETLYTICS_SCRIPT_SRC`, `LEETLYTICS_WORKSPACE_KEY`) and `<Script id="leetlytics" src={LEETLYTICS_SCRIPT_SRC} strategy="afterInteractive" async data-workspace-key={LEETLYTICS_WORKSPACE_KEY} onLoad={handleLeetLyticsLoad} />`:
+  - Direct visits to `/t` and `/t/*` never emit, preload, or load LeetLytics (no reload loop because the guard only triggers when LeetLytics was injected or present in the document).
+  - Client-side navigations from a tracked page into `/t` or `/t/*` (via `history.pushState` / `history.replaceState`, browser Back/Forward `popstate`, plain same-origin `<a href="/t/...">` clicks, or `usePathname()` fallback) are intercepted before LeetLytics hooks can observe the share slug, remove LeetLytics script/preload nodes, scrub any share path from `window.location` via pre-LeetLytics `History.prototype.replaceState` before unload, and force a full document navigation so the share route loads cleanly without the script or workspace key.
+- Extended unit tests in `tests/unit/share.test.ts` (27 tests in file) and Chromium E2E tests in `tests/e2e/share.spec.ts` (13 tests in file), including an active SPA-tracker stub covering `pushState`, `replaceState`, `popstate`, and `pagehide` beacons across `pushState`+`popstate`, real Next.js client navigation + browser Back, bare `/t`, and unaffected non-share `/players` SPA navigation.
 
 Verified locally on `bm-leetlytics` (not pushed):
 - `bun run lint`: 0 errors (1 preexisting warning in `components/auth/AccountMenu.tsx`).
 - `bun run typecheck` and `bun run test:typecheck`: passed.
-- `bun test`: 233 passed, 0 failed across 18 unit test files.
-- `DATABASE_URL="" NEON_AUTH_BASE_URL="" NEON_AUTH_COOKIE_SECRET="" bun run build`: passed (14/14 static pages; `/t/[slug]*` remain dynamic; verified `.next/server/app/index.html` preloads LeetLytics and `.next/server/app/_not-found.html` plus production `next start` responses on `/t/missing`, `/t`, and `/t/missing/extra` contain zero LeetLytics URLs or workspace keys).
-- `DATABASE_URL="" bun run test --project=chromium --workers=2 --reporter=line`: 95 passed, 0 failed.
+- `bun test`: 241 passed, 0 failed across 18 unit test files.
+- `DATABASE_URL="" NEON_AUTH_BASE_URL="" NEON_AUTH_COOKIE_SECRET="" bun run build`: passed (14/14 static pages; `/t/[slug]*` remain dynamic; `.next/server/app/index.html` preloads LeetLytics and `.next/server/app/_not-found.html` has 0 LeetLytics references).
+- `DATABASE_URL="" bun run test --project=chromium --workers=2 --reporter=line`: 96 passed, 0 failed.

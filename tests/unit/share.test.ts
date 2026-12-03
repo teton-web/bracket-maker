@@ -6,6 +6,15 @@ import { renderShareImage } from '@/lib/share/og-image';
 import { loadSharedTournament } from '@/lib/share/server';
 import { SHARE_SLUG_BYTES, SHARE_SLUG_PATTERN, createShareSlug, isShareSlug, sharePath } from '@/lib/share/slug';
 import { analyticsRouteFor, filterAnalyticsEvent, isSharePath, shouldLoadAnalytics } from '@/lib/share/privacy';
+import {
+  createLeetLyticsShareGuard,
+  resolveSameOriginShareUrl,
+  type ShareGuardClickEvent,
+  type ShareGuardDocument,
+  type ShareGuardPopStateEvent,
+  type ShareGuardRemovableNode,
+  type ShareGuardWindow,
+} from '@/lib/share/leetlytics-guard';
 import { summarizeTournament } from '@/lib/share/summary';
 import { getTournamentWinner } from '@/lib/champion';
 import { createMemorySyncStore } from '@/lib/sync/memory-store';
@@ -332,6 +341,7 @@ describe('share routes', () => {
     const appAnalytics = readFileSync('components/layout/AppAnalytics.tsx', 'utf8');
     expect(appAnalytics).toContain("from 'next/script'");
     expect(appAnalytics).toContain('shouldLoadAnalytics');
+    expect(appAnalytics).toContain('createLeetLyticsShareGuard');
     expect(appAnalytics).toContain('https://leetlytics.com/js/leetlytics.js');
     expect(appAnalytics).toContain('wk_admin_N150Fa3u0Lvpd_d-5OI-U-yjUNQ4UbZ_');
     expect(appAnalytics).toContain('data-workspace-key');
@@ -344,5 +354,364 @@ describe('share routes', () => {
 
     const accountMenu = readFileSync('components/auth/AccountMenu.tsx', 'utf8');
     expect(accountMenu).toContain('isSharePath');
+  });
+});
+
+function createGuardHarness(initialHref = 'https://www.bracket-magic.com/') {
+  let currentUrl = new URL(initialHref);
+  const assignCalls: string[] = [];
+  const replaceCalls: string[] = [];
+  const nativeReplaceCalls: Array<string | URL | null | undefined> = [];
+  const underlyingPushCalls: Array<string | URL | null | undefined> = [];
+  const underlyingReplaceCalls: Array<string | URL | null | undefined> = [];
+  const popstateListeners: Array<{ fn: (event: ShareGuardPopStateEvent) => void; capture: boolean }> = [];
+  const clickListeners: Array<{ fn: (event: ShareGuardClickEvent) => void; capture: boolean }> = [];
+
+  const nodes = new Set<ShareGuardRemovableNode>();
+  const addDomNode = () => {
+    const node: ShareGuardRemovableNode = {
+      remove() {
+        nodes.delete(node);
+      },
+    };
+    nodes.add(node);
+    return node;
+  };
+
+  const nativeReplaceState = (_data: unknown, _unused: string, url?: string | URL | null) => {
+    nativeReplaceCalls.push(url);
+    if (url != null && url !== '') {
+      currentUrl = new URL(String(url), currentUrl.href);
+    }
+  };
+
+  const win: ShareGuardWindow = {
+    location: {
+      get href() {
+        return currentUrl.href;
+      },
+      get origin() {
+        return currentUrl.origin;
+      },
+      get pathname() {
+        return currentUrl.pathname;
+      },
+      assign(url: string) {
+        assignCalls.push(url);
+      },
+      replace(url: string) {
+        replaceCalls.push(url);
+      },
+    },
+    history: {
+      pushState(_data: unknown, _unused: string, url?: string | URL | null) {
+        underlyingPushCalls.push(url);
+        if (url != null && url !== '') {
+          currentUrl = new URL(String(url), currentUrl.href);
+        }
+      },
+      replaceState(_data: unknown, _unused: string, url?: string | URL | null) {
+        underlyingReplaceCalls.push(url);
+        if (url != null && url !== '') {
+          currentUrl = new URL(String(url), currentUrl.href);
+        }
+      },
+    },
+    addEventListener(_type, listener, options) {
+      const capture = typeof options === 'boolean' ? options : Boolean(options?.capture);
+      popstateListeners.push({ fn: listener, capture });
+    },
+    removeEventListener(_type, listener, options) {
+      const capture = typeof options === 'boolean' ? options : Boolean(options?.capture);
+      const index = popstateListeners.findIndex((entry) => entry.fn === listener && entry.capture === capture);
+      if (index !== -1) popstateListeners.splice(index, 1);
+    },
+  };
+
+  const doc: ShareGuardDocument = {
+    querySelectorAll() {
+      return Array.from(nodes);
+    },
+    addEventListener(_type, listener, options) {
+      const capture = typeof options === 'boolean' ? options : Boolean(options?.capture);
+      clickListeners.push({ fn: listener, capture });
+    },
+    removeEventListener(_type, listener, options) {
+      const capture = typeof options === 'boolean' ? options : Boolean(options?.capture);
+      const index = clickListeners.findIndex((entry) => entry.fn === listener && entry.capture === capture);
+      if (index !== -1) clickListeners.splice(index, 1);
+    },
+  };
+
+  const dispatchPopState = () => {
+    let stopped = false;
+    const event: ShareGuardPopStateEvent = {
+      stopImmediatePropagation() {
+        stopped = true;
+      },
+    };
+    const ordered = [
+      ...popstateListeners.filter((entry) => entry.capture),
+      ...popstateListeners.filter((entry) => !entry.capture),
+    ];
+    for (const entry of ordered) {
+      entry.fn(event);
+      if (stopped) break;
+    }
+    return { stopped };
+  };
+
+  const dispatchClick = (href: string, overrides: Partial<ShareGuardClickEvent & { targetAttr: string; download: boolean }> = {}) => {
+    let prevented = false;
+    let stopped = false;
+    const anchor = {
+      href,
+      target: overrides.targetAttr ?? '',
+      hasAttribute: (name: string) => name === 'download' && Boolean(overrides.download),
+    };
+    const event: ShareGuardClickEvent = {
+      defaultPrevented: overrides.defaultPrevented ?? false,
+      button: overrides.button ?? 0,
+      metaKey: overrides.metaKey ?? false,
+      ctrlKey: overrides.ctrlKey ?? false,
+      shiftKey: overrides.shiftKey ?? false,
+      altKey: overrides.altKey ?? false,
+      target: { closest: (sel: string) => (sel === 'a[href]' ? anchor : null) },
+      preventDefault() {
+        prevented = true;
+      },
+      stopImmediatePropagation() {
+        stopped = true;
+      },
+    };
+    for (const entry of [...clickListeners]) {
+      entry.fn(event);
+      if (stopped) break;
+    }
+    return { prevented, stopped };
+  };
+
+  const setHref = (href: string) => {
+    currentUrl = new URL(href, currentUrl.href);
+  };
+
+  return {
+    win,
+    doc,
+    nodes,
+    addDomNode,
+    nativeReplaceState,
+    assignCalls,
+    replaceCalls,
+    nativeReplaceCalls,
+    underlyingPushCalls,
+    underlyingReplaceCalls,
+    dispatchPopState,
+    dispatchClick,
+    setHref,
+    popstateListeners,
+    clickListeners,
+  };
+}
+
+describe('LeetLytics share-route navigation guard', () => {
+  const scriptSrc = 'https://leetlytics.com/js/leetlytics.js';
+
+  test('resolveSameOriginShareUrl matches same-origin share paths and ignores everything else', () => {
+    const loc = { href: 'https://www.bracket-magic.com/', origin: 'https://www.bracket-magic.com' };
+    expect(resolveSameOriginShareUrl('/t', loc)).toBe('https://www.bracket-magic.com/t');
+    expect(resolveSameOriginShareUrl('/t/SynthSlug01234567890AB?x=1#top', loc)).toBe(
+      'https://www.bracket-magic.com/t/SynthSlug01234567890AB?x=1#top'
+    );
+    expect(resolveSameOriginShareUrl('/%74/abc', loc)).toBe('https://www.bracket-magic.com/%74/abc');
+    expect(resolveSameOriginShareUrl('/T/abc', loc)).toBe('https://www.bracket-magic.com/T/abc');
+    expect(resolveSameOriginShareUrl('t/abc', loc)).toBe('https://www.bracket-magic.com/t/abc');
+    expect(resolveSameOriginShareUrl(new URL('https://www.bracket-magic.com/t/abc'), loc)).toBe(
+      'https://www.bracket-magic.com/t/abc'
+    );
+
+    expect(resolveSameOriginShareUrl('/players', loc)).toBeNull();
+    expect(resolveSameOriginShareUrl('/team', loc)).toBeNull();
+    expect(resolveSameOriginShareUrl('https://evil.example/t/abc', loc)).toBeNull();
+    expect(resolveSameOriginShareUrl('', loc)).toBeNull();
+    expect(resolveSameOriginShareUrl(null, loc)).toBeNull();
+    expect(resolveSameOriginShareUrl(undefined, loc)).toBeNull();
+  });
+
+  test('does not reload on direct share visits where LeetLytics was never injected', () => {
+    const h = createGuardHarness('https://www.bracket-magic.com/t/SynthSlug01234567890AB');
+    const guard = createLeetLyticsShareGuard({
+      win: h.win,
+      doc: h.doc,
+      scriptId: 'leetlytics',
+      scriptSrc,
+      nativeReplaceState: h.nativeReplaceState,
+    });
+    guard.ensureHistoryGuard();
+
+    expect(guard.isActive()).toBe(false);
+    expect(guard.enforceForPathname('/t/SynthSlug01234567890AB')).toBe(false);
+    h.win.history.replaceState(null, '', '/t/SynthSlug01234567890AB');
+    h.dispatchPopState();
+    h.dispatchClick('/t/another');
+
+    expect(h.assignCalls).toEqual([]);
+    expect(h.replaceCalls).toEqual([]);
+    expect(h.underlyingReplaceCalls).toEqual(['/t/SynthSlug01234567890AB']);
+    guard.dispose();
+  });
+
+  test('intercepts pushState before tracker wrappers see a share slug and preserves non-share navigations', () => {
+    const h = createGuardHarness('https://www.bracket-magic.com/');
+    const guard = createLeetLyticsShareGuard({
+      win: h.win,
+      doc: h.doc,
+      scriptId: 'leetlytics',
+      scriptSrc,
+      nativeReplaceState: h.nativeReplaceState,
+    });
+    guard.ensureHistoryGuard();
+    guard.markInjected();
+    h.addDomNode();
+
+    const trackerSeen: string[] = [];
+    const beforeTrackerPush = h.win.history.pushState;
+    h.win.history.pushState = function trackerPush(data, unused, url) {
+      const res = beforeTrackerPush.call(this, data, unused, url);
+      trackerSeen.push(h.win.location.pathname);
+      return res;
+    };
+    // Re-wrap after script onLoad so our guard sits outside the tracker hook.
+    guard.ensureHistoryGuard();
+
+    // Non-share navigation passes through to Next.js and tracker normally.
+    h.win.history.pushState(null, '', '/players');
+    expect(trackerSeen).toEqual(['/players']);
+    expect(h.assignCalls).toEqual([]);
+
+    // Share navigation is stopped before tracker runs, removes nodes, and forces full load.
+    h.win.history.pushState(null, '', '/t/SecretSlug123456789012');
+    expect(trackerSeen).toEqual(['/players']);
+    expect(h.nodes.size).toBe(0);
+    expect(h.win.location.pathname).toBe('/players');
+    expect(h.assignCalls).toEqual(['https://www.bracket-magic.com/t/SecretSlug123456789012']);
+
+    // Follow-up synthetic popstate while unloading is suppressed.
+    const pop = h.dispatchPopState();
+    expect(pop.stopped).toBe(true);
+    guard.dispose();
+  });
+
+  test('intercepts replaceState for bare /t and forces location.replace', () => {
+    const h = createGuardHarness('https://www.bracket-magic.com/');
+    const guard = createLeetLyticsShareGuard({
+      win: h.win,
+      doc: h.doc,
+      scriptId: 'leetlytics',
+      scriptSrc,
+      nativeReplaceState: h.nativeReplaceState,
+    });
+    guard.ensureHistoryGuard();
+    guard.markInjected();
+    h.addDomNode();
+
+    h.win.history.replaceState(null, '', '/t');
+    expect(h.nodes.size).toBe(0);
+    expect(h.replaceCalls).toEqual(['https://www.bracket-magic.com/t']);
+    expect(h.underlyingReplaceCalls).toEqual([]);
+    guard.dispose();
+  });
+
+  test('intercepts popstate before tracker listeners, scrubs share URL before unload, and reloads', () => {
+    const h = createGuardHarness('https://www.bracket-magic.com/');
+    const guard = createLeetLyticsShareGuard({
+      win: h.win,
+      doc: h.doc,
+      scriptId: 'leetlytics',
+      scriptSrc,
+      nativeReplaceState: h.nativeReplaceState,
+    });
+    guard.markInjected();
+    h.addDomNode();
+
+    const trackerPopStates: string[] = [];
+    h.win.addEventListener('popstate', () => {
+      trackerPopStates.push(h.win.location.pathname);
+    });
+
+    h.setHref('https://www.bracket-magic.com/t/BackSlug01234567890123#bracket');
+    const result = h.dispatchPopState();
+
+    expect(result.stopped).toBe(true);
+    expect(trackerPopStates).toEqual([]);
+    expect(h.nodes.size).toBe(0);
+    expect(h.nativeReplaceCalls).toEqual(['/']);
+    expect(h.win.location.pathname).toBe('/');
+    expect(h.replaceCalls).toEqual(['https://www.bracket-magic.com/t/BackSlug01234567890123#bracket']);
+    guard.dispose();
+  });
+
+  test('intercepts plain share-link clicks and leaves modified, new-tab, and non-share clicks alone', () => {
+    const h = createGuardHarness('https://www.bracket-magic.com/');
+    const guard = createLeetLyticsShareGuard({
+      win: h.win,
+      doc: h.doc,
+      scriptId: 'leetlytics',
+      scriptSrc,
+      nativeReplaceState: h.nativeReplaceState,
+    });
+    guard.markInjected();
+    h.addDomNode();
+
+    expect(h.dispatchClick('/players')).toEqual({ prevented: false, stopped: false });
+    expect(h.dispatchClick('/t/slug1', { metaKey: true })).toEqual({ prevented: false, stopped: false });
+    expect(h.dispatchClick('/t/slug1', { targetAttr: '_blank' })).toEqual({ prevented: false, stopped: false });
+    expect(h.dispatchClick('/t/slug1', { download: true })).toEqual({ prevented: false, stopped: false });
+    expect(h.assignCalls).toEqual([]);
+
+    expect(h.dispatchClick('/t/slug1')).toEqual({ prevented: true, stopped: true });
+    expect(h.nodes.size).toBe(0);
+    expect(h.assignCalls).toEqual(['https://www.bracket-magic.com/t/slug1']);
+    guard.dispose();
+  });
+
+  test('enforceForPathname reloads once when share pathname is reached with active LeetLytics', () => {
+    const h = createGuardHarness('https://www.bracket-magic.com/t/FallbackSlug0123456789');
+    const guard = createLeetLyticsShareGuard({
+      win: h.win,
+      doc: h.doc,
+      scriptId: 'leetlytics',
+      scriptSrc,
+      nativeReplaceState: h.nativeReplaceState,
+    });
+    h.addDomNode();
+
+    expect(guard.enforceForPathname('/t/FallbackSlug0123456789')).toBe(true);
+    expect(guard.enforceForPathname('/t/FallbackSlug0123456789')).toBe(false);
+    expect(guard.isActive()).toBe(true);
+    expect(h.nodes.size).toBe(0);
+    expect(h.nativeReplaceCalls).toEqual(['/']);
+    expect(h.replaceCalls).toEqual(['https://www.bracket-magic.com/t/FallbackSlug0123456789']);
+    guard.dispose();
+    expect(h.popstateListeners).toHaveLength(0);
+    expect(h.clickListeners).toHaveLength(0);
+  });
+
+  test('enforceForPathname catches a share window.location even while usePathname still reports /', () => {
+    const h = createGuardHarness('https://www.bracket-magic.com/t/PreHydrationSlug012345');
+    const guard = createLeetLyticsShareGuard({
+      win: h.win,
+      doc: h.doc,
+      scriptId: 'leetlytics',
+      scriptSrc,
+      nativeReplaceState: h.nativeReplaceState,
+    });
+    h.addDomNode();
+
+    expect(guard.enforceForPathname('/')).toBe(true);
+    expect(h.nodes.size).toBe(0);
+    expect(h.nativeReplaceCalls).toEqual(['/']);
+    expect(h.replaceCalls).toEqual(['https://www.bracket-magic.com/t/PreHydrationSlug012345']);
+    guard.dispose();
   });
 });
