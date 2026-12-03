@@ -36,3 +36,4 @@ Verified locally on `bm-leetlytics` (not pushed):
 ## Ship progress (America/Boise)
 
 - 2026-12-03 14:50: Committed `fa87931` ("Release the LeetLytics share guard if navigation is cancelled") on `bm-leetlytics`. Local checks: lint 0 errors, typecheck and test:typecheck passed, bun test 245/245, production build passed, Chromium e2e `--workers=2` 98/98 (share.spec.ts 15/15; recovery/bfcache tests also 3/3 repeats). Review loop stopped after this round: further Codex P2/P3 comments will be logged here rather than fixed before merge.
+- 2026-12-03 14:53: Merged [PR #11](https://github.com/teton-web/bracket-maker/pull/11) into `dev` as `e73b854`. CI on `e1aa903` was green (lint/typecheck/unit/build 46s; Vercel preview Ready). Codex review of `e1aa903` completed with no new findings. Prior P2 comments (share-route script unload, bfcache latch, cancelled-navigation latch) were already addressed on the branch; leftover threaded comments are historical.
