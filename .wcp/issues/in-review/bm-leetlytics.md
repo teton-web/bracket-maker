@@ -32,3 +32,7 @@ Verified locally on `bm-leetlytics` (not pushed):
 - `bun test`: 245 passed, 0 failed across 18 unit test files.
 - `DATABASE_URL="" NEON_AUTH_BASE_URL="" NEON_AUTH_COOKIE_SECRET="" bun run build`: passed (14/14 static pages; `/t/[slug]*` remain dynamic; `.next/server/app/index.html` preloads LeetLytics and `.next/server/app/_not-found.html` has 0 LeetLytics references).
 - `DATABASE_URL="" bun run test --project=chromium --workers=2 --reporter=line`: 98 passed, 0 failed (including 15/15 in `tests/e2e/share.spec.ts` and 6/6 across 3x repeats of the recovery and bfcache restore tests).
+
+## Ship progress (America/Boise)
+
+- 2026-12-03 14:50: Committed `fa87931` ("Release the LeetLytics share guard if navigation is cancelled") on `bm-leetlytics`. Local checks: lint 0 errors, typecheck and test:typecheck passed, bun test 245/245, production build passed, Chromium e2e `--workers=2` 98/98 (share.spec.ts 15/15; recovery/bfcache tests also 3/3 repeats). Review loop stopped after this round: further Codex P2/P3 comments will be logged here rather than fixed before merge.
