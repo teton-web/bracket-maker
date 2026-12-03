@@ -6,10 +6,24 @@ import { usePathname } from 'next/navigation';
 import { authClient } from '@/lib/auth/client';
 import { asAuthError, authErrorMessage } from '@/lib/auth/messages';
 import { sessionUser } from '@/lib/auth/session-user';
+import { isSharePath } from '@/lib/share/privacy';
 import { cn } from '@/lib/utils';
 
-export function AccountMenu({ layout = 'bar' }: { layout?: 'bar' | 'menu' }) {
-  const pathname = usePathname();
+function SignInLink({ layout }: { layout: 'bar' | 'menu' }) {
+  return (
+    <Link
+      href="/auth/sign-in"
+      className={cn(
+        'heading rounded-lg px-4 py-2 text-sm uppercase tracking-wide text-[var(--text-secondary)] transition-colors hover:bg-white/5 hover:text-[var(--neon-cyan)]',
+        layout === 'menu' && 'flex w-full'
+      )}
+    >
+      Sign in
+    </Link>
+  );
+}
+
+function SessionAccountMenu({ layout, pathname }: { layout: 'bar' | 'menu'; pathname: string | null }) {
   const { data, isPending, refetch } = authClient.useSession();
   const user = sessionUser(data);
   const [signingOut, setSigningOut] = useState(false);
@@ -21,6 +35,7 @@ export function AccountMenu({ layout = 'bar' }: { layout?: 'bar' | 'menu' }) {
       skipFirstPath.current = false;
       return;
     }
+    if (isSharePath(pathname)) return;
     void refetch();
   }, [pathname, refetch]);
 
@@ -50,17 +65,7 @@ export function AccountMenu({ layout = 'bar' }: { layout?: 'bar' | 'menu' }) {
   }
 
   if (!user) {
-    return (
-      <Link
-        href="/auth/sign-in"
-        className={cn(
-          'heading rounded-lg px-4 py-2 text-sm uppercase tracking-wide text-[var(--text-secondary)] transition-colors hover:bg-white/5 hover:text-[var(--neon-cyan)]',
-          layout === 'menu' && 'flex w-full'
-        )}
-      >
-        Sign in
-      </Link>
-    );
+    return <SignInLink layout={layout} />;
   }
 
   return (
@@ -87,4 +92,13 @@ export function AccountMenu({ layout = 'bar' }: { layout?: 'bar' | 'menu' }) {
       ) : null}
     </div>
   );
+}
+
+export function AccountMenu({ layout = 'bar' }: { layout?: 'bar' | 'menu' }) {
+  const pathname = usePathname();
+  // Read-only share pages do not need an account session check.
+  if (isSharePath(pathname)) {
+    return <SignInLink layout={layout} />;
+  }
+  return <SessionAccountMenu layout={layout} pathname={pathname} />;
 }
