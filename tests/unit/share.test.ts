@@ -5,7 +5,7 @@ import { createMemoryShareStore } from '@/lib/share/memory-store';
 import { renderShareImage } from '@/lib/share/og-image';
 import { loadSharedTournament } from '@/lib/share/server';
 import { SHARE_SLUG_BYTES, SHARE_SLUG_PATTERN, createShareSlug, isShareSlug, sharePath } from '@/lib/share/slug';
-import { analyticsRouteFor, filterAnalyticsEvent, isSharePath } from '@/lib/share/privacy';
+import { analyticsRouteFor, filterAnalyticsEvent, isSharePath, shouldLoadAnalytics } from '@/lib/share/privacy';
 import { summarizeTournament } from '@/lib/share/summary';
 import { getTournamentWinner } from '@/lib/champion';
 import { createMemorySyncStore } from '@/lib/sync/memory-store';
@@ -304,10 +304,37 @@ describe('share routes', () => {
     expect(analyticsRouteFor('/', {})).toEqual({ route: '/', path: '/' });
   });
 
+  test('shouldLoadAnalytics allows app routes and fails closed on share and not-found paths', () => {
+    const slug = 'SynthSlug01234567890AB';
+    expect(shouldLoadAnalytics('/')).toBe(true);
+    expect(shouldLoadAnalytics('/tournament/abc')).toBe(true);
+    expect(shouldLoadAnalytics('/players')).toBe(true);
+    expect(shouldLoadAnalytics('/team')).toBe(true);
+
+    expect(shouldLoadAnalytics('/t')).toBe(false);
+    expect(shouldLoadAnalytics('/t/missing')).toBe(false);
+    expect(shouldLoadAnalytics(`/t/${slug}`)).toBe(false);
+    expect(shouldLoadAnalytics(`/t/${slug}/opengraph-image`)).toBe(false);
+    expect(shouldLoadAnalytics(`/%74/${slug}`)).toBe(false);
+    expect(shouldLoadAnalytics('/_not-found')).toBe(false);
+    expect(shouldLoadAnalytics('')).toBe(false);
+    expect(shouldLoadAnalytics(null)).toBe(false);
+    expect(shouldLoadAnalytics(undefined)).toBe(false);
+  });
+
   test('root layout, share layout, sync provider, and account menu omit share-route analytics and session checks', () => {
     const rootLayout = readFileSync('app/layout.tsx', 'utf8');
     expect(rootLayout).toContain('<AppAnalytics />');
     expect(rootLayout).not.toContain('@vercel/analytics/react');
+    expect(rootLayout).not.toContain('leetlytics.com');
+    expect(rootLayout).not.toContain('wk_admin_');
+
+    const appAnalytics = readFileSync('components/layout/AppAnalytics.tsx', 'utf8');
+    expect(appAnalytics).toContain("from 'next/script'");
+    expect(appAnalytics).toContain('shouldLoadAnalytics');
+    expect(appAnalytics).toContain('https://leetlytics.com/js/leetlytics.js');
+    expect(appAnalytics).toContain('wk_admin_N150Fa3u0Lvpd_d-5OI-U-yjUNQ4UbZ_');
+    expect(appAnalytics).toContain('data-workspace-key');
 
     const shareLayout = readFileSync('app/t/layout.tsx', 'utf8');
     expect(shareLayout).toContain("referrer: 'no-referrer'");

@@ -89,6 +89,44 @@ test.describe('Public share pages', () => {
     expect(authReferers.some((r) => r.includes(slug))).toBe(false);
   });
 
+  test('loads LeetLytics on / and omits it on /t/* share routes', async ({ page, request }) => {
+    const leetlyticsSrc = 'https://leetlytics.com/js/leetlytics.js';
+    const workspaceKey = 'wk_admin_N150Fa3u0Lvpd_d-5OI-U-yjUNQ4UbZ_';
+    const leetlyticsRequests: string[] = [];
+
+    // Stub third-party script requests so the test stays deterministic and never hits live analytics.
+    await page.route('https://leetlytics.com/**', async (route) => {
+      leetlyticsRequests.push(route.request().url());
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/javascript',
+        body: '',
+      });
+    });
+
+    for (const shareUrl of ['/t/missing', `/t/${randomSlug()}`, '/t', '/t/missing/extra']) {
+      const doc = await request.get(shareUrl);
+      const html = await doc.text();
+      expect(html).not.toContain(workspaceKey);
+      expect(html).not.toContain('leetlytics.com/js/leetlytics.js');
+
+      const response = await page.goto(shareUrl);
+      expect(response?.status()).toBe(404);
+      await page.waitForLoadState('networkidle');
+      await page.waitForTimeout(300);
+      await expect(page.locator(`script[src="${leetlyticsSrc}"]`)).toHaveCount(0);
+      await expect(page.locator(`script[data-workspace-key="${workspaceKey}"]`)).toHaveCount(0);
+      expect(leetlyticsRequests).toEqual([]);
+    }
+
+    await page.goto('/');
+    const script = page.locator(`script[src="${leetlyticsSrc}"]`);
+    await expect(script).toHaveCount(1);
+    await expect(script).toHaveAttribute('data-workspace-key', workspaceKey);
+    expect(await script.evaluate((el: HTMLScriptElement) => el.async)).toBe(true);
+    await expect.poll(() => leetlyticsRequests).toContain(leetlyticsSrc);
+  });
+
   test('image optimizer rejects share preview paths and accepts allowlisted static assets', async ({ request }) => {
     const slug = randomSlug();
     const ogRes = await request.get(`/_next/image?url=${encodeURIComponent(`/t/${slug}/opengraph-image`)}&w=1200&q=75`);

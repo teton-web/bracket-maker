@@ -13,6 +13,16 @@ export function isSharePath(pathname: string | null | undefined): boolean {
   }
 }
 
+/**
+ * Whether third-party analytics scripts may load for the given pathname.
+ * Fails closed for missing pathnames, share routes (`/t` and `/t/*`), and the
+ * prerendered `/_not-found` template (which can also serve unmatched `/t/*` URLs).
+ */
+export function shouldLoadAnalytics(pathname: string | null | undefined): boolean {
+  if (!pathname || pathname === '/_not-found') return false;
+  return !isSharePath(pathname);
+}
+
 /** Extract the pathname from a full URL or relative path for analytics filtering. */
 function pathnameFromUrl(url: string): string | null {
   if (!url) return null;
