@@ -39,6 +39,75 @@ test.describe('Public share pages', () => {
     await page.goto(`/t/${randomSlug()}`);
     expect(new URL(page.url()).pathname).toMatch(/^\/t\//);
   });
+
+  test('direct visit and client-side navigation omit the slug from analytics and auth headers', async ({ page }) => {
+    const slug = 'SynthSlug01234567890AB';
+    const authReferers: string[] = [];
+    const analyticsUrls: string[] = [];
+    page.on('request', (req) => {
+      const url = req.url();
+      const pathname = new URL(url).pathname;
+      if (pathname.startsWith('/api/auth/')) {
+        const referer = req.headers()['referer'] ?? '';
+        authReferers.push(referer);
+      }
+      if (url.includes('/_vercel/insights') || url.includes('vercel-scripts.com')) {
+        analyticsUrls.push(url);
+      }
+    });
+
+    // Direct visit to /t/<slug>
+    const direct = await page.goto(`/t/${slug}`);
+    expect(direct?.headers()['referrer-policy']).toBe('no-referrer');
+    expect(direct?.headers()['cache-control']).toBe('no-store');
+    expect(direct?.headers()['content-security-policy']).toBe("frame-ancestors 'none'");
+    expect(direct?.headers()['x-frame-options']).toBe('DENY');
+
+    const directVaq = await page.evaluate(() => (window as unknown as { vaq?: unknown[] }).vaq ?? null);
+    expect(directVaq).toBeNull();
+
+    // Even a same-origin session fetch from /t/<slug> carries no slug in Referer
+    await page.evaluate(() => fetch('/api/auth/get-session').catch(() => undefined));
+    expect(authReferers.some((r) => r.includes(slug))).toBe(false);
+    expect(analyticsUrls.some((u) => u.includes(slug))).toBe(false);
+
+    // Client-side navigation from / onto /t/<slug>
+    authReferers.length = 0;
+    const home = await page.goto('/');
+    expect(home?.headers()['referrer-policy']).toBe('strict-origin');
+    expect(home?.headers()['content-security-policy']).toBe("frame-ancestors 'none'");
+    expect(home?.headers()['x-frame-options']).toBe('DENY');
+
+    await page.evaluate((target) => {
+      window.history.pushState(null, '', target);
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    }, `/t/${slug}`);
+    await page.evaluate(() => fetch('/api/auth/get-session').catch(() => undefined));
+
+    const navVaq = await page.evaluate(() => JSON.stringify((window as unknown as { vaq?: unknown[] }).vaq ?? []));
+    expect(navVaq).not.toContain(slug);
+    expect(authReferers.some((r) => r.includes(slug))).toBe(false);
+  });
+
+  test('image optimizer rejects share preview paths and accepts allowlisted static assets', async ({ request }) => {
+    const slug = randomSlug();
+    const ogRes = await request.get(`/_next/image?url=${encodeURIComponent(`/t/${slug}/opengraph-image`)}&w=1200&q=75`);
+    expect(ogRes.status()).toBe(400);
+
+    const twitterRes = await request.get(`/_next/image?url=${encodeURIComponent(`/t/${slug}/twitter-image`)}&w=1200&q=75`);
+    expect(twitterRes.status()).toBe(400);
+
+    const logoRes = await request.get(`/_next/image?url=${encodeURIComponent('/bracket-magic-banner-white.png')}&w=828&q=75`);
+    expect(logoRes.status()).toBe(200);
+  });
+
+  test('framing restriction headers apply on editing and account routes', async ({ request }) => {
+    for (const path of ['/', '/tournament/new', '/players', '/account']) {
+      const res = await request.get(path, { maxRedirects: 0 });
+      expect(res.headers()['content-security-policy']).toBe("frame-ancestors 'none'");
+      expect(res.headers()['x-frame-options']).toBe('DENY');
+    }
+  });
 });
 
 test.describe('Share API without a session', () => {
