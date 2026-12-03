@@ -432,4 +432,120 @@ describe('legacy storage migration on first sign-in after upgrade', () => {
       root.unmount();
     });
   });
+
+  test('deleting a legacy-migrated tournament does not make the old guest copy visible again while preserving distinct guest edits', async () => {
+    const env = installBrowserEnv();
+    activeCleanup = env.cleanup;
+
+    const syncedCopy = tournamentData('t1', 'Legacy Synced Cup');
+    const cloudOther = tournamentData('t2', 'Cloud Version');
+    const guestEditedOther = tournamentData('t2', 'Distinct Guest Edit');
+    const guestOnly = tournamentData('g1', 'Guest Only Cup');
+
+    const store = createMemorySyncStore();
+    const row1 = await store.insert('tournaments', 'alice', {
+      id: 't1',
+      name: 'Legacy Synced Cup',
+      data: syncedCopy,
+    });
+    const row2 = await store.insert('tournaments', 'alice', {
+      id: 't2',
+      name: 'Cloud Version',
+      data: cloudOther,
+    });
+
+    const meta = emptySyncMeta();
+    meta.importChoice = 'declined';
+    meta.collections.tournaments.tracked.t1 = {
+      version: row1.version,
+      createdAt: row1.createdAt,
+      hash: hashRecord(syncedCopy),
+    };
+    meta.collections.tournaments.tracked.t2 = {
+      version: row2.version,
+      createdAt: row2.createdAt,
+      hash: hashRecord(cloudOther),
+    };
+    env.storage.setItem(syncMetaKey('alice'), JSON.stringify(meta));
+    env.storage.setItem(STORAGE_KEY, JSON.stringify([syncedCopy, guestEditedOther, guestOnly]));
+
+    const session = createSessionController({ data: null, isPending: false });
+    let observedTournaments: Tournament[] = [];
+    let deleteTournamentFn: ((id: string) => void) | null = null;
+    let triggerSync: (() => void) | null = null;
+
+    function Observer() {
+      const ctx = useTournament();
+      const { syncNow } = useSync();
+      observedTournaments = ctx.tournaments;
+      deleteTournamentFn = ctx.deleteTournament;
+      triggerSync = syncNow;
+      return null;
+    }
+
+    const root = createRoot(env.container);
+    await act(async () => {
+      root.render(
+        createElement(
+          TournamentProvider,
+          { useSession: session.useSession },
+          createElement(
+            SyncProvider,
+            {
+              useSession: session.useSession,
+              createApi: (userId: string) =>
+                inProcessApi({ getUserId: async () => userId, getStore: () => store }, userId),
+            },
+            createElement(Observer)
+          )
+        )
+      );
+    });
+
+    // Sign in: t1 migrates and is removed from guest storage; distinct guest-edited t2 and g1 remain in guest storage
+    await act(async () => {
+      session.setSession({ data: { user: { id: 'alice' } }, isPending: false });
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    });
+
+    expect(observedTournaments.map((t) => ({ id: t.id, name: t.name })).sort((a, b) => a.id.localeCompare(b.id))).toEqual([
+      { id: 'g1', name: 'Guest Only Cup' },
+      { id: 't1', name: 'Legacy Synced Cup' },
+      { id: 't2', name: 'Cloud Version' },
+    ]);
+
+    // Delete t1 while signed in and sync the delete to the server
+    await act(async () => {
+      deleteTournamentFn?.('t1');
+    });
+    await act(async () => {
+      triggerSync?.();
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    });
+
+    expect(await store.get('tournaments', 'alice', 't1')).toBeNull();
+    expect(loadSyncMeta(env.storage, 'alice').collections.tournaments.tracked.t1).toBeUndefined();
+    expect(observedTournaments.map((t) => t.id).sort()).toEqual(['g1', 't2']);
+
+    // Signing out leaves the distinct guest-edited t2 and g1 visible, but never resurrects deleted t1
+    await act(async () => {
+      session.setSession({ data: null, isPending: false });
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+
+    expect(observedTournaments.map((t) => ({ id: t.id, name: t.name })).sort((a, b) => a.id.localeCompare(b.id))).toEqual([
+      { id: 'g1', name: 'Guest Only Cup' },
+      { id: 't2', name: 'Distinct Guest Edit' },
+    ]);
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
 });

@@ -85,6 +85,32 @@ describe('player-list CSV export and import', () => {
       'Line 1\nLine 2',
     ]);
   });
+
+  test('parseCSV preserves unquoted commas from legacy one-name-per-line exports alongside quoted rows', () => {
+    expect(parseCSV('name\nSmith, Jr.\nAlice')).toEqual(['Smith, Jr.', 'Alice']);
+    expect(parseCSV('name\r\nSmith, Jr.\r\nDoe, Jane, III\r\nAlice\r\n')).toEqual([
+      'Smith, Jr.',
+      'Doe, Jane, III',
+      'Alice',
+    ]);
+    expect(parseCSV('Smith, Jr.\nAlice')).toEqual(['Smith, Jr.', 'Alice']);
+    expect(
+      parseCSV('\uFEFFname\n"Smith, Jr."\nDoe, Jr.\n"Bob ""Ace"" Jones"\n"Line 1\nLine 2"\nAlice\n')
+    ).toEqual(['Smith, Jr.', 'Doe, Jr.', 'Bob "Ace" Jones', 'Line 1\nLine 2', 'Alice']);
+
+    const roundTripList: PlayerList = {
+      id: 'l-rt',
+      name: 'Round Trip',
+      players: [{ name: 'Smith, Jr.' }, { name: 'Bob "Ace" Jones' }, { name: 'Alice' }],
+      createdAt: new Date('2026-11-01T00:00:00Z'),
+      updatedAt: new Date('2026-11-01T00:00:00Z'),
+    };
+    expect(parseCSV(exportPlayerListToCSV(roundTripList))).toEqual([
+      'Smith, Jr.',
+      'Bob "Ace" Jones',
+      'Alice',
+    ]);
+  });
 });
 
 describe('tournament CSV export', () => {

@@ -762,4 +762,142 @@ describe('guest edits and pending record ownership', () => {
     expect(settled.collections.tournaments.changes).toEqual({});
     expect(settled.collections['player-lists'].changes).toEqual({});
   });
+
+  test('reverting a synced record back to its tracked content while an upload is in flight keeps the revert', async () => {
+    const store = createMemorySyncStore(() => new Date(clock.now));
+    const b = scopedBrowser();
+    const alice = b.tab(store, 'alice');
+
+    const versionA = tournamentData('t1', 'Version A');
+    const versionB = tournamentData('t1', 'Version B');
+    const other = tournamentData('t2', 'Other Tournament');
+
+    // Sync initial version A so it is tracked
+    b.account('alice').tournaments.set('t1', versionA);
+    recordLocalChange(alice, 'tournaments');
+    expect(await runSyncPass(alice)).toBe('synced');
+    expect(nameOf((await store.get('tournaments', 'alice', 't1'))?.data)).toBe('Version A');
+
+    // Edit 1: change A -> B
+    clock.now += 1000;
+    b.account('alice').tournaments.set('t1', versionB);
+    recordLocalChange(alice, 'tournaments');
+
+    // Pause the upload of B while it is in flight
+    let releaseUpload!: () => void;
+    let uploadStarted!: () => void;
+    const waitUploadStarted = new Promise<void>((resolve) => {
+      uploadStarted = resolve;
+    });
+    const waitReleaseUpload = new Promise<void>((resolve) => {
+      releaseUpload = resolve;
+    });
+
+    const pausedTab: SyncSessionDeps = {
+      ...alice,
+      api: {
+        ...alice.api,
+        put: async (collection, id, data, base, editedAt) => {
+          const result = await alice.api.put(collection, id, data, base, editedAt);
+          if (collection === 'tournaments' && id === 't1') {
+            uploadStarted();
+            await waitReleaseUpload;
+          }
+          return result;
+        },
+      },
+    };
+
+    const firstPass = runSyncPass(pausedTab);
+    await waitUploadStarted;
+
+    // Edit 2 while B's upload is paused in flight: restore A, then note an unrelated edit
+    clock.now += 1000;
+    const revertTime = clock.now;
+    b.account('alice').tournaments.set('t1', versionA);
+    recordLocalChange(alice, 'tournaments');
+
+    clock.now += 500;
+    b.account('alice').tournaments.set('t2', other);
+    recordLocalChange(alice, 'tournaments');
+
+    // Complete the upload of B
+    releaseUpload();
+    expect(await firstPass).toBe('synced');
+
+    // Local copy stays A; tracked hash is B and the explicit revert note for A is preserved
+    expect(nameOf(b.account('alice').tournaments.get('t1'))).toBe('Version A');
+    expect(nameOf((await store.get('tournaments', 'alice', 't1'))?.data)).toBe('Version B');
+    const afterUpload = loadSyncMeta(b.storage, 'alice').collections.tournaments;
+    expect(afterUpload.tracked.t1?.hash).toBe(hashRecord(versionB));
+    expect(afterUpload.changes.t1).toEqual({ at: revertTime, hash: hashRecord(versionA) });
+
+    // Next sync pass uploads A instead of downloading B over it
+    clock.now += 1000;
+    expect(await runSyncPass(alice)).toBe('synced');
+    expect(nameOf(b.account('alice').tournaments.get('t1'))).toBe('Version A');
+    const serverRow = await store.get('tournaments', 'alice', 't1');
+    expect(nameOf(serverRow?.data)).toBe('Version A');
+    expect(serverRow?.version).toBe(3);
+    expect(nameOf((await store.get('tournaments', 'alice', 't2'))?.data)).toBe('Other Tournament');
+    expect(loadSyncMeta(b.storage, 'alice').collections.tournaments.changes).toEqual({});
+  });
+
+  test('two accounts on the same browser can each upload the same record ID from their own dedicated working copies', async () => {
+    const store = createMemorySyncStore(() => new Date(clock.now));
+    const b = scopedBrowser();
+
+    const aliceTournament = tournamentData('shared-t1', 'Shared Backup Cup');
+    const aliceList = playerListData('shared-l1', 'Shared Backup Roster');
+    const alicePending = tournamentData('shared-pending', 'Alice Pending Copy');
+    const guestOwnedByAlice = tournamentData('guest-owned', 'Guest Copy Owned By Alice');
+
+    // Alice imports a guest record, syncs shared-t1 & shared-l1, and holds shared-pending offline
+    b.guest.tournaments.set('guest-owned', guestOwnedByAlice);
+    const alice = b.tab(store, 'alice');
+    expect(importAll(alice)).toBe(true);
+    b.account('alice').tournaments.set('shared-t1', aliceTournament);
+    b.account('alice').lists.set('shared-l1', aliceList);
+    recordLocalChange(alice, 'tournaments');
+    recordLocalChange(alice, 'player-lists');
+    expect(await runSyncPass(alice)).toBe('synced');
+
+    b.account('alice').tournaments.set('shared-pending', alicePending);
+    recordLocalChange(alice, 'tournaments');
+
+    // Bob restores the same IDs into Bob's dedicated working copy
+    clock.now += 1000;
+    const bob = b.tab(store, 'bob');
+    const bobTournament = tournamentData('shared-t1', 'Shared Backup Cup');
+    const bobList = playerListData('shared-l1', 'Shared Backup Roster');
+    const bobPending = tournamentData('shared-pending', 'Bob Copy Of Same ID');
+    b.account('bob').tournaments.set('shared-t1', bobTournament);
+    b.account('bob').tournaments.set('shared-pending', bobPending);
+    b.account('bob').lists.set('shared-l1', bobList);
+
+    // Foreign-ID exclusion still applies to shared guest storage (guest-owned is not offered to Bob)
+    expect(importOffer(bob)).toBeNull();
+
+    // Bob's own working copy records upload and sync independently to Bob's account
+    recordLocalChange(bob, 'tournaments');
+    recordLocalChange(bob, 'player-lists');
+    expect(await runSyncPass(bob)).toBe('synced');
+
+    expect(nameOf((await store.get('tournaments', 'bob', 'shared-t1'))?.data)).toBe('Shared Backup Cup');
+    expect(nameOf((await store.get('tournaments', 'bob', 'shared-pending'))?.data)).toBe('Bob Copy Of Same ID');
+    expect(nameOf((await store.get('player-lists', 'bob', 'shared-l1'))?.data)).toBe('Shared Backup Roster');
+
+    // Bob can edit his tracked copy independently even if content matches or differs from Alice's
+    clock.now += 1000;
+    b.account('bob').tournaments.set('shared-t1', tournamentData('shared-t1', 'Bob Edited Cup'));
+    recordLocalChange(bob, 'tournaments');
+    expect(await runSyncPass(bob)).toBe('synced');
+    expect(nameOf((await store.get('tournaments', 'bob', 'shared-t1'))?.data)).toBe('Bob Edited Cup');
+    expect((await store.get('tournaments', 'bob', 'shared-t1'))?.version).toBe(2);
+
+    // Alice's cloud records remain completely separate and unaffected
+    expect(nameOf((await store.get('tournaments', 'alice', 'shared-t1'))?.data)).toBe('Shared Backup Cup');
+    expect((await store.get('tournaments', 'alice', 'shared-t1'))?.version).toBe(1);
+    expect(await store.get('tournaments', 'bob', 'guest-owned')).toBeNull();
+  });
 });

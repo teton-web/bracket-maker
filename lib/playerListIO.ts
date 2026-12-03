@@ -43,19 +43,21 @@ export function downloadFile(content: string, filename: string, mimeType: string
 }
 
 /**
- * Parse CSV content into an array of player names
+ * Parse CSV content into an array of player names.
+ * Supports both quoted RFC 4180 single-column exports and older one-name-per-line
+ * exports where commas inside a name were written unquoted.
  */
 export function parseCSV(content: string): string[] {
   const rows = parseCsvRows(content);
   if (rows.length === 0) return [];
 
   // Skip header if it exists
-  const firstCell = (rows[0][0] ?? '').toLowerCase().trim();
-  const startIndex = firstCell === 'name' ? 1 : 0;
+  const firstRow = rows[0].join(',').toLowerCase().trim();
+  const startIndex = firstRow === 'name' ? 1 : 0;
 
   return rows
     .slice(startIndex)
-    .map((row) => (row[0] ?? '').trim())
+    .map((row) => row.join(',').trim())
     .filter((name) => name.length > 0);
 }
 

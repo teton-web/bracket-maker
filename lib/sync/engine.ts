@@ -112,7 +112,7 @@ export function noteLocalChanges(
   local: LocalItem[],
   now: number,
   foreign?: ForeignContent,
-  options?: { preserveExistingOnly?: boolean }
+  options?: { preserveExistingOnly?: boolean; preserveReverts?: boolean }
 ): CollectionSyncState {
   const items = new Map(local.map((item) => [item.id, item]));
   const changes: Record<string, LocalChange> = {};
@@ -124,7 +124,12 @@ export function noteLocalChanges(
       continue;
     }
     const hash = hashRecord(item.data);
-    if (hash === tracked.hash) continue;
+    if (hash === tracked.hash) {
+      if (options?.preserveReverts && previous) {
+        changes[id] = previous.hash === hash ? previous : { at: now, hash };
+      }
+      continue;
+    }
     if (previous && previous.hash === hash) changes[id] = previous;
     else if (foreign?.(id, hash)) continue;
     // hash '' is an edit noted by older bookkeeping without its content: keep its time
@@ -197,7 +202,10 @@ export function mergeConcurrentNotes(
     const tracked = result.tracked[id];
     const keepForPending = !tracked && pendingSet.has(id) && change.hash !== null;
     if ((!tracked && !keepForPending) || (old && old.at === change.at && old.hash === change.hash)) continue;
-    if (tracked && change.hash === tracked.hash) continue;
+    if (tracked && change.hash === tracked.hash) {
+      if (changes[id] && change.at >= changes[id].at) delete changes[id];
+      continue;
+    }
     const current = changes[id];
     if (!current || change.at >= current.at) changes[id] = change;
   }

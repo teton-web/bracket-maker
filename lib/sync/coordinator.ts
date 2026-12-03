@@ -156,7 +156,13 @@ export function recordLocalChange(deps: SyncSessionDeps, collection: SyncCollect
   update(deps, (meta) => {
     const now = deps.now();
     const items = deps.locals[collection].read();
-    const ownedByOthers = idsOwnedByOtherUsers(deps.storage, deps.userId, collection);
+    const hasDedicatedWorkingCopy = Boolean(deps.guestLocals);
+    const ownedByOthers = hasDedicatedWorkingCopy
+      ? null
+      : idsOwnedByOtherUsers(deps.storage, deps.userId, collection);
+    const foreign = hasDedicatedWorkingCopy
+      ? undefined
+      : contentHeldByOtherUsers(deps.storage, deps.userId, collection);
     // Deletes first, while a deleted pending record is still listed as pending: its first
     // upload may be in flight, and without the note the pass that tracks it would leave it
     // to be downloaded again (noteLocalChanges drops pending ids that are gone)
@@ -166,13 +172,13 @@ export function recordLocalChange(deps: SyncSessionDeps, collection: SyncCollect
       .map((item) => item.id)
       .filter(
         (id) =>
-          (deps.guestLocals || meta.importChoice === 'imported' ? true : !deps.baseline[collection].has(id)) &&
+          (hasDedicatedWorkingCopy || meta.importChoice === 'imported' ? true : !deps.baseline[collection].has(id)) &&
           !state.tracked[id] &&
           !state.localOnly.includes(id) &&
-          !ownedByOthers.has(id)
+          !ownedByOthers?.has(id)
       );
     state = notePendingCreates(state, created);
-    state = noteLocalChanges(state, items, now, contentHeldByOtherUsers(deps.storage, deps.userId, collection));
+    state = noteLocalChanges(state, items, now, foreign, { preserveReverts: true });
     return { ...meta, collections: { ...meta.collections, [collection]: state } };
   });
 }
@@ -190,7 +196,13 @@ export async function runSyncPass(deps: SyncSessionDeps): Promise<SyncOutcome> {
     let outcome: SyncOutcome = 'synced';
     for (const collection of SYNC_COLLECTIONS) {
       if (!deps.isActive()) return 'cancelled';
-      const exclude = idsOwnedByOtherUsers(deps.storage, deps.userId, collection);
+      const hasDedicatedWorkingCopy = Boolean(deps.guestLocals);
+      const exclude = hasDedicatedWorkingCopy
+        ? null
+        : idsOwnedByOtherUsers(deps.storage, deps.userId, collection);
+      const foreign = hasDedicatedWorkingCopy
+        ? undefined
+        : contentHeldByOtherUsers(deps.storage, deps.userId, collection);
       const before = load(deps).collections[collection];
       const result = await syncCollection({
         collection,
@@ -198,15 +210,15 @@ export async function runSyncPass(deps: SyncSessionDeps): Promise<SyncOutcome> {
         local: deps.locals[collection],
         state: before,
         readNotes: () => load(deps).collections[collection],
-        foreign: contentHeldByOtherUsers(deps.storage, deps.userId, collection),
+        foreign,
         requireNotedChanges: true,
         now: deps.now,
         isActive: deps.isActive,
         shouldUpload: (id) => {
           const meta = load(deps);
-          if (exclude.has(id) || meta.collections[collection].localOnly.includes(id)) return false;
+          if (exclude?.has(id) || meta.collections[collection].localOnly.includes(id)) return false;
           if (meta.collections[collection].pending.includes(id)) return true;
-          if (deps.guestLocals) return true;
+          if (hasDedicatedWorkingCopy) return true;
           return meta.importChoice === 'imported' || !deps.baseline[collection].has(id);
         },
       });

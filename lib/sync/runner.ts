@@ -255,5 +255,9 @@ export async function syncCollection(input: SyncCollectionInput): Promise<{ stat
     outcome = result;
     if (FATAL.has(result)) break;
   }
+  if (active()) {
+    const noted = input.readNotes?.();
+    if (noted) state = mergeConcurrentNotes(state, input.state, noted);
+  }
   return { state, outcome };
 }

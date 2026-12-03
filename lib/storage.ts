@@ -89,13 +89,16 @@ export function onSavedDataChange(
   };
 }
 
-export function saveTournaments(tournaments: Tournament[], userId?: string | null): void {
-  if (typeof window === 'undefined') return;
+/** Returns false when tournaments couldn't be saved (storage full) and nothing changed. */
+export function saveTournaments(tournaments: Tournament[], userId?: string | null): boolean {
+  if (typeof window === 'undefined') return false;
   try {
     const serialized = JSON.stringify(tournaments);
     localStorage.setItem(storageKeyFor('tournaments', userId), serialized);
+    return true;
   } catch (error) {
     console.error('Failed to save tournaments:', error);
+    return false;
   }
 }
 

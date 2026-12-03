@@ -181,7 +181,7 @@ function TournamentProviderInner({
   isSessionPending: boolean;
   children: React.ReactNode;
 }) {
-  const [rawGuestTournaments, setRawGuestTournaments] = useLocalStorage<unknown[]>(
+  const [rawGuestTournaments, setRawGuestTournaments, reloadGuestStorage] = useLocalStorage<unknown[]>(
     STORAGE_KEY,
     []
   );
@@ -198,12 +198,18 @@ function TournamentProviderInner({
     useState<Tournament | null>(null);
   const [metaVersion, setMetaVersion] = useState(0);
 
+  // Refresh guest storage on scope changes (e.g. legacy migration removing migrated entries)
+  useEffect(() => {
+    reloadGuestStorage();
+  }, [userId, reloadGuestStorage]);
+
   // Refresh account storage and guest-visibility filter when sync updates bookkeeping or migrated data
   useEffect(() => {
     if (!userId) return;
     const unsubscribe = onDataChange(SYNCED_DATA_APPLIED_EVENT, 'tournaments', (detail) => {
       if (detail.ownerId !== undefined && detail.ownerId !== userId) return;
       reloadAccountStorage();
+      reloadGuestStorage();
       setMetaVersion((v) => v + 1);
     });
     const metaKey = syncMetaKey(userId);
@@ -216,7 +222,7 @@ function TournamentProviderInner({
       unsubscribe();
       window.removeEventListener('storage', onStorage);
     };
-  }, [userId, reloadAccountStorage]);
+  }, [userId, reloadAccountStorage, reloadGuestStorage]);
 
   // Hydrate tournaments from localStorage - memoize to prevent recreation on every render.
   // Entries that fail validation are set aside, not dropped: they are written back
@@ -321,9 +327,10 @@ function TournamentProviderInner({
     (expectedUserId?: string) => {
       if (!userId || (expectedUserId && expectedUserId !== userId)) return;
       reloadAccountStorage();
+      reloadGuestStorage();
       setMetaVersion((v) => v + 1);
     },
-    [userId, reloadAccountStorage]
+    [userId, reloadAccountStorage, reloadGuestStorage]
   );
 
   const applySyncedTournaments = useCallback(

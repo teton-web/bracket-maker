@@ -118,6 +118,38 @@ describe('noteLocalChanges', () => {
     // Back again (same id): no longer deleted
     expect(noteLocalChanges(deleted, [{ id: 'n1', data: {} }], T0 + 5).changes).toEqual({});
   });
+
+  test('preserveReverts keeps an explicit revert note when content returns to the tracked hash', () => {
+    const a = tournamentData('a', 'Version A');
+    const b = tournamentData('a', 'Version B');
+    const base = tracked({ a: { version: 1, data: a } });
+
+    // Unedited record matching tracked hash still gets no change note
+    expect(noteLocalChanges(base, [{ id: 'a', data: a }], T0, undefined, { preserveReverts: true }).changes).toEqual({});
+
+    // Edit A -> B, then revert B -> A: revert note is recorded and keeps its timestamp across later calls
+    let state = noteLocalChanges(base, [{ id: 'a', data: b }], T0 + 10, undefined, { preserveReverts: true });
+    expect(state.changes.a).toEqual({ at: T0 + 10, hash: hashRecord(b) });
+
+    state = noteLocalChanges(state, [{ id: 'a', data: a }], T0 + 20, undefined, { preserveReverts: true });
+    expect(state.changes.a).toEqual({ at: T0 + 20, hash: hashRecord(a) });
+
+    state = noteLocalChanges(state, [{ id: 'a', data: a }], T0 + 30, undefined, { preserveReverts: true });
+    expect(state.changes.a).toEqual({ at: T0 + 20, hash: hashRecord(a) });
+
+    // If an in-flight upload of B finishes, mergeConcurrentNotes preserves the revert note for A
+    const uploadedB = { ...base, tracked: { a: { version: 2, createdAt: C0, hash: hashRecord(b) } }, changes: {} };
+    const before = { ...base, changes: { a: { at: T0 + 10, hash: hashRecord(b) } } };
+    expect(mergeConcurrentNotes(uploadedB, before, state).changes.a).toEqual({ at: T0 + 20, hash: hashRecord(a) });
+
+    // If no upload changed the tracked hash, mergeConcurrentNotes clears the matching revert note
+    expect(mergeConcurrentNotes(base, before, state).changes).toEqual({});
+
+    // If a later edit brings the content back to the newly tracked hash B, the older A note is cleared
+    const reEditedToB = { ...base, changes: { a: { at: T0 + 40, hash: hashRecord(b) } } };
+    const withPendingRevert = { ...uploadedB, changes: { a: { at: T0 + 20, hash: hashRecord(a) } } };
+    expect(mergeConcurrentNotes(withPendingRevert, before, reEditedToB).changes).toEqual({});
+  });
 });
 
 describe('mergeConcurrentNotes', () => {
@@ -766,6 +798,118 @@ describe('sync meta', () => {
     expect(migrateLegacyAccountStorage(storage, 'alice', () => T0)).toEqual({ tournaments: false, playerLists: false });
     expect(storage.getItem(storageKeyFor('tournaments', 'alice'))).toBeNull();
     expect(storage.getItem(storageKeyFor('player-lists', 'alice'))).toBeNull();
+  });
+
+  test('legacy account migration removes exact migrated guest sources while preserving distinct guest-edited versions and unreadable entries', () => {
+    const synced = tournamentData('t1', 'Synced Cup');
+    const legacyPending = tournamentData('t2', 'Legacy Pending Cup');
+    const guestEdited = tournamentData('t3', 'Distinct Guest Edit');
+    const guestOnly = tournamentData('g1', 'Guest Only Cup');
+    const unreadable = { id: 'future-1', name: 'Future format', format: 'ladder', status: 'active' };
+
+    const syncedList = playerListData('l1', 'Synced Roster');
+    const guestEditedList = playerListData('l2', 'Distinct Guest Roster');
+    const guestOnlyList = playerListData('gl1', 'Guest Only Roster');
+
+    const alice = emptySyncMeta();
+    alice.collections.tournaments.tracked.t1 = { version: 1, createdAt: C0, hash: hashRecord(synced) };
+    alice.collections.tournaments.pending = ['t2'];
+    alice.collections.tournaments.tracked.t3 = {
+      version: 1,
+      createdAt: C0,
+      hash: hashRecord(tournamentData('t3', 'Original Cloud Copy')),
+    };
+    alice.collections['player-lists'].tracked.l1 = { version: 1, createdAt: C0, hash: hashRecord(syncedList) };
+    alice.collections['player-lists'].tracked.l2 = {
+      version: 1,
+      createdAt: C0,
+      hash: hashRecord(playerListData('l2', 'Original Cloud Roster')),
+    };
+
+    const entries: Record<string, string> = {
+      [syncMetaKey('alice')]: JSON.stringify(alice),
+      [storageKeyFor('tournaments', null)]: JSON.stringify([synced, legacyPending, guestEdited, guestOnly, unreadable]),
+      [storageKeyFor('player-lists', null)]: JSON.stringify([syncedList, guestEditedList, guestOnlyList]),
+    };
+    const storage: MetaStorage = {
+      getItem: (key) => entries[key] ?? null,
+      setItem: (key, value) => {
+        entries[key] = value;
+      },
+      get length() {
+        return Object.keys(entries).length;
+      },
+      key: (index) => Object.keys(entries)[index] ?? null,
+    };
+
+    expect(migrateLegacyAccountStorage(storage, 'alice', () => T0)).toEqual({ tournaments: true, playerLists: true });
+
+    const accountTournaments = JSON.parse(entries[storageKeyFor('tournaments', 'alice')] ?? '[]') as { id: string }[];
+    const guestTournaments = JSON.parse(entries[storageKeyFor('tournaments', null)] ?? '[]') as { id: string; name?: string }[];
+    expect(accountTournaments.map((item) => item.id)).toEqual(['t1', 't2']);
+    expect(guestTournaments).toEqual([guestEdited, guestOnly, unreadable]);
+
+    const accountLists = JSON.parse(entries[storageKeyFor('player-lists', 'alice')] ?? '[]') as { id: string }[];
+    const guestLists = JSON.parse(entries[storageKeyFor('player-lists', null)] ?? '[]') as { id: string }[];
+    expect(accountLists.map((item) => item.id)).toEqual(['l1']);
+    expect(guestLists).toEqual([guestEditedList, guestOnlyList]);
+  });
+
+  test('legacy account migration leaves guest storage untouched if the account write fails and records fallback markers if guest cleanup fails', () => {
+    const synced = tournamentData('t1', 'Synced Cup');
+    const guestOnly = tournamentData('g1', 'Guest Only');
+
+    const alice = emptySyncMeta();
+    alice.collections.tournaments.tracked.t1 = { version: 1, createdAt: C0, hash: hashRecord(synced) };
+
+    // Case 1: account write fails -> guest storage stays intact
+    const failAccountEntries: Record<string, string> = {
+      [syncMetaKey('alice')]: JSON.stringify(alice),
+      [storageKeyFor('tournaments', null)]: JSON.stringify([synced, guestOnly]),
+    };
+    const failAccountStorage: MetaStorage = {
+      getItem: (key) => failAccountEntries[key] ?? null,
+      setItem: (key, value) => {
+        if (key === storageKeyFor('tournaments', 'alice')) throw new Error('quota');
+        failAccountEntries[key] = value;
+      },
+      get length() {
+        return Object.keys(failAccountEntries).length;
+      },
+      key: (index) => Object.keys(failAccountEntries)[index] ?? null,
+    };
+    expect(migrateLegacyAccountStorage(failAccountStorage, 'alice', () => T0)).toEqual({
+      tournaments: false,
+      playerLists: false,
+    });
+    expect(JSON.parse(failAccountEntries[storageKeyFor('tournaments', null)] ?? '[]')).toEqual([synced, guestOnly]);
+
+    // Case 2: account write succeeds, guest cleanup fails -> fallback marker keeps migrated ID hidden even after tracked is cleared
+    const failGuestEntries: Record<string, string> = {
+      [syncMetaKey('alice')]: JSON.stringify(alice),
+      [storageKeyFor('tournaments', null)]: JSON.stringify([synced, guestOnly]),
+    };
+    const failGuestStorage: MetaStorage = {
+      getItem: (key) => failGuestEntries[key] ?? null,
+      setItem: (key, value) => {
+        if (key === storageKeyFor('tournaments', null)) throw new Error('quota');
+        failGuestEntries[key] = value;
+      },
+      get length() {
+        return Object.keys(failGuestEntries).length;
+      },
+      key: (index) => Object.keys(failGuestEntries)[index] ?? null,
+    };
+    expect(migrateLegacyAccountStorage(failGuestStorage, 'alice', () => T0)).toEqual({
+      tournaments: true,
+      playerLists: false,
+    });
+    const migratedMeta = loadSyncMeta(failGuestStorage, 'alice');
+    expect(migratedMeta.collections.tournaments.imported).toContain('t1');
+    // Simulate deleting the account copy and clearing tracked
+    delete migratedMeta.collections.tournaments.tracked.t1;
+    failGuestEntries[syncMetaKey('alice')] = JSON.stringify(migratedMeta);
+    expect(hiddenGuestIdsForUser(failGuestStorage, 'alice', 'tournaments').has('t1')).toBe(true);
   });
 });
 

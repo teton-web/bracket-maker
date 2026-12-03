@@ -9,7 +9,7 @@ import {
 } from '@/lib/storage';
 import type { CollectionSyncState, LocalItem } from '@/lib/sync/engine';
 import { hashRecord } from '@/lib/sync/hash';
-import { idsOwnedByOtherUsers, loadSyncMeta, saveSyncMeta, type MetaStorage } from '@/lib/sync/meta';
+import { contentHeldByOtherUsers, idsOwnedByOtherUsers, loadSyncMeta, saveSyncMeta, type MetaStorage } from '@/lib/sync/meta';
 import type { LocalCollection } from '@/lib/sync/runner';
 import type { SyncCollection, SyncRecord } from '@/lib/sync/types';
 
@@ -147,7 +147,7 @@ function migrateCollection(
   userId: string,
   collection: SyncCollection,
   state: CollectionSyncState,
-  readValidItems: (raw: unknown) => { id: string; data: Record<string, unknown> }[],
+  parseValidItem: (entry: unknown) => { id: string; data: Record<string, unknown> } | null,
   now: () => number
 ): { migrated: boolean; nextState: CollectionSyncState; stateChanged: boolean } {
   const accountKey = storageKeyFor(collection, userId);
@@ -170,33 +170,43 @@ function migrateCollection(
       return { migrated: false, nextState: state, stateChanged: false };
     }
     existingRaw = parsedExisting;
-    for (const item of readValidItems(parsedExisting)) {
-      existingIds.add(item.id);
-    }
     for (const entry of parsedExisting) {
+      const parsed = parseValidItem(entry);
+      if (parsed) existingIds.add(parsed.id);
       if (entry && typeof entry === 'object' && 'id' in entry && typeof (entry as { id?: unknown }).id === 'string') {
         existingIds.add((entry as { id: string }).id);
       }
     }
   }
 
-  const guestItems = readValidItems(readJsonFrom(storage, storageKeyFor(collection, null)));
+  const guestKey = storageKeyFor(collection, null);
+  const rawGuest = readJsonFrom(storage, guestKey);
+  if (!Array.isArray(rawGuest)) {
+    return { migrated: false, nextState: state, stateChanged: false };
+  }
+
   const toAdd: Record<string, unknown>[] = [];
   const legacyPendingHashes: { id: string; hash: string }[] = [];
+  const migratedEntries: { index: number; id: string; hash: string }[] = [];
   const seenIds = new Set<string>(existingIds);
 
-  for (const { id, data } of guestItems) {
+  for (let i = 0; i < rawGuest.length; i++) {
+    const parsed = parseValidItem(rawGuest[i]);
+    if (!parsed) continue;
+    const { id, data } = parsed;
     if (seenIds.has(id)) continue;
     const hash = hashRecord(data);
     if (!accountExists && matchesSignedInHash(state, id, hash)) {
       seenIds.add(id);
       toAdd.push(data);
+      migratedEntries.push({ index: i, id, hash });
       continue;
     }
     if (isLegacyPendingWithoutHash(state, id, ownedByOthers)) {
       seenIds.add(id);
       toAdd.push(data);
       legacyPendingHashes.push({ id, hash });
+      migratedEntries.push({ index: i, id, hash });
     }
   }
 
@@ -211,20 +221,57 @@ function migrateCollection(
     return { migrated: false, nextState: state, stateChanged: false };
   }
 
-  if (legacyPendingHashes.length === 0) {
-    return { migrated: true, nextState: state, stateChanged: false };
+  // Remove the exact migrated source entries from the shared guest key so deleting the
+  // account copy later does not surface the old legacy copy again. Leave distinct
+  // guest-edited versions, guest-only records, unreadable entries, and entries held as
+  // unsynced by another account untouched.
+  const foreign = contentHeldByOtherUsers(storage, userId, collection);
+  const indicesToRemove = new Set<number>();
+  const unremovedIds: string[] = [];
+  for (const entry of migratedEntries) {
+    if (foreign(entry.id, entry.hash) === 'unsynced') {
+      unremovedIds.push(entry.id);
+    } else {
+      indicesToRemove.add(entry.index);
+    }
   }
 
-  const timestamp = now();
-  const changes = { ...state.changes };
-  for (const { id, hash } of legacyPendingHashes) {
-    const previous = changes[id];
-    changes[id] = { at: previous?.at ?? timestamp, hash };
+  if (indicesToRemove.size > 0) {
+    const remainingGuest = rawGuest.filter((_, index) => !indicesToRemove.has(index));
+    try {
+      storage.setItem(guestKey, JSON.stringify(remainingGuest));
+    } catch (error) {
+      console.error(`Could not remove migrated guest ${collection}:`, error);
+      for (const entry of migratedEntries) {
+        if (indicesToRemove.has(entry.index)) unremovedIds.push(entry.id);
+      }
+    }
   }
+
+  let nextState = state;
+  let stateChanged = false;
+
+  if (legacyPendingHashes.length > 0) {
+    const timestamp = now();
+    const changes = { ...nextState.changes };
+    for (const { id, hash } of legacyPendingHashes) {
+      const previous = changes[id];
+      changes[id] = { at: previous?.at ?? timestamp, hash };
+    }
+    nextState = { ...nextState, changes };
+    stateChanged = true;
+  }
+
+  if (unremovedIds.length > 0) {
+    const imported = [...new Set([...(nextState.imported ?? []), ...unremovedIds])];
+    nextState = { ...nextState, imported };
+    stateChanged = true;
+  }
+
   return {
     migrated: true,
-    nextState: { ...state, changes },
-    stateChanged: true,
+    nextState,
+    stateChanged,
   };
 }
 
@@ -233,7 +280,8 @@ function migrateCollection(
  * Copies records whose content matches this account's tracked hash or recorded change
  * hash into the account's dedicated working copy, and migrates unambiguously owned legacy
  * pending records that have no tracked or non-empty change hash while recording their hash.
- * Records whose content does not match an existing tracked or recorded change hash are skipped.
+ * After the account write succeeds, removes the exact migrated guest source entries while
+ * leaving distinct guest-edited versions and unrelated guest records intact.
  */
 export function migrateLegacyAccountStorage(
   storage: MetaStorage,
@@ -250,11 +298,10 @@ export function migrateLegacyAccountStorage(
     userId,
     'tournaments',
     meta.collections.tournaments,
-    (raw) =>
-      partitionTournaments(raw).valid.map((tournament) => ({
-        id: tournament.id,
-        data: serializeTournament(tournament),
-      })),
+    (entry) => {
+      const tournament = partitionTournaments([entry]).valid[0];
+      return tournament ? { id: tournament.id, data: serializeTournament(tournament) } : null;
+    },
     now
   );
 
@@ -263,13 +310,10 @@ export function migrateLegacyAccountStorage(
     userId,
     'player-lists',
     meta.collections['player-lists'],
-    (raw) =>
-      Array.isArray(raw)
-        ? raw
-            .map(parsePlayerList)
-            .filter((list): list is PlayerList => list !== null)
-            .map((list) => ({ id: list.id, data: serializePlayerList(list) }))
-        : [],
+    (entry) => {
+      const list = parsePlayerList(entry);
+      return list ? { id: list.id, data: serializePlayerList(list) } : null;
+    },
     now
   );
 
