@@ -9,8 +9,37 @@ export const MAX_ELIMINATION_WINNERS_ROUNDS = 16;
 export const MAX_ELIMINATION_LOSERS_ROUNDS = (MAX_ELIMINATION_WINNERS_ROUNDS - 1) * 2;
 /** Grand finals has at most two matches (initial final plus optional bracket reset). */
 export const MAX_GRAND_FINALS_ROUNDS = 2;
-/** Minimum configured Swiss round cap matching the creation UI's maximum fixed-round option. */
-const MIN_SWISS_CONFIGURED_CAP = 10;
+/** Minimum configured Swiss fixed-round count in the creation UI. */
+export const MIN_SWISS_CONFIGURED_ROUNDS = 2;
+/** Maximum configured Swiss fixed-round count shared between creation UI and validation. */
+export const MAX_SWISS_CONFIGURED_ROUNDS = 10;
+
+/** Whether a configured Swiss fixed-round count is within the creation UI's allowed range. */
+export function isValidSwissConfiguredRounds(rounds: number): boolean {
+  return (
+    Number.isInteger(rounds) &&
+    rounds >= MIN_SWISS_CONFIGURED_ROUNDS &&
+    rounds <= MAX_SWISS_CONFIGURED_ROUNDS
+  );
+}
+
+/**
+ * Clamp Swiss fixed-round configuration before saving so new tournaments cannot persist
+ * values outside the validated cap.
+ */
+export function sanitizeTournamentFormatConfig(
+  format: TournamentFormat,
+  formatConfig?: TournamentFormatConfig
+): TournamentFormatConfig | undefined {
+  if (!formatConfig) return undefined;
+  if (format !== 'swiss' || formatConfig.numberOfRounds === undefined) return formatConfig;
+  const rounded = Number.isFinite(formatConfig.numberOfRounds)
+    ? Math.trunc(formatConfig.numberOfRounds)
+    : 1;
+  const clamped = Math.min(MAX_SWISS_CONFIGURED_ROUNDS, Math.max(1, rounded));
+  if (clamped === formatConfig.numberOfRounds) return formatConfig;
+  return { ...formatConfig, numberOfRounds: clamped };
+}
 
 export function getEliminationMaxRounds(playerCount: number): {
   winners: number;
@@ -76,8 +105,7 @@ export function getMaxRoundForMatch(
       if (formatConfig?.winsToQualify !== undefined) {
         return getSwissQualificationMaxRounds(playerCount, formatConfig);
       }
-      const configuredCap = Math.min(MAX_MATCH_ROUND, Math.max(MIN_SWISS_CONFIGURED_CAP, playerCount));
-      const configured = Math.min(formatConfig?.numberOfRounds ?? 0, configuredCap);
+      const configured = Math.min(formatConfig?.numberOfRounds ?? 0, MAX_SWISS_CONFIGURED_ROUNDS);
       return Math.min(MAX_MATCH_ROUND, Math.max(1, playerCount, configured));
     }
 
@@ -132,7 +160,7 @@ export const MatchSchema = z.object({
 });
 
 export const TournamentFormatConfigSchema = z.object({
-  numberOfRounds: z.number().int().min(1).max(MAX_MATCH_ROUND).optional(),
+  numberOfRounds: z.number().int().min(1).max(MAX_SWISS_CONFIGURED_ROUNDS).optional(),
   winsToQualify: z.number().int().min(1).max(MAX_MATCH_ROUND).optional(),
   qualifyingPlayers: z.number().int().positive().optional(),
   groupCount: z.number().int().positive().optional(),
@@ -161,14 +189,6 @@ export const TournamentSchema = z
     const playerCount = data.players.length;
 
     if (format === 'swiss') {
-      const configuredCap = Math.min(MAX_MATCH_ROUND, Math.max(MIN_SWISS_CONFIGURED_CAP, playerCount));
-      if (data.formatConfig?.numberOfRounds !== undefined && data.formatConfig.numberOfRounds > configuredCap) {
-        ctx.addIssue({
-          code: 'custom',
-          path: ['formatConfig', 'numberOfRounds'],
-          message: `Swiss numberOfRounds ${data.formatConfig.numberOfRounds} exceeds maximum ${configuredCap}`,
-        });
-      }
       const maxSwissRound = getMaxRoundForMatch('swiss', 'swiss', playerCount, data.formatConfig)!;
       if (data.currentSwissRound !== undefined && data.currentSwissRound > maxSwissRound) {
         ctx.addIssue({
@@ -207,19 +227,48 @@ export const PlayerListSchema = z.object({
 });
 
 /**
- * Migrate old tournament data to include format field
- * Existing tournaments without format are assumed to be double-elimination
+ * Migrate stored tournament data before validation:
+ * - Infer missing `format` from existing matches (defaulting to double-elimination).
+ * - Clamp previously saved Swiss `formatConfig.numberOfRounds` above
+ *   `MAX_SWISS_CONFIGURED_ROUNDS` (up to `MAX_MATCH_ROUND`) so saved tournaments
+ *   remain readable instead of failing validation.
  */
 function migrateTournament(data: unknown): unknown {
-  if (!data || typeof data !== 'object') return data;
-  const record = data as Record<string, unknown>;
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return data;
+  let record = data as Record<string, unknown>;
+
   if (!record.format) {
     // Infer format from existing matches if possible. A non-list `matches`
     // fails schema validation below and is kept as an unreadable entry.
     const matches: unknown[] = Array.isArray(record.matches) ? record.matches : [];
-    return { ...data, format: inferFormatFromMatches(matches) };
+    record = { ...record, format: inferFormatFromMatches(matches) };
   }
-  return data;
+
+  if (
+    record.format === 'swiss' &&
+    record.formatConfig &&
+    typeof record.formatConfig === 'object' &&
+    !Array.isArray(record.formatConfig)
+  ) {
+    const formatConfig = record.formatConfig as Record<string, unknown>;
+    const rounds = formatConfig.numberOfRounds;
+    if (
+      typeof rounds === 'number' &&
+      Number.isInteger(rounds) &&
+      rounds > MAX_SWISS_CONFIGURED_ROUNDS &&
+      rounds <= MAX_MATCH_ROUND
+    ) {
+      record = {
+        ...record,
+        formatConfig: {
+          ...formatConfig,
+          numberOfRounds: MAX_SWISS_CONFIGURED_ROUNDS,
+        },
+      };
+    }
+  }
+
+  return record;
 }
 
 function parseTournament(data: unknown) {

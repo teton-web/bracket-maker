@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import { readFileSync } from 'node:fs';
 import {
   generateBracket,
   generateKnockoutFromGroups,
@@ -7,13 +8,18 @@ import {
   updateMatchResult,
 } from '@/lib/bracket';
 import { countQualifiedPlayers, getPlayerRecord } from '@/lib/standings';
+import { validateSyncData } from '@/lib/sync/handlers';
 import {
   MAX_MATCH_ROUND,
+  MAX_SWISS_CONFIGURED_ROUNDS,
+  MIN_SWISS_CONFIGURED_ROUNDS,
   TournamentSchema,
   getEliminationMaxRounds,
   getMaxRoundForMatch,
   getSwissQualificationMaxRounds,
+  isValidSwissConfiguredRounds,
   partitionTournaments,
+  sanitizeTournamentFormatConfig,
   validateTournament,
 } from '@/lib/validators';
 import type { Player, TournamentFormat } from '@/types/tournament';
@@ -425,5 +431,116 @@ describe('match round bounds', () => {
         matches: [],
       }).success
     ).toBe(false);
+  });
+
+  test('shares configured Swiss round cap, preserves saved tournaments, and blocks persisting above cap', () => {
+    expect(MAX_SWISS_CONFIGURED_ROUNDS).toBe(10);
+    expect(MAX_SWISS_CONFIGURED_ROUNDS).toBeLessThan(MAX_MATCH_ROUND);
+
+    const players8 = makePlayers(8);
+    const savedAtCap = {
+      ...validTournament,
+      id: 'swiss-10',
+      format: 'swiss' as const,
+      formatConfig: { numberOfRounds: MAX_SWISS_CONFIGURED_ROUNDS },
+      players: players8,
+      matches: [],
+    };
+
+    // 8 players with numberOfRounds = 10 is accepted directly by schema, loaders, and sync validation
+    expect(TournamentSchema.safeParse(savedAtCap).success).toBe(true);
+    expect(validateTournament(savedAtCap)?.formatConfig?.numberOfRounds).toBe(MAX_SWISS_CONFIGURED_ROUNDS);
+    expect(partitionTournaments([savedAtCap]).invalid).toEqual([]);
+    expect(validateSyncData('tournaments', savedAtCap.id, savedAtCap)).toBe(savedAtCap.name);
+
+    // Previously saved 8-player Swiss tournament with numberOfRounds = 11 remains readable via clamp on parse
+    const savedAboveCap = {
+      ...validTournament,
+      id: 'swiss-11',
+      format: 'swiss' as const,
+      formatConfig: { numberOfRounds: MAX_SWISS_CONFIGURED_ROUNDS + 1 },
+      players: players8,
+      matches: [makeMatch('swiss', 1)],
+      currentSwissRound: 1,
+    };
+    const migrated = validateTournament(savedAboveCap);
+    expect(migrated).not.toBeNull();
+    expect(migrated?.formatConfig?.numberOfRounds).toBe(MAX_SWISS_CONFIGURED_ROUNDS);
+    // Input object is not mutated
+    expect(savedAboveCap.formatConfig.numberOfRounds).toBe(MAX_SWISS_CONFIGURED_ROUNDS + 1);
+
+    const partitioned = partitionTournaments([savedAtCap, savedAboveCap]);
+    expect(partitioned.invalid).toEqual([]);
+    expect(partitioned.valid.map((t) => [t.id, t.formatConfig?.numberOfRounds])).toEqual([
+      ['swiss-10', MAX_SWISS_CONFIGURED_ROUNDS],
+      ['swiss-11', MAX_SWISS_CONFIGURED_ROUNDS],
+    ]);
+    // Migrated output satisfies strict schema and sync validation
+    expect(TournamentSchema.safeParse(migrated).success).toBe(true);
+    expect(validateSyncData('tournaments', 'swiss-11', migrated)).toBe(validTournament.name);
+
+    // Match-round bounds and hard MAX_MATCH_ROUND ceiling remain enforced
+    expect(
+      validateTournament({
+        ...savedAboveCap,
+        matches: [makeMatch('swiss', MAX_SWISS_CONFIGURED_ROUNDS + 1)],
+      })
+    ).toBeNull();
+    expect(
+      validateTournament({
+        ...savedAboveCap,
+        currentSwissRound: MAX_SWISS_CONFIGURED_ROUNDS + 1,
+      })
+    ).toBeNull();
+    expect(
+      validateTournament({
+        ...savedAboveCap,
+        formatConfig: { numberOfRounds: MAX_MATCH_ROUND + 1 },
+      })
+    ).toBeNull();
+
+    // New saves cannot persist above the shared cap
+    expect(TournamentSchema.safeParse(savedAboveCap).success).toBe(false);
+    expect(validateSyncData('tournaments', savedAboveCap.id, savedAboveCap)).toBeNull();
+    expect(
+      TournamentSchema.safeParse({
+        ...validTournament,
+        format: 'swiss',
+        formatConfig: { numberOfRounds: MAX_SWISS_CONFIGURED_ROUNDS + 1 },
+        players: makePlayers(16),
+        matches: [],
+      }).success
+    ).toBe(false);
+
+    expect(isValidSwissConfiguredRounds(MIN_SWISS_CONFIGURED_ROUNDS)).toBe(true);
+    expect(isValidSwissConfiguredRounds(MAX_SWISS_CONFIGURED_ROUNDS)).toBe(true);
+    expect(isValidSwissConfiguredRounds(MIN_SWISS_CONFIGURED_ROUNDS - 1)).toBe(false);
+    expect(isValidSwissConfiguredRounds(MAX_SWISS_CONFIGURED_ROUNDS + 1)).toBe(false);
+    expect(isValidSwissConfiguredRounds(5.5)).toBe(false);
+    expect(isValidSwissConfiguredRounds(Number.NaN)).toBe(false);
+
+    const sanitizedHigh = sanitizeTournamentFormatConfig('swiss', {
+      numberOfRounds: MAX_SWISS_CONFIGURED_ROUNDS + 1,
+    });
+    expect(sanitizedHigh).toEqual({ numberOfRounds: MAX_SWISS_CONFIGURED_ROUNDS });
+    expect(sanitizeTournamentFormatConfig('swiss', { numberOfRounds: 0 })).toEqual({ numberOfRounds: 1 });
+    expect(
+      TournamentSchema.safeParse({
+        ...savedAboveCap,
+        formatConfig: sanitizedHigh,
+      }).success
+    ).toBe(true);
+
+    // Create form and context save paths wire the shared constant and guards
+    const newPage = readFileSync('app/tournament/new/page.tsx', 'utf8');
+    expect(newPage).toContain('MAX_SWISS_CONFIGURED_ROUNDS');
+    expect(newPage).toContain('isValidSwissConfiguredRounds');
+    const swissRoundsInput = newPage.match(/<input[\s\S]*?id="swiss-rounds"[\s\S]*?\/>/);
+    expect(swissRoundsInput).not.toBeNull();
+    expect(swissRoundsInput?.[0]).toContain('max={MAX_SWISS_CONFIGURED_ROUNDS}');
+    expect(swissRoundsInput?.[0]).not.toContain('max={10}');
+
+    const contextSource = readFileSync('contexts/TournamentContext.tsx', 'utf8');
+    expect(contextSource).toContain('sanitizeTournamentFormatConfig');
   });
 });

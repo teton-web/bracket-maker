@@ -11,6 +11,12 @@ import { Button } from '@/components/ui/Button';
 import type { Player, TournamentFormat, TournamentFormatConfig } from '@/types/tournament';
 import { cn } from '@/lib/utils';
 import { loadPlayerLists, onSavedDataChange, savePlayerList } from '@/lib/storage';
+import {
+  MAX_SWISS_CONFIGURED_ROUNDS,
+  MIN_SWISS_CONFIGURED_ROUNDS,
+  isValidSwissConfiguredRounds,
+  sanitizeTournamentFormatConfig,
+} from '@/lib/validators';
 import type { PlayerList as SavedPlayerList } from '@/types/tournament';
 import { useHydrated } from '@/hooks/useHydrated';
 
@@ -66,7 +72,10 @@ export default function NewTournamentPage() {
   useEffect(() => onSavedDataChange('player-lists', () => setSavedPlayerLists(loadPlayerLists())), []);
 
   // Calculate default config values based on player count
-  const defaultSwissRounds = Math.max(3, Math.ceil(Math.log2(players.length || 8)));
+  const defaultSwissRounds = Math.min(
+    MAX_SWISS_CONFIGURED_ROUNDS,
+    Math.max(3, Math.ceil(Math.log2(players.length || 8)))
+  );
   const defaultGroupCount = Math.min(4, Math.max(2, Math.floor(players.length / 3)));
 
   const handleAddPlayer = (player: Player) => {
@@ -106,15 +115,25 @@ export default function NewTournamentPage() {
     }
   };
 
-  const handleCreate = () => {
+  const validateBeforeCreate = (): boolean => {
     if (!name.trim()) {
       toast.error('Please enter a tournament name');
-      return;
+      return false;
     }
     const minPlayers = getMinPlayers();
     if (players.length < minPlayers) {
       toast.error(`Please add at least ${minPlayers} players for this format`);
-      return;
+      return false;
+    }
+
+    if (format === 'swiss' && swissMode === 'fixed') {
+      const rounds = formatConfig.numberOfRounds ?? defaultSwissRounds;
+      if (!isValidSwissConfiguredRounds(rounds)) {
+        toast.error(
+          `Number of rounds must be between ${MIN_SWISS_CONFIGURED_ROUNDS} and ${MAX_SWISS_CONFIGURED_ROUNDS}`
+        );
+        return false;
+      }
     }
 
     // Validate Swiss qualification mode
@@ -122,9 +141,15 @@ export default function NewTournamentPage() {
       const qualifyingPlayers = formatConfig.qualifyingPlayers || 8;
       if (qualifyingPlayers > players.length) {
         toast.error(`Cannot have ${qualifyingPlayers} qualifiers with only ${players.length} players`);
-        return;
+        return false;
       }
     }
+
+    return true;
+  };
+
+  const handleCreate = () => {
+    if (!validateBeforeCreate()) return;
 
     const config = buildFormatConfig();
     const tournament = createTournament(name.trim(), players, format, config);
@@ -132,24 +157,7 @@ export default function NewTournamentPage() {
   };
 
   const handleCreateAndStart = () => {
-    if (!name.trim()) {
-      toast.error('Please enter a tournament name');
-      return;
-    }
-    const minPlayers = getMinPlayers();
-    if (players.length < minPlayers) {
-      toast.error(`Please add at least ${minPlayers} players for this format`);
-      return;
-    }
-
-    // Validate Swiss qualification mode
-    if (format === 'swiss' && swissMode === 'qualification') {
-      const qualifyingPlayers = formatConfig.qualifyingPlayers || 8;
-      if (qualifyingPlayers > players.length) {
-        toast.error(`Cannot have ${qualifyingPlayers} qualifiers with only ${players.length} players`);
-        return;
-      }
-    }
+    if (!validateBeforeCreate()) return;
 
     const config = buildFormatConfig();
     const tournament = createTournament(name.trim(), players, format, config);
@@ -166,9 +174,9 @@ export default function NewTournamentPage() {
             qualifyingPlayers: formatConfig.qualifyingPlayers || 8,
           };
         } else {
-          return {
-            numberOfRounds: formatConfig.numberOfRounds || defaultSwissRounds,
-          };
+          return sanitizeTournamentFormatConfig('swiss', {
+            numberOfRounds: formatConfig.numberOfRounds ?? defaultSwissRounds,
+          });
         }
       case 'group-knockout':
         return {
@@ -343,15 +351,17 @@ export default function NewTournamentPage() {
                   <input
                     id="swiss-rounds"
                     type="number"
-                    min={2}
-                    max={10}
-                    value={formatConfig.numberOfRounds || defaultSwissRounds}
-                    onChange={(e) =>
+                    min={MIN_SWISS_CONFIGURED_ROUNDS}
+                    max={MAX_SWISS_CONFIGURED_ROUNDS}
+                    value={formatConfig.numberOfRounds ?? defaultSwissRounds}
+                    onChange={(e) => {
+                      const raw = e.target.value.trim();
+                      const parsed = raw === '' ? Number.NaN : Number(raw);
                       setFormatConfig({
                         ...formatConfig,
-                        numberOfRounds: parseInt(e.target.value) || defaultSwissRounds,
-                      })
-                    }
+                        numberOfRounds: Number.isNaN(parsed) ? undefined : parsed,
+                      });
+                    }}
                     className={cn(
                       'w-32 rounded border border-gray-300 px-3 py-2',
                       'dark:border-gray-600 dark:bg-gray-700'

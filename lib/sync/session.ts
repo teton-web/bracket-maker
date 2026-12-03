@@ -17,8 +17,15 @@ export interface AuthoritativeSessionClient {
   getSession(options?: typeof AUTHORITATIVE_SESSION_OPTIONS): Promise<{ data?: unknown; error?: unknown }>;
 }
 
-export async function lookupSessionUserId(client: AuthoritativeSessionClient): Promise<string | null> {
+export type AuthoritativeSessionClientSource =
+  | AuthoritativeSessionClient
+  | (() => AuthoritativeSessionClient);
+
+export async function lookupSessionUserId(
+  clientOrFactory: AuthoritativeSessionClientSource
+): Promise<string | null> {
   try {
+    const client = typeof clientOrFactory === 'function' ? clientOrFactory() : clientOrFactory;
     const result = await client.getSession(AUTHORITATIVE_SESSION_OPTIONS);
     if (result?.error) return null;
     return sessionUserId(result?.data);
@@ -33,7 +40,10 @@ export async function lookupSessionUserId(client: AuthoritativeSessionClient): P
  * cookie cache, or null. Without auth env there is no session, and the Neon client is
  * never created (same rule as proxy.ts).
  */
-export async function getSessionUserId(): Promise<string | null> {
-  if (!isAuthConfigured(process.env)) return null;
-  return lookupSessionUserId(getAuth());
+export async function getSessionUserId(
+  getClient: () => AuthoritativeSessionClient = getAuth,
+  env: Record<string, string | undefined> = process.env
+): Promise<string | null> {
+  if (!isAuthConfigured(env)) return null;
+  return lookupSessionUserId(getClient);
 }
