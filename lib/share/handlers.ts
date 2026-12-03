@@ -1,6 +1,12 @@
+import { storeErrorResponse } from '@/lib/db/errors';
+import { readTextWithLimit } from '@/lib/http/body-limit';
+import { isJsonContentType, isTrustedOrigin } from '@/lib/http/request-origin';
 import { createShareSlug, isShareSlug } from '@/lib/share/slug';
 import type { ShareStore } from '@/lib/share/store';
 import { SYNC_ID_PATTERN } from '@/lib/sync/types';
+
+/** Largest POST body accepted by /api/shares (only carries `{ tournamentId }`). */
+export const MAX_SHARE_BODY_BYTES = 4_096;
 
 /**
  * /api/shares (BM-9): the owner creates, lists and revokes read-only links to one of
@@ -37,25 +43,43 @@ export async function listShares(deps: ShareDeps, request: Request): Promise<Res
   if (ctx instanceof Response) return ctx;
   const tournamentId = new URL(request.url).searchParams.get('tournamentId') ?? '';
   if (!SYNC_ID_PATTERN.test(tournamentId)) return error('not-found', 404);
-  if (!(await ctx.store.ownsTournament(ctx.ownerId, tournamentId))) return error('not-found', 404);
-  return json({ shares: await ctx.store.listActive(ctx.ownerId, tournamentId) });
+  try {
+    if (!(await ctx.store.ownsTournament(ctx.ownerId, tournamentId))) return error('not-found', 404);
+    return json({ shares: await ctx.store.listActive(ctx.ownerId, tournamentId) });
+  } catch (err) {
+    return storeErrorResponse('share.list', err);
+  }
 }
 
 /** POST /api/shares `{ tournamentId }`: a new link. The tournament must be synced to the caller's account. */
 export async function createShare(deps: ShareDeps, request: Request): Promise<Response> {
-  const ctx = await open(deps);
-  if (ctx instanceof Response) return ctx;
+  const ownerId = await deps.getUserId();
+  if (!ownerId) return error('unauthorized', 401);
+  if (!isTrustedOrigin(request)) return error('forbidden-origin', 403);
+  if (!isJsonContentType(request)) return error('unsupported-media-type', 415);
+  const store = deps.getStore();
+  if (!store) return error('sharing-unavailable', 503);
+
+  const read = await readTextWithLimit(request, MAX_SHARE_BODY_BYTES);
+  if (!read.ok) {
+    return error(read.reason === 'too-large' ? 'too-large' : 'invalid-body', read.reason === 'too-large' ? 413 : 400);
+  }
+
   let body: unknown;
   try {
-    body = await request.json();
+    body = JSON.parse(read.text);
   } catch {
     return error('invalid-json', 400);
   }
   const tournamentId = body && typeof body === 'object' ? (body as { tournamentId?: unknown }).tournamentId : undefined;
   if (typeof tournamentId !== 'string' || !SYNC_ID_PATTERN.test(tournamentId)) return error('invalid-tournament-id', 400);
-  if (!(await ctx.store.ownsTournament(ctx.ownerId, tournamentId))) return error('not-found', 404);
-  const share = await ctx.store.create(ctx.ownerId, tournamentId, (deps.newSlug ?? createShareSlug)());
-  return json({ share }, 201);
+  try {
+    if (!(await store.ownsTournament(ownerId, tournamentId))) return error('not-found', 404);
+    const share = await store.create(ownerId, tournamentId, (deps.newSlug ?? createShareSlug)());
+    return json({ share }, 201);
+  } catch (err) {
+    return storeErrorResponse('share.create', err);
+  }
 }
 
 /** DELETE /api/shares/[slug]: revoke. 404 when the caller has no active link with this slug. */
@@ -63,6 +87,10 @@ export async function revokeShare(deps: ShareDeps, slug: string): Promise<Respon
   const ctx = await open(deps);
   if (ctx instanceof Response) return ctx;
   if (!isShareSlug(slug)) return error('not-found', 404);
-  if (!(await ctx.store.revoke(ctx.ownerId, slug))) return error('not-found', 404);
-  return new Response(null, { status: 204, headers: NO_STORE });
+  try {
+    if (!(await ctx.store.revoke(ctx.ownerId, slug))) return error('not-found', 404);
+    return new Response(null, { status: 204, headers: NO_STORE });
+  } catch (err) {
+    return storeErrorResponse('share.revoke', err);
+  }
 }

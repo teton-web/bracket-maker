@@ -1,3 +1,5 @@
+import { storeErrorResponse } from '@/lib/db/errors';
+import { readTextWithLimit } from '@/lib/http/body-limit';
 import { PlayerListSchema, TournamentSchema } from '@/lib/validators';
 import type { Revision } from '@/lib/sync/engine';
 import type { SyncStore } from '@/lib/sync/store';
@@ -71,25 +73,33 @@ export function parseRevision(version: unknown, createdAt: unknown): Revision | 
 export async function listRecords(deps: SyncDeps, collection: string, request: Request): Promise<Response> {
   const ctx = await open(deps, collection, request);
   if (ctx instanceof Response) return ctx;
-  return json({ records: await ctx.store.list(ctx.collection, ctx.ownerId) });
+  try {
+    return json({ records: await ctx.store.list(ctx.collection, ctx.ownerId) });
+  } catch (err) {
+    return storeErrorResponse('sync.list', err);
+  }
 }
 
 export async function getRecord(deps: SyncDeps, collection: string, id: string, request: Request): Promise<Response> {
   const ctx = await open(deps, collection, request);
   if (ctx instanceof Response) return ctx;
   if (!SYNC_ID_PATTERN.test(id)) return error('not-found', 404);
-  const record = await ctx.store.get(ctx.collection, ctx.ownerId, id);
-  return record ? json({ record }) : error('not-found', 404);
+  try {
+    const record = await ctx.store.get(ctx.collection, ctx.ownerId, id);
+    return record ? json({ record }) : error('not-found', 404);
+  } catch (err) {
+    return storeErrorResponse('sync.get', err);
+  }
 }
 
 async function readBody(request: Request): Promise<{ data: unknown; base: Revision | null; editedAt?: Date } | Response> {
-  const declared = Number(request.headers.get('content-length') ?? '0');
-  if (declared > MAX_SYNC_BODY_BYTES) return error('too-large', 413);
-  const text = await request.text();
-  if (new TextEncoder().encode(text).length > MAX_SYNC_BODY_BYTES) return error('too-large', 413);
+  const read = await readTextWithLimit(request, MAX_SYNC_BODY_BYTES);
+  if (!read.ok) {
+    return error(read.reason === 'too-large' ? 'too-large' : 'invalid-body', read.reason === 'too-large' ? 413 : 400);
+  }
   let body: unknown;
   try {
-    body = JSON.parse(text);
+    body = JSON.parse(read.text);
   } catch {
     return error('invalid-json', 400);
   }
@@ -129,18 +139,22 @@ export async function putRecord(deps: SyncDeps, collection: string, id: string, 
   const write = { id, name, data: body.data, editedAt: body.editedAt };
   const { store, collection: c, ownerId } = ctx;
 
-  if (body.base) {
-    const updated = await store.update(c, ownerId, write, body.base);
-    if (updated) return json({ record: updated });
-  }
-  const current = body.base ? await store.get(c, ownerId, id) : null;
-  if (current) return json({ error: 'version-conflict', record: current }, 409);
+  try {
+    if (body.base) {
+      const updated = await store.update(c, ownerId, write, body.base);
+      if (updated) return json({ record: updated });
+    }
+    const current = body.base ? await store.get(c, ownerId, id) : null;
+    if (current) return json({ error: 'version-conflict', record: current }, 409);
 
-  const inserted = await store.insert(c, ownerId, write);
-  if (inserted) return json({ record: inserted }, 201);
-  // Someone else created it first (base null, or a re-create racing another write)
-  const existing = await store.get(c, ownerId, id);
-  return json({ error: 'version-conflict', record: existing }, 409);
+    const inserted = await store.insert(c, ownerId, write);
+    if (inserted) return json({ record: inserted }, 201);
+    // Someone else created it first (base null, or a re-create racing another write)
+    const existing = await store.get(c, ownerId, id);
+    return json({ error: 'version-conflict', record: existing }, 409);
+  } catch (err) {
+    return storeErrorResponse('sync.put', err);
+  }
 }
 
 /**
@@ -158,9 +172,13 @@ export async function deleteRecord(deps: SyncDeps, collection: string, id: strin
     expected = parseRevision(params.get('version'), params.get('createdAt')) ?? undefined;
     if (!expected) return error('invalid-base', 400);
   }
-  if (await ctx.store.remove(ctx.collection, ctx.ownerId, id, expected)) {
-    return new Response(null, { status: 204, headers: NO_STORE });
+  try {
+    if (await ctx.store.remove(ctx.collection, ctx.ownerId, id, expected)) {
+      return new Response(null, { status: 204, headers: NO_STORE });
+    }
+    const current = expected ? await ctx.store.get(ctx.collection, ctx.ownerId, id) : null;
+    return current ? json({ error: 'version-conflict', record: current }, 409) : error('not-found', 404);
+  } catch (err) {
+    return storeErrorResponse('sync.delete', err);
   }
-  const current = expected ? await ctx.store.get(ctx.collection, ctx.ownerId, id) : null;
-  return current ? json({ error: 'version-conflict', record: current }, 409) : error('not-found', 404);
 }

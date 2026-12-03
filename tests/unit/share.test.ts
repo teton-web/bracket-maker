@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { createShare, listShares, revokeShare } from '@/lib/share/handlers';
 import { createMemoryShareStore } from '@/lib/share/memory-store';
+import { renderShareImage } from '@/lib/share/og-image';
 import { loadSharedTournament } from '@/lib/share/server';
 import { SHARE_SLUG_BYTES, SHARE_SLUG_PATTERN, createShareSlug, isShareSlug, sharePath } from '@/lib/share/slug';
 import { summarizeTournament } from '@/lib/share/summary';
@@ -59,8 +60,16 @@ function setup() {
   return { sync, shares, deps };
 }
 
-const post = (body: unknown) =>
-  new Request('http://localhost/api/shares', { method: 'POST', body: typeof body === 'string' ? body : JSON.stringify(body) });
+const post = (body: unknown, headers: Record<string, string> = {}) =>
+  new Request('http://localhost/api/shares', {
+    method: 'POST',
+    headers: {
+      Origin: 'http://localhost',
+      'Content-Type': 'application/json',
+      ...headers,
+    },
+    body: typeof body === 'string' ? body : JSON.stringify(body),
+  });
 const list = (tournamentId: string) => new Request(`http://localhost/api/shares?tournamentId=${tournamentId}`);
 
 describe('share API', () => {
@@ -160,6 +169,39 @@ describe('loadSharedTournament (/t/[slug])', () => {
     await sync.insert('tournaments', ALICE, { id: 't1', name: 'x', data: { id: 't1', format: 'future' } });
     const { share } = await (await createShare(deps(ALICE), post({ tournamentId: 't1' }))).json();
     expect(await loadSharedTournament(share.slug, () => shares)).toBeNull();
+  });
+
+  test('fails closed to 404 on page loader and OG image when stored matches have out-of-range rounds', async () => {
+    const { sync, shares, deps } = setup();
+    const invalidStored = tournamentData('t1', 'Stored Cup', {
+      format: 'single-elimination',
+      matches: [
+        {
+          id: 'w-bad',
+          bracket: 'winners',
+          round: 500,
+          position: 1,
+          player1Id: 't1-p1',
+          player2Id: 't1-p2',
+          player1Score: null,
+          player2Score: null,
+          winnerId: null,
+          isBye: false,
+          nextMatchId: null,
+          nextMatchPosition: null,
+          loserNextMatchId: null,
+          loserNextMatchPosition: null,
+        },
+      ],
+    });
+    await sync.insert('tournaments', ALICE, { id: 't1', name: 'Stored Cup', data: invalidStored });
+    const { share } = await (await createShare(deps(ALICE), post({ tournamentId: 't1' }))).json();
+
+    expect(await loadSharedTournament(share.slug, () => shares)).toBeNull();
+    const ogResponse = await renderShareImage(share.slug, (s) => loadSharedTournament(s, () => shares));
+    expect(ogResponse.status).toBe(404);
+    expect(ogResponse.headers.get('cache-control')).toBe('no-store');
+    expect(await ogResponse.text()).not.toContain('Stored Cup');
   });
 });
 

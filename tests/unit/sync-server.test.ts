@@ -219,6 +219,29 @@ describe('records', () => {
     expect((await alice.put('tournaments', 't1', { id: 't1' }, null)).status).toBe(400);
     expect((await alice.put('tournaments', 't1', tournamentData('t2'), null)).status).toBe(400);
     expect((await alice.put('player-lists', 't1', tournamentData('t1'), null)).status).toBe(400);
+    // Out-of-range match round rejected on sync
+    const outOfRange = tournamentData('t1', 'Bounded', {
+      format: 'single-elimination',
+      matches: [
+        {
+          id: 'w-out-of-range',
+          bracket: 'winners',
+          round: 5,
+          position: 1,
+          player1Id: 't1-p1',
+          player2Id: 't1-p2',
+          player1Score: null,
+          player2Score: null,
+          winnerId: null,
+          isBye: false,
+          nextMatchId: null,
+          nextMatchPosition: null,
+          loserNextMatchId: null,
+          loserNextMatchPosition: null,
+        },
+      ],
+    });
+    expect((await alice.put('tournaments', 't1', outOfRange, null)).status).toBe(400);
     // Too large
     const big = tournamentData('t1', 'x'.repeat(MAX_SYNC_BODY_BYTES));
     expect((await alice.put('tournaments', 't1', big, null)).status).toBe(413);
