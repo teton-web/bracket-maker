@@ -178,14 +178,18 @@ export function SyncProvider({
     let dismissed = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
 
-    const migrated = migrateLegacyAccountStorage(window.localStorage, userId);
-    if (migrated.tournaments) {
-      reloadTournamentsRef.current(userId);
-      announceDataChange(SYNCED_DATA_APPLIED_EVENT, 'tournaments', undefined, userId);
-    }
-    if (migrated.playerLists) {
-      announceDataChange(SYNCED_DATA_APPLIED_EVENT, 'player-lists', undefined, userId);
-    }
+    const ensureLegacyMigration = () => {
+      const migrated = migrateLegacyAccountStorage(window.localStorage, userId);
+      if (migrated.tournaments) {
+        reloadTournamentsRef.current(userId);
+        announceDataChange(SYNCED_DATA_APPLIED_EVENT, 'tournaments', undefined, userId);
+      }
+      if (migrated.playerLists) {
+        announceDataChange(SYNCED_DATA_APPLIED_EVENT, 'player-lists', undefined, userId);
+      }
+    };
+
+    ensureLegacyMigration();
 
     const locals: Record<SyncCollection, LocalCollection> = {
       tournaments: {
@@ -251,6 +255,7 @@ export function SyncProvider({
       publish({ status: 'syncing', detail: null });
       let outcome: SyncOutcome;
       try {
+        ensureLegacyMigration();
         outcome = await runSyncPass(deps);
       } catch (error) {
         console.error('Sync failed:', error);

@@ -3,12 +3,12 @@ import { act, createElement, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { SyncProvider, useSync } from '@/components/sync/SyncProvider';
 import { TournamentProvider, useTournament } from '@/contexts/TournamentContext';
-import { STORAGE_KEY, storageKeyFor } from '@/lib/storage';
+import { PLAYER_LISTS_STORAGE_KEY, STORAGE_KEY, storageKeyFor } from '@/lib/storage';
 import { hashRecord } from '@/lib/sync/hash';
 import { createMemorySyncStore } from '@/lib/sync/memory-store';
-import { emptySyncMeta, syncMetaKey } from '@/lib/sync/meta';
+import { emptySyncMeta, loadSyncMeta, syncMetaKey } from '@/lib/sync/meta';
 import type { Tournament } from '@/types/tournament';
-import { inProcessApi, tournamentData } from './helpers/sync';
+import { inProcessApi, playerListData, tournamentData } from './helpers/sync';
 
 interface FakeNode {
   nodeType: number;
@@ -330,6 +330,103 @@ describe('legacy storage migration on first sign-in after upgrade', () => {
     expect(observedTournaments.map((t) => ({ id: t.id, name: t.name }))).toEqual([
       { id: 't-late', name: 'Migrated After Mount' },
     ]);
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  test('migrates legacy unhashed pending tournaments and player lists before the first sync pass', async () => {
+    const env = installBrowserEnv();
+    activeCleanup = env.cleanup;
+
+    const pendingTournament = tournamentData('t-pending', 'Legacy Offline Cup');
+    const pendingList = playerListData('l-pending', 'Legacy Offline Roster');
+    const store = createMemorySyncStore();
+
+    // Legacy pre-upgrade state: only pending IDs recorded without tracked or change hashes
+    const meta = emptySyncMeta();
+    meta.collections.tournaments.pending = ['t-pending'];
+    meta.collections['player-lists'].pending = ['l-pending'];
+    env.storage.setItem(syncMetaKey('alice'), JSON.stringify(meta));
+    env.storage.setItem(STORAGE_KEY, JSON.stringify([pendingTournament]));
+    env.storage.setItem(PLAYER_LISTS_STORAGE_KEY, JSON.stringify([pendingList]));
+
+    let online = false;
+    const session = createSessionController({ data: null, isPending: false });
+    let observedTournaments: Tournament[] = [];
+    let observedStatus = 'signed-out';
+    let triggerSync: (() => void) | null = null;
+
+    function Observer() {
+      const { tournaments } = useTournament();
+      const { status, syncNow } = useSync();
+      observedTournaments = tournaments;
+      observedStatus = status;
+      triggerSync = syncNow;
+      return null;
+    }
+
+    const root = createRoot(env.container);
+    await act(async () => {
+      root.render(
+        createElement(
+          TournamentProvider,
+          { useSession: session.useSession },
+          createElement(
+            SyncProvider,
+            {
+              useSession: session.useSession,
+              createApi: (userId: string) =>
+                inProcessApi(
+                  { getUserId: async () => userId, getStore: () => store },
+                  userId,
+                  { online: () => online }
+                ),
+            },
+            createElement(Observer)
+          )
+        )
+      );
+    });
+
+    // Sign in while API is unreachable: migration copies both records and preserves pending notes
+    await act(async () => {
+      session.setSession({ data: { user: { id: 'alice' } }, isPending: false });
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    });
+
+    expect(observedStatus).toBe('offline');
+    expect(observedTournaments.map((t) => ({ id: t.id, name: t.name }))).toEqual([
+      { id: 't-pending', name: 'Legacy Offline Cup' },
+    ]);
+    expect(
+      (JSON.parse(env.storage.getItem(storageKeyFor('tournaments', 'alice')) ?? '[]') as { id: string }[]).map((x) => x.id)
+    ).toEqual(['t-pending']);
+    expect(
+      (JSON.parse(env.storage.getItem(storageKeyFor('player-lists', 'alice')) ?? '[]') as { id: string }[]).map((x) => x.id)
+    ).toEqual(['l-pending']);
+
+    const metaAfterOfflinePass = loadSyncMeta(env.storage, 'alice');
+    expect(metaAfterOfflinePass.collections.tournaments.pending).toEqual(['t-pending']);
+    expect(metaAfterOfflinePass.collections.tournaments.changes['t-pending']?.hash).toBe(hashRecord(pendingTournament));
+    expect(metaAfterOfflinePass.collections['player-lists'].pending).toEqual(['l-pending']);
+    expect(metaAfterOfflinePass.collections['player-lists'].changes['l-pending']?.hash).toBe(hashRecord(pendingList));
+
+    // Reconnect and sync: both records upload to the owner's account
+    online = true;
+    await act(async () => {
+      triggerSync?.();
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    });
+
+    expect(observedStatus).toBe('synced');
+    expect((await store.get('tournaments', 'alice', 't-pending'))?.name).toBe('Legacy Offline Cup');
+    expect((await store.get('player-lists', 'alice', 'l-pending'))?.name).toBe('Legacy Offline Roster');
 
     await act(async () => {
       root.unmount();

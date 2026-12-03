@@ -9,9 +9,9 @@ import {
 } from '@/lib/storage';
 import type { CollectionSyncState, LocalItem } from '@/lib/sync/engine';
 import { hashRecord } from '@/lib/sync/hash';
-import { loadSyncMeta, type MetaStorage } from '@/lib/sync/meta';
+import { idsOwnedByOtherUsers, loadSyncMeta, saveSyncMeta, type MetaStorage } from '@/lib/sync/meta';
 import type { LocalCollection } from '@/lib/sync/runner';
-import type { SyncRecord } from '@/lib/sync/types';
+import type { SyncCollection, SyncRecord } from '@/lib/sync/types';
 
 /** The JSON form stored in localStorage and sent to the sync API. */
 export function serializeTournament(tournament: Tournament): Record<string, unknown> {
@@ -123,57 +123,172 @@ function matchesSignedInHash(state: CollectionSyncState, id: string, hash: strin
   return false;
 }
 
+function isLegacyPendingWithoutHash(
+  state: CollectionSyncState,
+  id: string,
+  ownedByOthers: ReadonlySet<string>
+): boolean {
+  if (!state.pending.includes(id)) return false;
+  if (state.tracked[id]) return false;
+  const change = state.changes[id];
+  if (change && change.hash !== '') return false;
+  return !ownedByOthers.has(id);
+}
+
+function hasLegacyPendingWithoutHash(
+  state: CollectionSyncState,
+  ownedByOthers: ReadonlySet<string>
+): boolean {
+  return state.pending.some((id) => isLegacyPendingWithoutHash(state, id, ownedByOthers));
+}
+
+function migrateCollection(
+  storage: MetaStorage,
+  userId: string,
+  collection: SyncCollection,
+  state: CollectionSyncState,
+  readValidItems: (raw: unknown) => { id: string; data: Record<string, unknown> }[],
+  now: () => number
+): { migrated: boolean; nextState: CollectionSyncState; stateChanged: boolean } {
+  const accountKey = storageKeyFor(collection, userId);
+  const accountExists = storage.getItem(accountKey) !== null;
+  const ownedByOthers = idsOwnedByOtherUsers(storage, userId, collection);
+  const hasLegacyPending = hasLegacyPendingWithoutHash(state, ownedByOthers);
+
+  if (!accountExists && !hasSignedInHashes(state) && !hasLegacyPending) {
+    return { migrated: false, nextState: state, stateChanged: false };
+  }
+  if (accountExists && !hasLegacyPending) {
+    return { migrated: false, nextState: state, stateChanged: false };
+  }
+
+  let existingRaw: unknown[] = [];
+  const existingIds = new Set<string>();
+  if (accountExists) {
+    const parsedExisting = readJsonFrom(storage, accountKey);
+    if (!Array.isArray(parsedExisting)) {
+      return { migrated: false, nextState: state, stateChanged: false };
+    }
+    existingRaw = parsedExisting;
+    for (const item of readValidItems(parsedExisting)) {
+      existingIds.add(item.id);
+    }
+    for (const entry of parsedExisting) {
+      if (entry && typeof entry === 'object' && 'id' in entry && typeof (entry as { id?: unknown }).id === 'string') {
+        existingIds.add((entry as { id: string }).id);
+      }
+    }
+  }
+
+  const guestItems = readValidItems(readJsonFrom(storage, storageKeyFor(collection, null)));
+  const toAdd: Record<string, unknown>[] = [];
+  const legacyPendingHashes: { id: string; hash: string }[] = [];
+  const seenIds = new Set<string>(existingIds);
+
+  for (const { id, data } of guestItems) {
+    if (seenIds.has(id)) continue;
+    const hash = hashRecord(data);
+    if (!accountExists && matchesSignedInHash(state, id, hash)) {
+      seenIds.add(id);
+      toAdd.push(data);
+      continue;
+    }
+    if (isLegacyPendingWithoutHash(state, id, ownedByOthers)) {
+      seenIds.add(id);
+      toAdd.push(data);
+      legacyPendingHashes.push({ id, hash });
+    }
+  }
+
+  if (toAdd.length === 0) {
+    return { migrated: false, nextState: state, stateChanged: false };
+  }
+
+  try {
+    storage.setItem(accountKey, JSON.stringify(accountExists ? [...existingRaw, ...toAdd] : toAdd));
+  } catch (error) {
+    console.error(`Could not migrate account ${collection}:`, error);
+    return { migrated: false, nextState: state, stateChanged: false };
+  }
+
+  if (legacyPendingHashes.length === 0) {
+    return { migrated: true, nextState: state, stateChanged: false };
+  }
+
+  const timestamp = now();
+  const changes = { ...state.changes };
+  for (const { id, hash } of legacyPendingHashes) {
+    const previous = changes[id];
+    changes[id] = { at: previous?.at ?? timestamp, hash };
+  }
+  return {
+    migrated: true,
+    nextState: { ...state, changes },
+    stateChanged: true,
+  };
+}
+
 /**
- * One-time migration for accounts that synced under older builds sharing the guest keys.
- * Copies only records whose content matches this account's tracked hash or recorded change
- * hash into the account's dedicated working copy; any guest-modified or unverified copy is skipped.
+ * Migration for accounts that synced under older builds sharing the guest keys.
+ * Copies records whose content matches this account's tracked hash or recorded change
+ * hash into the account's dedicated working copy, and migrates unambiguously owned legacy
+ * pending records that have no tracked or non-empty change hash while recording their hash.
+ * Records whose content does not match an existing tracked or recorded change hash are skipped.
  */
-export function migrateLegacyAccountStorage(storage: MetaStorage, userId: string): {
+export function migrateLegacyAccountStorage(
+  storage: MetaStorage,
+  userId: string,
+  now: () => number = Date.now
+): {
   tournaments: boolean;
   playerLists: boolean;
 } {
   const meta = loadSyncMeta(storage, userId);
-  let migratedTournaments = false;
-  let migratedPlayerLists = false;
 
-  const tournamentKey = storageKeyFor('tournaments', userId);
-  if (storage.getItem(tournamentKey) === null) {
-    const state = meta.collections.tournaments;
-    if (hasSignedInHashes(state)) {
-      const guestItems = partitionTournaments(readJsonFrom(storage, storageKeyFor('tournaments', null))).valid;
-      const owned = guestItems
-        .map(serializeTournament)
-        .filter((data) => matchesSignedInHash(state, data.id as string, hashRecord(data)));
-      if (owned.length > 0) {
-        try {
-          storage.setItem(tournamentKey, JSON.stringify(owned));
-          migratedTournaments = true;
-        } catch (error) {
-          console.error('Could not migrate account tournaments:', error);
-        }
-      }
+  const tournamentsResult = migrateCollection(
+    storage,
+    userId,
+    'tournaments',
+    meta.collections.tournaments,
+    (raw) =>
+      partitionTournaments(raw).valid.map((tournament) => ({
+        id: tournament.id,
+        data: serializeTournament(tournament),
+      })),
+    now
+  );
+
+  const playerListsResult = migrateCollection(
+    storage,
+    userId,
+    'player-lists',
+    meta.collections['player-lists'],
+    (raw) =>
+      Array.isArray(raw)
+        ? raw
+            .map(parsePlayerList)
+            .filter((list): list is PlayerList => list !== null)
+            .map((list) => ({ id: list.id, data: serializePlayerList(list) }))
+        : [],
+    now
+  );
+
+  if (tournamentsResult.stateChanged || playerListsResult.stateChanged) {
+    try {
+      saveSyncMeta(storage, userId, {
+        ...meta,
+        collections: {
+          tournaments: tournamentsResult.nextState,
+          'player-lists': playerListsResult.nextState,
+        },
+      });
+    } catch (error) {
+      console.error('Could not save migrated sync state:', error);
     }
   }
 
-  const listKey = storageKeyFor('player-lists', userId);
-  if (storage.getItem(listKey) === null) {
-    const state = meta.collections['player-lists'];
-    if (hasSignedInHashes(state)) {
-      const raw = readJsonFrom(storage, storageKeyFor('player-lists', null));
-      const guestItems = Array.isArray(raw) ? raw.map(parsePlayerList).filter((l): l is PlayerList => l !== null) : [];
-      const owned = guestItems
-        .map(serializePlayerList)
-        .filter((data) => matchesSignedInHash(state, data.id as string, hashRecord(data)));
-      if (owned.length > 0) {
-        try {
-          storage.setItem(listKey, JSON.stringify(owned));
-          migratedPlayerLists = true;
-        } catch (error) {
-          console.error('Could not migrate account player lists:', error);
-        }
-      }
-    }
-  }
-
-  return { tournaments: migratedTournaments, playerLists: migratedPlayerLists };
+  return {
+    tournaments: tournamentsResult.migrated,
+    playerLists: playerListsResult.migrated,
+  };
 }
