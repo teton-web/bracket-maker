@@ -2,6 +2,14 @@ import { isSharePath } from '@/lib/share/privacy';
 
 const GUARDED_HISTORY_METHOD = Symbol('leetlytics-share-guard');
 
+/**
+ * Fallback delay before releasing the in-flight share-navigation latch if the
+ * tracked document never unloads (`pagehide` never fires) — e.g. 204 No
+ * Content, downloads, ERR_ABORTED, or Escape/Stop in browsers without the
+ * Navigation API.
+ */
+export const DEFAULT_NAVIGATION_RECOVERY_MS = 250;
+
 export type HistoryStateMethod = (data: unknown, unused: string, url?: string | URL | null) => void;
 type GuardedHistoryMethod = HistoryStateMethod & { [GUARDED_HISTORY_METHOD]?: true };
 
@@ -48,6 +56,52 @@ export interface ShareGuardPageShowEvent {
   readonly persisted: boolean;
 }
 
+export interface ShareGuardPageHideEvent {
+  readonly persisted: boolean;
+}
+
+export interface ShareGuardAbortSignal {
+  readonly aborted: boolean;
+  addEventListener(
+    type: 'abort',
+    listener: () => void,
+    options?: boolean | AddEventListenerOptions
+  ): void;
+  removeEventListener(
+    type: 'abort',
+    listener: () => void,
+    options?: boolean | EventListenerOptions
+  ): void;
+}
+
+export interface ShareGuardNavigateEvent {
+  readonly defaultPrevented?: boolean;
+  readonly signal?: ShareGuardAbortSignal;
+}
+
+export interface ShareGuardNavigation {
+  addEventListener(
+    type: 'navigate',
+    listener: (event: ShareGuardNavigateEvent) => void,
+    options?: boolean | AddEventListenerOptions
+  ): void;
+  addEventListener(
+    type: 'navigateerror',
+    listener: () => void,
+    options?: boolean | AddEventListenerOptions
+  ): void;
+  removeEventListener(
+    type: 'navigate',
+    listener: (event: ShareGuardNavigateEvent) => void,
+    options?: boolean | EventListenerOptions
+  ): void;
+  removeEventListener(
+    type: 'navigateerror',
+    listener: () => void,
+    options?: boolean | EventListenerOptions
+  ): void;
+}
+
 export interface ShareGuardDocument {
   querySelectorAll(selector: string): Iterable<ShareGuardRemovableNode>;
   addEventListener(
@@ -65,6 +119,7 @@ export interface ShareGuardDocument {
 export interface ShareGuardWindow {
   readonly location: ShareGuardLocation;
   readonly history: ShareGuardHistory;
+  readonly navigation?: ShareGuardNavigation;
   addEventListener(
     type: 'popstate',
     listener: (event: ShareGuardPopStateEvent) => void,
@@ -73,6 +128,11 @@ export interface ShareGuardWindow {
   addEventListener(
     type: 'pageshow',
     listener: (event: ShareGuardPageShowEvent) => void,
+    options?: boolean | AddEventListenerOptions
+  ): void;
+  addEventListener(
+    type: 'pagehide',
+    listener: (event: ShareGuardPageHideEvent) => void,
     options?: boolean | AddEventListenerOptions
   ): void;
   removeEventListener(
@@ -83,6 +143,11 @@ export interface ShareGuardWindow {
   removeEventListener(
     type: 'pageshow',
     listener: (event: ShareGuardPageShowEvent) => void,
+    options?: boolean | EventListenerOptions
+  ): void;
+  removeEventListener(
+    type: 'pagehide',
+    listener: (event: ShareGuardPageHideEvent) => void,
     options?: boolean | EventListenerOptions
   ): void;
 }
@@ -98,6 +163,13 @@ export interface LeetLyticsShareGuardOptions {
    * `pagehide`/`visibilitychange` beacons cannot read the share slug.
    */
   nativeReplaceState?: HistoryStateMethod;
+  /**
+   * Milliseconds after forcing a share document navigation to release the latch
+   * if the current document remains mounted without firing `pagehide`.
+   */
+  navigationRecoveryMs?: number;
+  setTimeout?: (callback: () => void, ms: number) => unknown;
+  clearTimeout?: (handle: unknown) => void;
 }
 
 export interface LeetLyticsShareGuard {
@@ -170,10 +242,34 @@ export function createLeetLyticsShareGuard(options: LeetLyticsShareGuardOptions)
   const nativeReplaceState =
     options.nativeReplaceState ??
     (typeof History !== 'undefined' ? History.prototype.replaceState : undefined);
+  const recoveryMs =
+    typeof options.navigationRecoveryMs === 'number' &&
+    Number.isFinite(options.navigationRecoveryMs) &&
+    options.navigationRecoveryMs >= 0
+      ? options.navigationRecoveryMs
+      : DEFAULT_NAVIGATION_RECOVERY_MS;
+  const scheduleTimeout: (callback: () => void, ms: number) => unknown =
+    options.setTimeout ?? ((callback, ms) => globalThis.setTimeout(callback, ms));
+  const cancelTimeout: (handle: unknown) => void =
+    options.clearTimeout ??
+    ((handle) => globalThis.clearTimeout(handle as ReturnType<typeof setTimeout>));
+  const navigation =
+    win.navigation &&
+    typeof win.navigation.addEventListener === 'function' &&
+    typeof win.navigation.removeEventListener === 'function'
+      ? win.navigation
+      : null;
   const selector = buildLeetLyticsSelector(scriptId, scriptSrc);
 
   let injected = false;
   let navigatingToShare = false;
+  let disposed = false;
+  let capturingNavigation = false;
+  let capturedNavigateEvent: ShareGuardNavigateEvent | null = null;
+  let pageHiddenForNavigation = false;
+  let recoveryTimer: unknown = null;
+  let hasRecoveryTimer = false;
+  let activeAbortSignal: ShareGuardAbortSignal | null = null;
   const wrappedHistoryEntries: Array<{
     method: 'pushState' | 'replaceState';
     wrapper: GuardedHistoryMethod;
@@ -197,9 +293,59 @@ export function createLeetLyticsShareGuard(options: LeetLyticsShareGuardOptions)
     }
   }
 
+  function clearRecoveryTimer(): void {
+    if (!hasRecoveryTimer) return;
+    const handle = recoveryTimer;
+    hasRecoveryTimer = false;
+    recoveryTimer = null;
+    cancelTimeout(handle);
+  }
+
+  function onNavigationAbort(): void {
+    if (capturingNavigation) return;
+    resetNavigationLatch();
+  }
+
+  function detachAbortSignal(): void {
+    if (!activeAbortSignal) return;
+    activeAbortSignal.removeEventListener('abort', onNavigationAbort);
+    activeAbortSignal = null;
+  }
+
+  function clearPendingRecovery(): void {
+    clearRecoveryTimer();
+    detachAbortSignal();
+  }
+
+  function resetNavigationLatch(): void {
+    clearPendingRecovery();
+    if (disposed || !navigatingToShare) return;
+    navigatingToShare = false;
+    ensureHistoryGuard();
+  }
+
+  function scheduleNavigationRecovery(): void {
+    if (disposed || !navigatingToShare || pageHiddenForNavigation) return;
+    clearRecoveryTimer();
+    hasRecoveryTimer = true;
+    recoveryTimer = scheduleTimeout(() => {
+      hasRecoveryTimer = false;
+      recoveryTimer = null;
+      resetNavigationLatch();
+    }, recoveryMs);
+  }
+
+  function consumeCapturedNavigationAborted(): boolean {
+    const event = capturedNavigateEvent;
+    capturedNavigateEvent = null;
+    return Boolean(event?.defaultPrevented || activeAbortSignal?.aborted);
+  }
+
   function forceDocumentNavigation(targetHref: string, mode: 'assign' | 'replace'): void {
-    if (navigatingToShare) return;
+    if (navigatingToShare || disposed) return;
     navigatingToShare = true;
+    pageHiddenForNavigation = false;
+    clearPendingRecovery();
     removeNodes();
 
     if (isSharePath(win.location.pathname) && nativeReplaceState) {
@@ -210,11 +356,33 @@ export function createLeetLyticsShareGuard(options: LeetLyticsShareGuardOptions)
       }
     }
 
-    if (mode === 'assign') {
-      win.location.assign(targetHref);
-    } else {
-      win.location.replace(targetHref);
+    let abortedDuringStart = false;
+    capturingNavigation = true;
+    capturedNavigateEvent = null;
+    try {
+      if (mode === 'assign') {
+        win.location.assign(targetHref);
+      } else {
+        win.location.replace(targetHref);
+      }
+    } catch (error) {
+      resetNavigationLatch();
+      throw error;
+    } finally {
+      capturingNavigation = false;
+      abortedDuringStart = consumeCapturedNavigationAborted();
     }
+
+    if (!navigatingToShare || abortedDuringStart) {
+      clearPendingRecovery();
+      navigatingToShare = false;
+      if (!disposed) {
+        ensureHistoryGuard();
+      }
+      return;
+    }
+
+    scheduleNavigationRecovery();
   }
 
   function wrapHistoryMethod(method: 'pushState' | 'replaceState'): void {
@@ -246,6 +414,7 @@ export function createLeetLyticsShareGuard(options: LeetLyticsShareGuardOptions)
   }
 
   function ensureHistoryGuard(): void {
+    if (disposed) return;
     wrapHistoryMethod('pushState');
     wrapHistoryMethod('replaceState');
   }
@@ -260,10 +429,36 @@ export function createLeetLyticsShareGuard(options: LeetLyticsShareGuardOptions)
     forceDocumentNavigation(win.location.href, 'replace');
   };
 
+  const onPageHide = () => {
+    pageHiddenForNavigation = true;
+    clearPendingRecovery();
+  };
+
   const onPageShow = (event: ShareGuardPageShowEvent) => {
     if (!event.persisted) return;
+    pageHiddenForNavigation = false;
+    clearPendingRecovery();
     navigatingToShare = false;
     ensureHistoryGuard();
+  };
+
+  const onNavigate = (event: ShareGuardNavigateEvent) => {
+    if (!capturingNavigation) return;
+    capturedNavigateEvent = event;
+    const signal = event.signal;
+    if (!signal || typeof signal.addEventListener !== 'function') return;
+    if (signal.aborted) {
+      navigatingToShare = false;
+      return;
+    }
+    detachAbortSignal();
+    activeAbortSignal = signal;
+    signal.addEventListener('abort', onNavigationAbort, { once: true });
+  };
+
+  const onNavigateError = () => {
+    if (capturingNavigation || !navigatingToShare) return;
+    resetNavigationLatch();
   };
 
   const onClick = (event: ShareGuardClickEvent) => {
@@ -292,10 +487,15 @@ export function createLeetLyticsShareGuard(options: LeetLyticsShareGuardOptions)
 
   win.addEventListener('popstate', onPopState, true);
   win.addEventListener('pageshow', onPageShow, true);
+  win.addEventListener('pagehide', onPageHide, true);
   doc.addEventListener('click', onClick, true);
+  if (navigation) {
+    navigation.addEventListener('navigate', onNavigate);
+    navigation.addEventListener('navigateerror', onNavigateError);
+  }
 
   function enforceForPathname(pathname: string | null | undefined): boolean {
-    if (navigatingToShare || !isActive()) return false;
+    if (navigatingToShare || disposed || !isActive()) return false;
     const shareLocation = isSharePath(win.location.pathname);
     const sharePathname = isSharePath(pathname);
     if (!shareLocation && !sharePathname) return false;
@@ -307,9 +507,17 @@ export function createLeetLyticsShareGuard(options: LeetLyticsShareGuardOptions)
   }
 
   function dispose(): void {
+    disposed = true;
+    clearPendingRecovery();
+    navigatingToShare = false;
     win.removeEventListener('popstate', onPopState, true);
     win.removeEventListener('pageshow', onPageShow, true);
+    win.removeEventListener('pagehide', onPageHide, true);
     doc.removeEventListener('click', onClick, true);
+    if (navigation) {
+      navigation.removeEventListener('navigate', onNavigate);
+      navigation.removeEventListener('navigateerror', onNavigateError);
+    }
     while (wrappedHistoryEntries.length > 0) {
       const entry = wrappedHistoryEntries.pop()!;
       if (win.history[entry.method] === entry.wrapper) {

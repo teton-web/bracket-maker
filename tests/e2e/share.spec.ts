@@ -288,6 +288,124 @@ test.describe('Public share pages', () => {
     expect(documentNavigations).toEqual(['/t']);
   });
 
+  test('recovers the LeetLytics share guard after a 204 or cancelled share navigation without pageshow', async ({
+    page,
+  }) => {
+    const leetlyticsSrc = 'https://leetlytics.com/js/leetlytics.js';
+    const leetlyticsRequests: string[] = [];
+    const documentNavigations: string[] = [];
+
+    await page.route('https://leetlytics.com/**', async (route) => {
+      leetlyticsRequests.push(route.request().url());
+      await route.fulfill({ status: 200, contentType: 'application/javascript', body: '' });
+    });
+
+    page.on('response', (res) => {
+      if (res.request().isNavigationRequest()) {
+        documentNavigations.push(new URL(res.url()).pathname);
+      }
+    });
+
+    await page.goto('/');
+    await expect(page.locator(`script[src="${leetlyticsSrc}"]`)).toHaveCount(1);
+    await expect.poll(() => leetlyticsRequests).toContain(leetlyticsSrc);
+
+    // 1. Fulfill a forced share navigation with 204 No Content so the tracked document stays
+    //    mounted without unloading or firing pageshow. Recovery must happen automatically.
+    const noContentSlug = randomSlug();
+    await page.route(`**/t/${noContentSlug}`, (route) => route.fulfill({ status: 204, body: '' }));
+
+    const noContentAttempt = page.waitForResponse(
+      (res) => res.request().isNavigationRequest() && new URL(res.url()).pathname === `/t/${noContentSlug}`
+    );
+    await page.evaluate((target) => {
+      window.history.pushState(null, '', target);
+    }, `/t/${noContentSlug}`);
+    expect((await noContentAttempt).status()).toBe(204);
+
+    // Without dispatching a synthetic pageshow, pushState, replaceState, Back/Forward, and SPA
+    // links all resume once the guard recovers.
+    documentNavigations.length = 0;
+    await expect
+      .poll(async () => {
+        await page.evaluate(() => {
+          window.history.pushState(null, '', '/players');
+        });
+        return new URL(page.url()).pathname;
+      })
+      .toBe('/players');
+
+    await page.evaluate(() => {
+      window.history.replaceState(null, '', '/players?recovered=1');
+    });
+    expect(new URL(page.url()).search).toBe('?recovered=1');
+
+    await page.goBack();
+    await expect(page).toHaveURL(/\/$/);
+    await page.getByRole('link', { name: /Players/i }).first().click();
+    await expect(page).toHaveURL(/\/players$/);
+    await page.goBack();
+    await expect(page).toHaveURL(/\/$/);
+    expect(documentNavigations).toEqual([]);
+
+    // 2. Cancelling an in-flight forced share navigation (window.stop(), same abort path as Escape)
+    //    releases the latch immediately without waiting for the fallback timer or pageshow.
+    const cancelledSlug = randomSlug();
+    let releaseCancelledRoute = () => {};
+    await page.route(`**/t/${cancelledSlug}`, async (route) => {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 600);
+        releaseCancelledRoute = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+      });
+      await route.fulfill({ status: 204, body: '' }).catch(() => {});
+    });
+
+    const cancelCheck = await page.evaluate((target) => {
+      return new Promise<{ beforeStop: string; afterStop: string }>((resolve) => {
+        window.history.pushState(null, '', target);
+        setTimeout(() => {
+          window.history.pushState(null, '', '/ignored-while-pending');
+          const beforeStop = window.location.pathname;
+          window.stop();
+          window.history.pushState(null, '', '/players');
+          const afterStop = window.location.pathname;
+          resolve({ beforeStop, afterStop });
+        }, 40);
+      });
+    }, `/t/${cancelledSlug}`);
+    releaseCancelledRoute();
+
+    expect(cancelCheck.beforeStop).toBe('/');
+    expect(cancelCheck.afterStop).toBe('/players');
+    await page.evaluate(() => {
+      window.history.replaceState(null, '', '/');
+    });
+    expect(new URL(page.url()).pathname).toBe('/');
+
+    // 3. Retrying a share-link click after recovery still forces a clean document navigation.
+    const retrySlug = randomSlug();
+    await page.evaluate((href) => {
+      const link = document.createElement('a');
+      link.href = href;
+      link.textContent = 'Retry share link';
+      link.dataset.testid = 'retry-share-link';
+      document.body.appendChild(link);
+    }, `/t/${retrySlug}`);
+
+    documentNavigations.length = 0;
+    const retryNav = page.waitForResponse(
+      (res) => res.request().isNavigationRequest() && new URL(res.url()).pathname === `/t/${retrySlug}`
+    );
+    await page.getByTestId('retry-share-link').click();
+    expect((await retryNav).status()).toBe(404);
+    await page.waitForURL((url) => url.pathname === `/t/${retrySlug}`, { waitUntil: 'domcontentloaded' });
+    await expect(page.locator(`script[src="${leetlyticsSrc}"]`)).toHaveCount(0);
+    expect(documentNavigations).toEqual([`/t/${retrySlug}`]);
+  });
+
   test('resets the LeetLytics share guard after a persisted pageshow (bfcache restore)', async ({ page }) => {
     const leetlyticsSrc = 'https://leetlytics.com/js/leetlytics.js';
     const leetlyticsRequests: string[] = [];
@@ -308,8 +426,8 @@ test.describe('Public share pages', () => {
     await expect(page.locator(`script[src="${leetlyticsSrc}"]`)).toHaveCount(1);
     await expect.poll(() => leetlyticsRequests).toContain(leetlyticsSrc);
 
-    // Fulfill the forced share navigation with 204 No Content so Chromium keeps the
-    // tracked document mounted with navigatingToShare latched, matching bfcache state.
+    // Simulate entering bfcache: a forced share navigation starts and pagehide(persisted: true)
+    // fires before the fallback recovery timer, keeping the latch held across the freeze.
     const latchedSlug = randomSlug();
     await page.route(`**/t/${latchedSlug}`, (route) => route.fulfill({ status: 204, body: '' }));
 
@@ -318,10 +436,12 @@ test.describe('Public share pages', () => {
     );
     await page.evaluate((target) => {
       window.history.pushState(null, '', target);
+      window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
     }, `/t/${latchedSlug}`);
     expect((await shareAttempt).status()).toBe(204);
 
-    // While latched, non-share history updates are discarded.
+    // Wait past the fallback recovery window to confirm pagehide kept the latch active for bfcache.
+    await page.waitForTimeout(350);
     await page.evaluate(() => {
       window.history.pushState(null, '', '/players');
     });
