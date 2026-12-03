@@ -20,20 +20,32 @@ import {
 } from '@/lib/playerListIO';
 
 export function PlayerListManager() {
-  const hydrated = useHydrated();
   const { userId } = useSync();
-  const [playerLists, setPlayerLists] = useState<PlayerList[]>([]);
-  const [loadedFor, setLoadedFor] = useState<string | null | undefined>(undefined);
+  return <PlayerListManagerScope key={userId ? `user:${userId}` : 'guest'} userId={userId} />;
+}
+
+function PlayerListManagerScope({ userId }: { userId: string | null }) {
+  const hydrated = useHydrated();
+  const [playerLists, setPlayerLists] = useState<PlayerList[]>(() =>
+    hydrated ? loadVisiblePlayerLists(userId) : []
+  );
+  const [loadedFor, setLoadedFor] = useState<string | null | undefined>(() =>
+    hydrated ? userId : undefined
+  );
   const [selectedListId, setSelectedListId] = useState<string | null>(null);
   const [listName, setListName] = useState('');
   const [players, setPlayers] = useState<Player[]>([]);
   const [isEditing, setIsEditing] = useState(false);
 
   // Saved lists are in localStorage, which the server render can't see: read them once hydrated
-  // and re-read whenever the active account scope changes
+  // and reset editor state whenever the active account scope changes
   if (hydrated && loadedFor !== userId) {
     setLoadedFor(userId);
     setPlayerLists(loadVisiblePlayerLists(userId));
+    setSelectedListId(null);
+    setListName('');
+    setPlayers([]);
+    setIsEditing(false);
   }
 
   // Cloud sync (signed-in users) can bring in lists from other devices, in this tab or another

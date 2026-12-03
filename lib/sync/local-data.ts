@@ -7,7 +7,7 @@ import {
   savePlayerLists,
   storageKeyFor,
 } from '@/lib/storage';
-import type { LocalItem } from '@/lib/sync/engine';
+import type { CollectionSyncState, LocalItem } from '@/lib/sync/engine';
 import { hashRecord } from '@/lib/sync/hash';
 import { loadSyncMeta, type MetaStorage } from '@/lib/sync/meta';
 import type { LocalCollection } from '@/lib/sync/runner';
@@ -109,10 +109,24 @@ export function localPlayerListsFor(userId?: string | null): LocalCollection {
 /** Player lists live in lib/storage (not React state), so sync writes them directly. */
 export const localPlayerLists: LocalCollection = localPlayerListsFor(null);
 
+function hasSignedInHashes(state: CollectionSyncState): boolean {
+  return (
+    Object.keys(state.tracked).length > 0 ||
+    Object.values(state.changes).some((change) => Boolean(change.hash))
+  );
+}
+
+function matchesSignedInHash(state: CollectionSyncState, id: string, hash: string): boolean {
+  const change = state.changes[id];
+  if (change?.hash && change.hash === hash) return true;
+  if (state.tracked[id]?.hash === hash) return true;
+  return false;
+}
+
 /**
  * One-time migration for accounts that synced under older builds sharing the guest keys.
- * Copies only records matching this account's own tracked hash, recorded change hash, or
- * pending list into the account's dedicated working copy; any guest-modified copy is skipped.
+ * Copies only records whose content matches this account's tracked hash or recorded change
+ * hash into the account's dedicated working copy; any guest-modified or unverified copy is skipped.
  */
 export function migrateLegacyAccountStorage(storage: MetaStorage, userId: string): {
   tournaments: boolean;
@@ -125,23 +139,11 @@ export function migrateLegacyAccountStorage(storage: MetaStorage, userId: string
   const tournamentKey = storageKeyFor('tournaments', userId);
   if (storage.getItem(tournamentKey) === null) {
     const state = meta.collections.tournaments;
-    const hasRecords =
-      Object.keys(state.tracked).length > 0 ||
-      Object.keys(state.changes).length > 0 ||
-      state.pending.length > 0;
-    if (hasRecords) {
+    if (hasSignedInHashes(state)) {
       const guestItems = partitionTournaments(readJsonFrom(storage, storageKeyFor('tournaments', null))).valid;
       const owned = guestItems
         .map(serializeTournament)
-        .filter((data) => {
-          const id = data.id as string;
-          const hash = hashRecord(data);
-          const change = state.changes[id];
-          if (change && (change.hash === hash || change.hash === '')) return true;
-          if (state.tracked[id]?.hash === hash) return true;
-          if (state.pending.includes(id)) return true;
-          return false;
-        });
+        .filter((data) => matchesSignedInHash(state, data.id as string, hashRecord(data)));
       if (owned.length > 0) {
         try {
           storage.setItem(tournamentKey, JSON.stringify(owned));
@@ -156,24 +158,12 @@ export function migrateLegacyAccountStorage(storage: MetaStorage, userId: string
   const listKey = storageKeyFor('player-lists', userId);
   if (storage.getItem(listKey) === null) {
     const state = meta.collections['player-lists'];
-    const hasRecords =
-      Object.keys(state.tracked).length > 0 ||
-      Object.keys(state.changes).length > 0 ||
-      state.pending.length > 0;
-    if (hasRecords) {
+    if (hasSignedInHashes(state)) {
       const raw = readJsonFrom(storage, storageKeyFor('player-lists', null));
       const guestItems = Array.isArray(raw) ? raw.map(parsePlayerList).filter((l): l is PlayerList => l !== null) : [];
       const owned = guestItems
         .map(serializePlayerList)
-        .filter((data) => {
-          const id = data.id as string;
-          const hash = hashRecord(data);
-          const change = state.changes[id];
-          if (change && (change.hash === hash || change.hash === '')) return true;
-          if (state.tracked[id]?.hash === hash) return true;
-          if (state.pending.includes(id)) return true;
-          return false;
-        });
+        .filter((data) => matchesSignedInHash(state, data.id as string, hashRecord(data)));
       if (owned.length > 0) {
         try {
           storage.setItem(listKey, JSON.stringify(owned));
