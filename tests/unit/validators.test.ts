@@ -6,11 +6,13 @@ import {
   generateSwissNextRound,
   updateMatchResult,
 } from '@/lib/bracket';
+import { countQualifiedPlayers, getPlayerRecord } from '@/lib/standings';
 import {
   MAX_MATCH_ROUND,
   TournamentSchema,
   getEliminationMaxRounds,
   getMaxRoundForMatch,
+  getSwissQualificationMaxRounds,
   partitionTournaments,
   validateTournament,
 } from '@/lib/validators';
@@ -312,5 +314,116 @@ describe('match round bounds', () => {
     expect(getEliminationMaxRounds(1_000_000)).toEqual({ winners: 16, losers: 30, grandFinals: 2 });
     expect(getMaxRoundForMatch('round-robin', 'round-robin', 1000)).toBe(MAX_MATCH_ROUND);
     expect(getMaxRoundForMatch('swiss', 'swiss', 1000)).toBe(MAX_MATCH_ROUND);
+    expect(
+      getMaxRoundForMatch('swiss', 'swiss', 100, { winsToQualify: 10, qualifyingPlayers: 16 })
+    ).toBe(MAX_MATCH_ROUND);
+  });
+
+  test('accepts Swiss qualification runs through completion including multi-bye rounds and still enforces upper bounds', () => {
+    // 4 players, 2 wins to qualify, 4 qualifier slots:
+    // higher-ranked player winning each match leaves 1 player at 0-3 after round 3,
+    // who then earns two byes in rounds 4 and 5 to qualify.
+    const config4 = { winsToQualify: 2, qualifyingPlayers: 4 };
+    const players4 = makePlayers(4);
+    let matches = generateBracket(players4, 'swiss', config4);
+    let round = 1;
+
+    while (countQualifiedPlayers(matches, players4, config4.winsToQualify) < config4.qualifyingPlayers) {
+      for (const m of matches.filter((match) => match.round === round && !match.winnerId)) {
+        matches = updateMatchResult(matches, m.id, 2, 1);
+      }
+
+      expect(
+        TournamentSchema.safeParse({
+          ...validTournament,
+          format: 'swiss',
+          formatConfig: config4,
+          status: 'active',
+          currentSwissRound: round,
+          players: players4,
+          matches,
+        }).success
+      ).toBe(true);
+
+      if (countQualifiedPlayers(matches, players4, config4.winsToQualify) >= config4.qualifyingPlayers) {
+        break;
+      }
+
+      const nextRound = generateSwissNextRound(players4, matches, round, config4);
+      expect(nextRound.length).toBeGreaterThan(0);
+      matches = [...matches, ...nextRound];
+      round++;
+    }
+
+    expect(round).toBe(5);
+    expect(countQualifiedPlayers(matches, players4, config4.winsToQualify)).toBe(4);
+    expect(matches.filter((m) => m.bracket === 'swiss' && m.isBye)).toHaveLength(3);
+
+    const qualified = players4.filter((p) => getPlayerRecord(matches, p.id).wins >= config4.winsToQualify);
+    const knockout = generateKnockoutFromSwiss(qualified);
+    expect(
+      TournamentSchema.safeParse({
+        ...validTournament,
+        format: 'swiss',
+        formatConfig: config4,
+        status: 'active',
+        swissQualificationComplete: true,
+        currentSwissRound: round,
+        players: players4,
+        matches: [...matches, ...knockout],
+      }).success
+    ).toBe(true);
+
+    // Larger qualification run through completion (8 players, 3 wins to qualify, 4 qualifiers)
+    const config8 = { winsToQualify: 3, qualifyingPlayers: 4 };
+    const players8 = makePlayers(8);
+    let matches8 = generateBracket(players8, 'swiss', config8);
+    let round8 = 1;
+    while (countQualifiedPlayers(matches8, players8, config8.winsToQualify) < config8.qualifyingPlayers) {
+      for (const m of matches8.filter((match) => match.round === round8 && !match.winnerId)) {
+        matches8 = updateMatchResult(matches8, m.id, 2, 1);
+      }
+      if (countQualifiedPlayers(matches8, players8, config8.winsToQualify) >= config8.qualifyingPlayers) break;
+      const next = generateSwissNextRound(players8, matches8, round8, config8);
+      expect(next.length).toBeGreaterThan(0);
+      matches8 = [...matches8, ...next];
+      round8++;
+    }
+    expect(
+      TournamentSchema.safeParse({
+        ...validTournament,
+        format: 'swiss',
+        formatConfig: config8,
+        status: 'active',
+        swissQualificationComplete: true,
+        currentSwissRound: round8,
+        players: players8,
+        matches: [...matches8, ...generateKnockoutFromSwiss(players8.slice(0, 4))],
+      }).success
+    ).toBe(true);
+
+    // Qualification bound still rejects rounds above the computed ceiling and above MAX_MATCH_ROUND
+    const maxFor4 = getSwissQualificationMaxRounds(4, config4);
+    expect(maxFor4).toBeGreaterThanOrEqual(5);
+    expect(maxFor4).toBeLessThan(MAX_MATCH_ROUND);
+    expect(
+      TournamentSchema.safeParse({
+        ...validTournament,
+        format: 'swiss',
+        formatConfig: config4,
+        players: players4,
+        matches: [makeMatch('swiss', maxFor4 + 1)],
+      }).success
+    ).toBe(false);
+    expect(
+      TournamentSchema.safeParse({
+        ...validTournament,
+        format: 'swiss',
+        formatConfig: config4,
+        currentSwissRound: maxFor4 + 1,
+        players: players4,
+        matches: [],
+      }).success
+    ).toBe(false);
   });
 });

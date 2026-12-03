@@ -18,7 +18,8 @@ import {
  * session and lib/sync/memory-store.ts in the unit tests).
  *
  * Responses:
- * - 401 without a session, checked before anything else.
+ * - 413 on PUT when the request body exceeds the size limit, checked before session lookup.
+ * - 401 without a session, checked before authorization or storage.
  * - 403 when the X-Sync-User header doesn't name the signed-in user: the client started
  *   that work for another account (signed out or switched mid-sync), so nothing it planned
  *   may land in this one.
@@ -92,14 +93,10 @@ export async function getRecord(deps: SyncDeps, collection: string, id: string, 
   }
 }
 
-async function readBody(request: Request): Promise<{ data: unknown; base: Revision | null; editedAt?: Date } | Response> {
-  const read = await readTextWithLimit(request, MAX_SYNC_BODY_BYTES);
-  if (!read.ok) {
-    return error(read.reason === 'too-large' ? 'too-large' : 'invalid-body', read.reason === 'too-large' ? 413 : 400);
-  }
+function parsePutBody(text: string): { data: unknown; base: Revision | null; editedAt?: Date } | Response {
   let body: unknown;
   try {
-    body = JSON.parse(read.text);
+    body = JSON.parse(text);
   } catch {
     return error('invalid-json', 400);
   }
@@ -128,10 +125,14 @@ async function readBody(request: Request): Promise<{ data: unknown; base: Revisi
  * first doesn't beat a newer one that was still waiting to sync.
  */
 export async function putRecord(deps: SyncDeps, collection: string, id: string, request: Request): Promise<Response> {
+  const read = await readTextWithLimit(request, MAX_SYNC_BODY_BYTES);
+  if (!read.ok) {
+    return error(read.reason === 'too-large' ? 'too-large' : 'invalid-body', read.reason === 'too-large' ? 413 : 400);
+  }
   const ctx = await open(deps, collection, request);
   if (ctx instanceof Response) return ctx;
   if (!SYNC_ID_PATTERN.test(id)) return error('not-found', 404);
-  const body = await readBody(request);
+  const body = parsePutBody(read.text);
   if (body instanceof Response) return body;
   const name = validateSyncData(ctx.collection, id, body.data);
   if (name === null) return error('invalid-data', 400);

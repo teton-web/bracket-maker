@@ -173,7 +173,8 @@ describe('auth catch-all streaming byte limit', () => {
 });
 
 describe('share and sync streaming byte limits', () => {
-  test('share creation returns 413 on oversized stream without Content-Length and does not touch DB', async () => {
+  test('share creation returns 413 on oversized stream without Content-Length before session lookup or DB', async () => {
+    let sessionCalled = false;
     let dbCalled = false;
     const spyStore: ShareStore = {
       ownsTournament: async () => ((dbCalled = true), true),
@@ -193,15 +194,48 @@ describe('share and sync streaming byte limits', () => {
     });
     expect(req.headers.get('content-length')).toBeNull();
 
-    const res = await createShare({ getUserId: async () => ALICE, getStore: () => spyStore }, req);
+    const res = await createShare(
+      {
+        getUserId: async () => ((sessionCalled = true), ALICE),
+        getStore: () => spyStore,
+      },
+      req
+    );
     expect(res.status).toBe(413);
     expect(await res.json()).toEqual({ error: 'too-large' });
+    expect(sessionCalled).toBe(false);
     expect(dbCalled).toBe(false);
     expect(src.cancelled).toBe(true);
     expect(src.pulled).toBeLessThanOrEqual(Math.ceil(MAX_SHARE_BODY_BYTES / 1024) + 2);
   });
 
-  test('sync write returns 413 on oversized stream without Content-Length and does not touch DB', async () => {
+  test('share creation returns 413 on declared oversized Content-Length before pulling stream or calling getUserId', async () => {
+    let sessionCalled = false;
+    let storeCalled = false;
+    const src = chunkedStream(1024, 20);
+    const req = streamingRequest('http://localhost/api/shares', 'POST', src.stream, {
+      Origin: 'http://localhost',
+      'Content-Type': 'application/json',
+      'Content-Length': String(MAX_SHARE_BODY_BYTES + 1),
+    });
+
+    const res = await createShare(
+      {
+        getUserId: async () => ((sessionCalled = true), ALICE),
+        getStore: () => ((storeCalled = true), null),
+      },
+      req
+    );
+    expect(res.status).toBe(413);
+    expect(await res.json()).toEqual({ error: 'too-large' });
+    expect(sessionCalled).toBe(false);
+    expect(storeCalled).toBe(false);
+    expect(src.pulled).toBe(0);
+    expect(src.cancelled).toBe(true);
+  });
+
+  test('sync write returns 413 on oversized stream without Content-Length before session lookup or DB', async () => {
+    let sessionCalled = false;
     let dbCalled = false;
     const spyStore: SyncStore = {
       list: async () => ((dbCalled = true), []),
@@ -219,12 +253,48 @@ describe('share and sync streaming byte limits', () => {
     });
     expect(req.headers.get('content-length')).toBeNull();
 
-    const res = await putRecord({ getUserId: async () => ALICE, getStore: () => spyStore }, 'tournaments', 't1', req);
+    const res = await putRecord(
+      {
+        getUserId: async () => ((sessionCalled = true), ALICE),
+        getStore: () => spyStore,
+      },
+      'tournaments',
+      't1',
+      req
+    );
     expect(res.status).toBe(413);
     expect(await res.json()).toEqual({ error: 'too-large' });
+    expect(sessionCalled).toBe(false);
     expect(dbCalled).toBe(false);
     expect(src.cancelled).toBe(true);
     expect(src.pulled).toBeLessThanOrEqual(Math.ceil(MAX_SYNC_BODY_BYTES / chunkSize) + 2);
+  });
+
+  test('sync write returns 413 on declared oversized Content-Length before pulling stream or calling getUserId', async () => {
+    let sessionCalled = false;
+    let storeCalled = false;
+    const src = chunkedStream(1024, 20);
+    const req = streamingRequest('http://localhost/api/sync/tournaments/t1', 'PUT', src.stream, {
+      [SYNC_USER_HEADER]: ALICE,
+      'Content-Type': 'application/json',
+      'Content-Length': String(MAX_SYNC_BODY_BYTES + 1),
+    });
+
+    const res = await putRecord(
+      {
+        getUserId: async () => ((sessionCalled = true), ALICE),
+        getStore: () => ((storeCalled = true), null),
+      },
+      'tournaments',
+      't1',
+      req
+    );
+    expect(res.status).toBe(413);
+    expect(await res.json()).toEqual({ error: 'too-large' });
+    expect(sessionCalled).toBe(false);
+    expect(storeCalled).toBe(false);
+    expect(src.pulled).toBe(0);
+    expect(src.cancelled).toBe(true);
   });
 });
 
@@ -290,7 +360,71 @@ describe('share creation origin and content-type validation', () => {
     );
     expect(res3.status).toBe(201);
 
-    expect(await shares.listActive(ALICE, 't1')).toHaveLength(3);
+    // Internal request URL differing from public origin via X-Forwarded-Host + X-Forwarded-Proto
+    const res4 = await createShare(
+      deps,
+      new Request('http://127.0.0.1:3000/api/shares', {
+        method: 'POST',
+        headers: {
+          Origin: 'https://app.example.com',
+          Host: '127.0.0.1:3000',
+          'X-Forwarded-Host': 'app.example.com',
+          'X-Forwarded-Proto': 'https',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ tournamentId: 't1' }),
+      })
+    );
+    expect(res4.status).toBe(201);
+
+    // Next.js http://n fallback URL with Host + X-Forwarded-Proto
+    const res5 = await createShare(
+      deps,
+      new Request('http://n/api/shares', {
+        method: 'POST',
+        headers: {
+          Origin: 'https://app.example.com',
+          Host: 'app.example.com',
+          'X-Forwarded-Proto': 'https',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ tournamentId: 't1' }),
+      })
+    );
+    expect(res5.status).toBe(201);
+
+    // Comma-separated proxy headers and default HTTPS port normalization
+    const res6 = await createShare(
+      deps,
+      new Request('http://internal-app:3000/api/shares', {
+        method: 'POST',
+        headers: {
+          Origin: 'https://app.example.com',
+          'X-Forwarded-Host': 'app.example.com:443, edge-proxy.internal',
+          'X-Forwarded-Proto': 'https, http',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ tournamentId: 't1' }),
+      })
+    );
+    expect(res6.status).toBe(201);
+
+    // Internal listener URL with public localhost Host header
+    const res7 = await createShare(
+      deps,
+      new Request('http://127.0.0.1:3000/api/shares', {
+        method: 'POST',
+        headers: {
+          Origin: 'http://localhost:3000',
+          Host: 'localhost:3000',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ tournamentId: 't1' }),
+      })
+    );
+    expect(res7.status).toBe(201);
+
+    expect(await shares.listActive(ALICE, 't1')).toHaveLength(7);
   });
 
   test('allows absent Origin only when Sec-Fetch-Site is same-origin or none', async () => {
@@ -361,13 +495,113 @@ describe('share creation origin and content-type validation', () => {
         headers: { 'Sec-Fetch-Site': 'same-site', 'Content-Type': 'application/json' },
         body: JSON.stringify({ tournamentId: 't1' }),
       }),
-      // Mismatched Host header
+      // Mismatched Host header vs Origin
       new Request('https://app.example.com/api/shares', {
         method: 'POST',
         headers: {
-          Origin: 'https://other.example',
+          Origin: 'https://app.example.com',
           Host: 'other.example',
           'X-Forwarded-Proto': 'https',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ tournamentId: 't1' }),
+      }),
+      // Sibling subdomain behind proxy (X-Forwarded-Host)
+      new Request('http://127.0.0.1:3000/api/shares', {
+        method: 'POST',
+        headers: {
+          Origin: 'https://sibling.example.com',
+          Host: '127.0.0.1:3000',
+          'X-Forwarded-Host': 'app.example.com',
+          'X-Forwarded-Proto': 'https',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ tournamentId: 't1' }),
+      }),
+      // Foreign prefix-matching domain behind proxy
+      new Request('http://127.0.0.1:3000/api/shares', {
+        method: 'POST',
+        headers: {
+          Origin: 'https://app.example.com.other.example',
+          Host: '127.0.0.1:3000',
+          'X-Forwarded-Host': 'app.example.com',
+          'X-Forwarded-Proto': 'https',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ tournamentId: 't1' }),
+      }),
+      // Internal origin does not match public X-Forwarded-Host
+      new Request('http://127.0.0.1:3000/api/shares', {
+        method: 'POST',
+        headers: {
+          Origin: 'http://127.0.0.1:3000',
+          Host: '127.0.0.1:3000',
+          'X-Forwarded-Host': 'app.example.com',
+          'X-Forwarded-Proto': 'https',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ tournamentId: 't1' }),
+      }),
+      // HTTP origin against HTTPS X-Forwarded-Proto on internal URL
+      new Request('http://n/api/shares', {
+        method: 'POST',
+        headers: {
+          Origin: 'http://app.example.com',
+          Host: 'app.example.com',
+          'X-Forwarded-Proto': 'https',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ tournamentId: 't1' }),
+      }),
+      // Sibling origin against http://n with public Host header
+      new Request('http://n/api/shares', {
+        method: 'POST',
+        headers: {
+          Origin: 'https://sub.app.example.com',
+          Host: 'app.example.com',
+          'X-Forwarded-Proto': 'https',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ tournamentId: 't1' }),
+      }),
+      // Fallback http://n URL without Host or X-Forwarded-Host
+      new Request('http://n/api/shares', {
+        method: 'POST',
+        headers: {
+          Origin: 'http://n',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ tournamentId: 't1' }),
+      }),
+      // Malformed X-Forwarded-Host
+      new Request('http://127.0.0.1:3000/api/shares', {
+        method: 'POST',
+        headers: {
+          Origin: 'https://app.example.com',
+          'X-Forwarded-Host': 'app.example.com/path',
+          'X-Forwarded-Proto': 'https',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ tournamentId: 't1' }),
+      }),
+      // Invalid X-Forwarded-Proto
+      new Request('http://127.0.0.1:3000/api/shares', {
+        method: 'POST',
+        headers: {
+          Origin: 'https://app.example.com',
+          'X-Forwarded-Host': 'app.example.com',
+          'X-Forwarded-Proto': 'ftp',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ tournamentId: 't1' }),
+      }),
+      // Sec-Fetch-Site: same-site rejected even with matching Origin
+      new Request('https://app.example.com/api/shares', {
+        method: 'POST',
+        headers: {
+          Origin: 'https://app.example.com',
+          Host: 'app.example.com',
+          'Sec-Fetch-Site': 'same-site',
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({ tournamentId: 't1' }),

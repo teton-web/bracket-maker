@@ -25,6 +25,27 @@ export function getEliminationMaxRounds(playerCount: number): {
   return { winners, losers, grandFinals: MAX_GRAND_FINALS_ROUNDS };
 }
 
+export function getSwissQualificationMaxRounds(
+  playerCount: number,
+  formatConfig: TournamentFormatConfig
+): number {
+  const effectivePlayers = Math.max(1, playerCount);
+  const winsToQualify = Math.max(1, formatConfig.winsToQualify ?? 1);
+  const targetQualifiers =
+    formatConfig.qualifyingPlayers !== undefined
+      ? Math.min(effectivePlayers, Math.max(1, formatConfig.qualifyingPlayers))
+      : effectivePlayers;
+
+  // Round 1 awards ceil(N / 2) wins; each subsequent non-empty round awards at least 1 win
+  // (from a played match or a bye) to a player below winsToQualify. Before the final non-empty
+  // round starts, at most (targetQualifiers - 1) players have winsToQualify wins and the rest
+  // have at most (winsToQualify - 1). Allow +1 for a terminal round when no pairings remain.
+  const maxWinsBeforeFinalRound = effectivePlayers * (winsToQualify - 1) + (targetQualifiers - 1);
+  const firstRoundWins = Math.ceil(effectivePlayers / 2);
+  const maxRounds = maxWinsBeforeFinalRound - firstRoundWins + 3;
+  return Math.min(MAX_MATCH_ROUND, Math.max(1, maxRounds));
+}
+
 export function getMaxRoundForMatch(
   format: TournamentFormat,
   bracket: BracketType,
@@ -52,6 +73,9 @@ export function getMaxRoundForMatch(
     case 'swiss': {
       if (bracket === 'winners') return elim.winners;
       if (bracket !== 'swiss') return null;
+      if (formatConfig?.winsToQualify !== undefined) {
+        return getSwissQualificationMaxRounds(playerCount, formatConfig);
+      }
       const configuredCap = Math.min(MAX_MATCH_ROUND, Math.max(MIN_SWISS_CONFIGURED_CAP, playerCount));
       const configured = Math.min(formatConfig?.numberOfRounds ?? 0, configuredCap);
       return Math.min(MAX_MATCH_ROUND, Math.max(1, playerCount, configured));

@@ -10,8 +10,9 @@ export const MAX_SHARE_BODY_BYTES = 4_096;
 
 /**
  * /api/shares (BM-9): the owner creates, lists and revokes read-only links to one of
- * their synced tournaments. Same rules as the sync API: 401 without a session first,
- * 404 for anything the caller doesn't own (no existence leak), 503 without a database.
+ * their synced tournaments. POST enforces the body-size limit before session lookup;
+ * all routes check 401 without a session, 404 for anything the caller doesn't own
+ * (no existence leak), and 503 without a database.
  */
 export interface ShareDeps {
   getUserId(): Promise<string | null>;
@@ -53,17 +54,17 @@ export async function listShares(deps: ShareDeps, request: Request): Promise<Res
 
 /** POST /api/shares `{ tournamentId }`: a new link. The tournament must be synced to the caller's account. */
 export async function createShare(deps: ShareDeps, request: Request): Promise<Response> {
+  const read = await readTextWithLimit(request, MAX_SHARE_BODY_BYTES);
+  if (!read.ok) {
+    return error(read.reason === 'too-large' ? 'too-large' : 'invalid-body', read.reason === 'too-large' ? 413 : 400);
+  }
+
   const ownerId = await deps.getUserId();
   if (!ownerId) return error('unauthorized', 401);
   if (!isTrustedOrigin(request)) return error('forbidden-origin', 403);
   if (!isJsonContentType(request)) return error('unsupported-media-type', 415);
   const store = deps.getStore();
   if (!store) return error('sharing-unavailable', 503);
-
-  const read = await readTextWithLimit(request, MAX_SHARE_BODY_BYTES);
-  if (!read.ok) {
-    return error(read.reason === 'too-large' ? 'too-large' : 'invalid-body', read.reason === 'too-large' ? 413 : 400);
-  }
 
   let body: unknown;
   try {
