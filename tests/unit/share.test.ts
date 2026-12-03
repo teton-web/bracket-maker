@@ -2,8 +2,10 @@ import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { createShare, listShares, revokeShare } from '@/lib/share/handlers';
 import { createMemoryShareStore } from '@/lib/share/memory-store';
+import { renderShareImage } from '@/lib/share/og-image';
 import { loadSharedTournament } from '@/lib/share/server';
 import { SHARE_SLUG_BYTES, SHARE_SLUG_PATTERN, createShareSlug, isShareSlug, sharePath } from '@/lib/share/slug';
+import { analyticsRouteFor, filterAnalyticsEvent, isSharePath } from '@/lib/share/privacy';
 import { summarizeTournament } from '@/lib/share/summary';
 import { getTournamentWinner } from '@/lib/champion';
 import { createMemorySyncStore } from '@/lib/sync/memory-store';
@@ -59,8 +61,16 @@ function setup() {
   return { sync, shares, deps };
 }
 
-const post = (body: unknown) =>
-  new Request('http://localhost/api/shares', { method: 'POST', body: typeof body === 'string' ? body : JSON.stringify(body) });
+const post = (body: unknown, headers: Record<string, string> = {}) =>
+  new Request('http://localhost/api/shares', {
+    method: 'POST',
+    headers: {
+      Origin: 'http://localhost',
+      'Content-Type': 'application/json',
+      ...headers,
+    },
+    body: typeof body === 'string' ? body : JSON.stringify(body),
+  });
 const list = (tournamentId: string) => new Request(`http://localhost/api/shares?tournamentId=${tournamentId}`);
 
 describe('share API', () => {
@@ -161,6 +171,39 @@ describe('loadSharedTournament (/t/[slug])', () => {
     const { share } = await (await createShare(deps(ALICE), post({ tournamentId: 't1' }))).json();
     expect(await loadSharedTournament(share.slug, () => shares)).toBeNull();
   });
+
+  test('fails closed to 404 on page loader and OG image when stored matches have out-of-range rounds', async () => {
+    const { sync, shares, deps } = setup();
+    const invalidStored = tournamentData('t1', 'Stored Cup', {
+      format: 'single-elimination',
+      matches: [
+        {
+          id: 'w-bad',
+          bracket: 'winners',
+          round: 500,
+          position: 1,
+          player1Id: 't1-p1',
+          player2Id: 't1-p2',
+          player1Score: null,
+          player2Score: null,
+          winnerId: null,
+          isBye: false,
+          nextMatchId: null,
+          nextMatchPosition: null,
+          loserNextMatchId: null,
+          loserNextMatchPosition: null,
+        },
+      ],
+    });
+    await sync.insert('tournaments', ALICE, { id: 't1', name: 'Stored Cup', data: invalidStored });
+    const { share } = await (await createShare(deps(ALICE), post({ tournamentId: 't1' }))).json();
+
+    expect(await loadSharedTournament(share.slug, () => shares)).toBeNull();
+    const ogResponse = await renderShareImage(share.slug, (s) => loadSharedTournament(s, () => shares));
+    expect(ogResponse.status).toBe(404);
+    expect(ogResponse.headers.get('cache-control')).toBe('no-store');
+    expect(await ogResponse.text()).not.toContain('Stored Cup');
+  });
 });
 
 function playedTournament(format: Tournament['format'], playerCount: number): Tournament {
@@ -231,5 +274,48 @@ describe('share routes', () => {
     expect(sql).toContain(
       'FOREIGN KEY ("tournament_id","owner_id") REFERENCES "public"."tournaments"("id","owner_id") ON DELETE cascade'
     );
+  });
+
+  test('share-path analytics filter omits share slugs and keeps normal routes', () => {
+    const slug = 'SynthSlug01234567890AB';
+    expect(isSharePath('/t')).toBe(true);
+    expect(isSharePath(`/t/${slug}`)).toBe(true);
+    expect(isSharePath(`/t/${slug}/opengraph-image`)).toBe(true);
+    expect(isSharePath(`/%74/${slug}`)).toBe(true);
+    expect(isSharePath('/')).toBe(false);
+    expect(isSharePath('/tournament/abc')).toBe(false);
+    expect(isSharePath('/team')).toBe(false);
+
+    expect(filterAnalyticsEvent({ type: 'pageview', url: `https://www.bracket-magic.com/t/${slug}` })).toBeNull();
+    expect(filterAnalyticsEvent({ type: 'event', url: `https://www.bracket-magic.com/t/${slug}?ref=1` })).toBeNull();
+    expect(filterAnalyticsEvent({ type: 'pageview', url: `/t/${slug}` })).toBeNull();
+    expect(filterAnalyticsEvent({ type: 'pageview', url: 'https://www.bracket-magic.com/t' })).toBeNull();
+
+    const homeEvent = { type: 'pageview' as const, url: 'https://www.bracket-magic.com/' };
+    expect(filterAnalyticsEvent(homeEvent)).toEqual(homeEvent);
+    const editorEvent = { type: 'pageview' as const, url: 'https://www.bracket-magic.com/tournament/t1' };
+    expect(filterAnalyticsEvent(editorEvent)).toEqual(editorEvent);
+
+    expect(analyticsRouteFor(`/t/${slug}`, { slug })).toBeNull();
+    expect(analyticsRouteFor('/tournament/t1', { id: 't1' })).toEqual({
+      route: '/tournament/[id]',
+      path: '/tournament/t1',
+    });
+    expect(analyticsRouteFor('/', {})).toEqual({ route: '/', path: '/' });
+  });
+
+  test('root layout, share layout, sync provider, and account menu omit share-route analytics and session checks', () => {
+    const rootLayout = readFileSync('app/layout.tsx', 'utf8');
+    expect(rootLayout).toContain('<AppAnalytics />');
+    expect(rootLayout).not.toContain('@vercel/analytics/react');
+
+    const shareLayout = readFileSync('app/t/layout.tsx', 'utf8');
+    expect(shareLayout).toContain("referrer: 'no-referrer'");
+
+    const syncProvider = readFileSync('components/sync/SyncProvider.tsx', 'utf8');
+    expect(syncProvider).toContain('isSharePath');
+
+    const accountMenu = readFileSync('components/auth/AccountMenu.tsx', 'utf8');
+    expect(accountMenu).toContain('isSharePath');
   });
 });

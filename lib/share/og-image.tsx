@@ -1,4 +1,5 @@
 import { ImageResponse } from 'next/og';
+import type { Tournament } from '@/types/tournament';
 import { getSharedTournament } from '@/lib/share/server';
 import { summarizeTournament } from '@/lib/share/summary';
 
@@ -10,8 +11,11 @@ export const OG_IMAGE_ALT = 'Tournament bracket shared from Bracket Magic';
  * A revoked, unknown or unreadable link gets a plain 404 with no tournament data.
  * Not cached, so revoking a link takes effect immediately.
  */
-export async function renderShareImage(slug: string): Promise<Response> {
-  const tournament = await getSharedTournament(slug);
+export async function renderShareImage(
+  slug: string,
+  load: (slug: string) => Promise<Tournament | null> = getSharedTournament
+): Promise<Response> {
+  const tournament = await load(slug);
   if (!tournament) {
     return new Response('Not found', { status: 404, headers: { 'Cache-Control': 'no-store' } });
   }

@@ -1,10 +1,17 @@
 'use client';
 
-import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { usePathname } from 'next/navigation';
 import { useTournament } from '@/contexts/TournamentContext';
 import { authClient } from '@/lib/auth/client';
 import { sessionUserId } from '@/lib/auth/session-user';
-import { LOCAL_DATA_CHANGED_EVENT, onDataChange } from '@/lib/storage';
+import { isSharePath } from '@/lib/share/privacy';
+import {
+  LOCAL_DATA_CHANGED_EVENT,
+  SYNCED_DATA_APPLIED_EVENT,
+  announceDataChange,
+  onDataChange,
+} from '@/lib/storage';
 import { createSyncApi } from '@/lib/sync/api';
 import {
   applyRememberedChoice,
@@ -17,7 +24,13 @@ import {
   type ImportOffer,
   type SyncSessionDeps,
 } from '@/lib/sync/coordinator';
-import { localPlayerLists, readLocalPlayerLists, readLocalTournaments, tournamentsFromRecords } from '@/lib/sync/local-data';
+import {
+  localPlayerListsFor,
+  migrateLegacyAccountStorage,
+  readLocalPlayerLists,
+  readLocalTournaments,
+  tournamentsFromRecords,
+} from '@/lib/sync/local-data';
 import type { LocalCollection, SyncApi, SyncOutcome } from '@/lib/sync/runner';
 import { SYNC_COLLECTIONS, type SyncCollection } from '@/lib/sync/types';
 import { ImportPrompt } from './ImportPrompt';
@@ -25,18 +38,14 @@ import { ImportPrompt } from './ImportPrompt';
 export type { ImportOffer } from '@/lib/sync/coordinator';
 
 /**
- * Cloud sync for signed-in users (BM-8). Guests never reach any of this: without a
- * session the provider renders its children and makes no requests.
+ * Cloud sync for signed-in users (BM-8). Guests and read-only share routes never reach
+ * any of this: without an active non-share session the provider renders its children and
+ * makes no sync requests.
  *
- * Each sign-in gets its own sync session bound to that user id. Signing out or
- * switching accounts ends it: an unfinished pass stops before its next request or
- * local write, and the API refuses any request named for another account.
- *
- * localStorage stays the app's working copy (and the offline cache). While signed in,
- * each pass uploads local changes, downloads changes from other devices and settles
- * conflicts by last write wins (lib/sync/engine.ts). Passes run on sign-in, a second
- * after a local change, when the browser comes back online or the tab regains focus,
- * and every minute; the user's tabs take turns (lib/sync/coordinator.ts).
+ * Each sign-in gets its own sync session and per-account working copy in localStorage,
+ * separate from guest storage. Signing out or switching accounts ends the session: an
+ * unfinished pass stops before its next request or local write, and the API refuses any
+ * request named for another account.
  */
 
 export type SyncStatus = 'signed-out' | 'syncing' | 'synced' | 'offline' | 'error' | 'unavailable';
@@ -51,6 +60,7 @@ interface SyncView {
 }
 
 interface SyncContextValue {
+  userId: string | null;
   status: SyncStatus;
   /** Why sync isn't 'synced', for the status tooltip */
   detail: string | null;
@@ -63,6 +73,7 @@ interface SyncContextValue {
 const EMPTY_IDS: ReadonlySet<string> = new Set();
 
 const SyncContext = createContext<SyncContextValue>({
+  userId: null,
   status: 'signed-out',
   detail: null,
   lastSyncedAt: null,
@@ -108,24 +119,56 @@ interface Controls {
   syncNow(): void;
 }
 
+type SyncSessionHook = () => { data: unknown };
+
+const defaultUseSession: SyncSessionHook = () => authClient.useSession();
+
+function SyncSessionBridge({
+  useSession,
+  onUserId,
+}: {
+  useSession: SyncSessionHook;
+  onUserId: (userId: string | null) => void;
+}) {
+  const { data: session } = useSession();
+  const userId = sessionUserId(session);
+  useEffect(() => {
+    onUserId(userId);
+  }, [userId, onUserId]);
+  return null;
+}
+
 export function SyncProvider({
   children,
   createApi = createSyncApi,
+  useSession = defaultUseSession,
 }: {
   children: React.ReactNode;
   /** Builds the account-bound API client (injectable for tests) */
   createApi?: (userId: string) => SyncApi;
+  /** Session hook override for tests */
+  useSession?: SyncSessionHook;
 }) {
-  const { data: session } = authClient.useSession();
-  const userId = sessionUserId(session);
-  const { applySyncedTournaments } = useTournament();
+  const pathname = usePathname();
+  const sharePage = isSharePath(pathname);
+  const [sessionUser, setSessionUser] = useState<string | null>(null);
+  const handleUserId = useCallback((next: string | null) => {
+    if (next && typeof window !== 'undefined') {
+      migrateLegacyAccountStorage(window.localStorage, next);
+    }
+    setSessionUser((prev) => (prev === next ? prev : next));
+  }, []);
+  const userId = sharePage ? null : sessionUser;
+  const { applySyncedTournaments, reloadAccountTournaments } = useTournament();
   const applyTournamentsRef = useRef(applySyncedTournaments);
+  const reloadTournamentsRef = useRef(reloadAccountTournaments);
   const controlsRef = useRef<Controls | null>(null);
   const [view, setView] = useState<SyncView | null>(null);
 
   useEffect(() => {
     applyTournamentsRef.current = applySyncedTournaments;
-  }, [applySyncedTournaments]);
+    reloadTournamentsRef.current = reloadAccountTournaments;
+  }, [applySyncedTournaments, reloadAccountTournaments]);
 
   useEffect(() => {
     if (!userId) return;
@@ -135,16 +178,34 @@ export function SyncProvider({
     let dismissed = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
 
+    const ensureLegacyMigration = () => {
+      const migrated = migrateLegacyAccountStorage(window.localStorage, userId);
+      if (migrated.tournaments) {
+        reloadTournamentsRef.current(userId);
+        announceDataChange(SYNCED_DATA_APPLIED_EVENT, 'tournaments', undefined, userId);
+      }
+      if (migrated.playerLists) {
+        announceDataChange(SYNCED_DATA_APPLIED_EVENT, 'player-lists', undefined, userId);
+      }
+    };
+
+    ensureLegacyMigration();
+
     const locals: Record<SyncCollection, LocalCollection> = {
       tournaments: {
-        read: readLocalTournaments,
+        read: () => readLocalTournaments(userId),
         apply({ upsert, remove }) {
           const { tournaments, rejected } = tournamentsFromRecords(upsert);
-          const saved = applyTournamentsRef.current({ upsert: tournaments, remove });
+          const saved = applyTournamentsRef.current({ upsert: tournaments, remove }, userId);
           return { rejected, saved };
         },
       },
-      'player-lists': localPlayerLists,
+      'player-lists': localPlayerListsFor(userId),
+    };
+
+    const guestLocals: SyncSessionDeps['guestLocals'] = {
+      tournaments: { read: () => readLocalTournaments(null) },
+      'player-lists': { read: () => readLocalPlayerLists(null) },
     };
 
     const deps: SyncSessionDeps = {
@@ -152,11 +213,12 @@ export function SyncProvider({
       userId,
       api: createApi(userId),
       locals,
-      // Records already in this browser at sign-in need the import prompt; anything created
-      // after that while signed in is uploaded without asking
+      guestLocals,
+      // Guest records already in this browser at sign-in need the import prompt; anything
+      // created while signed in lives in this account's working copy and uploads without asking
       baseline: {
-        tournaments: new Set(readLocalTournaments().map((item) => item.id)),
-        'player-lists': new Set(readLocalPlayerLists().map((item) => item.id)),
+        tournaments: new Set(readLocalTournaments(null).map((item) => item.id)),
+        'player-lists': new Set(readLocalPlayerLists(null).map((item) => item.id)),
       },
       now: Date.now,
       isActive: () => !disposed,
@@ -193,6 +255,7 @@ export function SyncProvider({
       publish({ status: 'syncing', detail: null });
       let outcome: SyncOutcome;
       try {
+        ensureLegacyMigration();
         outcome = await runSyncPass(deps);
       } catch (error) {
         console.error('Sync failed:', error);
@@ -224,7 +287,10 @@ export function SyncProvider({
 
     controlsRef.current = {
       importNow() {
-        importAll(deps);
+        if (!importAll(deps)) {
+          publish({ status: 'error', detail: DETAILS.error });
+          return;
+        }
         publish({ offer: null });
         schedule(0);
       },
@@ -243,6 +309,7 @@ export function SyncProvider({
 
     const unsubscribers = SYNC_COLLECTIONS.map((collection) =>
       onDataChange(LOCAL_DATA_CHANGED_EVENT, collection, (detail) => {
+        if (detail.ownerId !== undefined && detail.ownerId !== userId) return;
         recordLocalChange(deps, collection, detail.deleted);
         schedule(CHANGE_DEBOUNCE_MS);
       })
@@ -274,6 +341,7 @@ export function SyncProvider({
 
   const value = useMemo<SyncContextValue>(
     () => ({
+      userId,
       status: userId ? (current?.status ?? 'syncing') : 'signed-out',
       detail: current?.detail ?? null,
       lastSyncedAt: current?.lastSyncedAt ?? null,
@@ -285,6 +353,7 @@ export function SyncProvider({
 
   return (
     <SyncContext.Provider value={value}>
+      {sharePage ? null : <SyncSessionBridge useSession={useSession} onUserId={handleUserId} />}
       {children}
       {current?.offer ? (
         <ImportPrompt

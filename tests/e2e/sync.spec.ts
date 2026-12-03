@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
-import { createTournament, resetApp, STORAGE_KEYS } from '../fixtures/test-utils';
+import { createTournament, playMatch, resetApp, showListView, STORAGE_KEYS } from '../fixtures/test-utils';
 import { E2E_USER as USER, mockSession, mockSyncApi } from '../fixtures/auth-mocks';
 
 // WCP bm-8: cloud sync. Guests are unchanged and never call the sync API; the real API
@@ -55,7 +55,12 @@ async function setStorageFull(page: Page, full: boolean) {
       const realSetItem = w.realSetItem;
       Storage.prototype.setItem = full
         ? function (this: Storage, key: string, value: string) {
-            if (key === keys.TOURNAMENTS || key === keys.PLAYER_LISTS) {
+            if (
+              key === keys.TOURNAMENTS ||
+              key.startsWith(`${keys.TOURNAMENTS}:`) ||
+              key === keys.PLAYER_LISTS ||
+              key.startsWith(`${keys.PLAYER_LISTS}:`)
+            ) {
               throw new DOMException('The quota has been exceeded.', 'QuotaExceededError');
             }
             return realSetItem.call(this, key, value);
@@ -270,7 +275,9 @@ test.describe('Signed in (mocked session)', () => {
     api.records.set(key, { ...record, name: 'Friday league', data, version: 2, updatedAt });
     await page.evaluate(() => window.dispatchEvent(new Event('online')));
     await expect
-      .poll(() => page.evaluate((k) => JSON.parse(localStorage.getItem(k) ?? '[]')[0]?.name, STORAGE_KEYS.PLAYER_LISTS))
+      .poll(() =>
+        page.evaluate((k) => JSON.parse(localStorage.getItem(k) ?? '[]')[0]?.name, `${STORAGE_KEYS.PLAYER_LISTS}:${USER.id}`)
+      )
       .toBe('Friday league');
 
     // The second tab shows it, though its own passes have nothing left to download
@@ -300,8 +307,11 @@ test.describe('Signed in (mocked session)', () => {
 
     const storedNames = () =>
       page.evaluate(
-        (k) => [k.TOURNAMENTS, k.PLAYER_LISTS].map((key) => JSON.parse(localStorage.getItem(key) ?? '[]')[0]?.name),
-        STORAGE_KEYS
+        ({ keys, userId }) =>
+          [keys.TOURNAMENTS, keys.PLAYER_LISTS].map(
+            (key) => JSON.parse(localStorage.getItem(`${key}:${userId}`) ?? '[]')[0]?.name
+          ),
+        { keys: STORAGE_KEYS, userId: USER.id }
       );
     const trackedVersions = () =>
       page.evaluate((userId) => {
@@ -361,5 +371,83 @@ test.describe('Signed in (mocked session)', () => {
     await expect(syncStatus(page)).toHaveAttribute('data-status', 'offline');
     await expect(syncStatus(page)).toContainText('Offline');
     await context.setOffline(false);
+  });
+
+  test('a guest score edit leaves the owner cloud score intact after sign-in', async ({ page }) => {
+    test.slow();
+    // Start signed out as a guest before creating the guest tournament
+    await mockSession(page, null);
+    await resetApp(page);
+    const id = await createTournament(page, { name: 'Shared Browser Cup', format: 'Single Elimination', players: ['Ann', 'Bob'] });
+
+    // Owner signs in, imports the tournament, enters score 3-1, and syncs
+    await mockSession(page, USER);
+    const aliceApi = await mockSyncApi(page, { userId: USER.id });
+    await page.reload();
+    const prompt = page.getByTestId('import-prompt');
+    await expect(prompt).toBeVisible({ timeout: 15_000 });
+    await prompt.getByRole('button', { name: 'Import to my account' }).click();
+    await expect.poll(() => aliceApi.records.has(`tournaments/${id}`)).toBe(true);
+
+    await showListView(page);
+    await playMatch(page, 'Ann', 'Bob', 3, 1);
+    const cloudScore = () => {
+      const data = aliceApi.records.get(`tournaments/${id}`)?.data as
+        | { matches?: { player1Score?: number; player2Score?: number }[] }
+        | undefined;
+      const m = data?.matches?.[0];
+      return m ? [m.player1Score, m.player2Score] : null;
+    };
+    await expect.poll(cloudScore).toEqual([3, 1]);
+    await expect(syncStatus(page)).toHaveAttribute('data-status', 'synced');
+
+    // Owner signs out; guest opens the guest copy and scores 0-5
+    await mockSession(page, null);
+    await page.reload();
+    await expect(page.getByTestId('sync-status')).toHaveCount(0);
+    await showListView(page);
+    await playMatch(page, 'Bob', 'Ann', 5, 0);
+
+    // Owner signs back in and syncs: cloud score stays 3-1
+    await mockSession(page, USER);
+    await mockSyncApi(page, { userId: USER.id, records: aliceApi.records });
+    await page.reload();
+    await expect(syncStatus(page)).toHaveAttribute('data-status', 'synced');
+    expect(cloudScore()).toEqual([3, 1]);
+  });
+
+  test('switching accounts before a first upload keeps the pending record exclusively with its creator', async ({ page }) => {
+    test.slow();
+    const USER_B = { id: 'e2e-user-2', email: 'second@example.test' };
+
+    // Account A is signed in while the sync API is unreachable and creates a tournament
+    await page.route('**/api/sync/**', (route) => route.abort());
+    await page.reload();
+    await expect(syncStatus(page)).toHaveAttribute('data-status', /offline|error/);
+    const pendingId = await createTournament(page, {
+      name: 'Account A Pending',
+      format: 'Single Elimination',
+      players: ['Ann', 'Bob', 'Cid', 'Dee'],
+    });
+    await page.unroute('**/api/sync/**');
+
+    // Account B signs in and imports local guest data: Account A's pending tournament stays out of B
+    await mockSession(page, USER_B);
+    const bobApi = await mockSyncApi(page, { userId: USER_B.id });
+    await page.goto('/');
+    const prompt = page.getByTestId('import-prompt');
+    await expect(prompt).toBeVisible({ timeout: 15_000 });
+    await expect(prompt).toContainText('1 tournament and 1 player list');
+    await prompt.getByRole('button', { name: 'Import to my account' }).click();
+    await expect.poll(() => bobApi.records.has('tournaments/guest-tournament-1')).toBe(true);
+    await expect(syncStatus(page)).toHaveAttribute('data-status', 'synced');
+    expect(bobApi.records.has(`tournaments/${pendingId}`)).toBe(false);
+
+    // Account A signs back in: pending tournament uploads exclusively to Account A
+    await mockSession(page, USER);
+    const aliceApi = await mockSyncApi(page, { userId: USER.id });
+    await page.goto('/');
+    await expect.poll(() => aliceApi.records.has(`tournaments/${pendingId}`)).toBe(true);
+    expect(bobApi.records.has(`tournaments/${pendingId}`)).toBe(false);
   });
 });

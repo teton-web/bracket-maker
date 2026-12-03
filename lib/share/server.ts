@@ -31,7 +31,12 @@ export async function loadSharedTournament(
   if (!isShareSlug(slug)) return null;
   const store = getStore();
   if (!store) return null;
-  const row = await store.resolve(slug);
+  let row;
+  try {
+    row = await store.resolve(slug);
+  } catch {
+    return null;
+  }
   if (!row) return null;
   const tournament = validateTournament(row.data);
   return tournament && tournament.id === row.tournamentId ? tournament : null;

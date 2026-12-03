@@ -7,6 +7,11 @@ import type { BrowserContext, Page, Route } from '@playwright/test';
 
 export const E2E_USER = { id: 'e2e-user-1', email: 'player@example.test' };
 
+export interface MockUser {
+  id: string;
+  email: string;
+}
+
 interface FakeRecord {
   id: string;
   name: string;
@@ -16,28 +21,31 @@ interface FakeRecord {
   createdAt: string;
 }
 
-/** Signed-in session for the browser's Neon Auth client. */
-export async function mockSession(page: Page) {
+/** Signed-in (or signed-out when `user` is null) session for the browser's Neon Auth client. */
+export async function mockSession(page: Page, user: MockUser | null = E2E_USER) {
+  await page.unroute('**/api/auth/get-session**');
   await page.route('**/api/auth/get-session**', (route) =>
     route.fulfill({
-      json: {
-        session: {
-          id: 'e2e-session',
-          userId: E2E_USER.id,
-          token: 'e2e-token',
-          expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
-          createdAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
-        },
-        user: {
-          id: E2E_USER.id,
-          email: E2E_USER.email,
-          emailVerified: true,
-          name: 'E2E Player',
-          createdAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
-        },
-      },
+      json: user
+        ? {
+            session: {
+              id: `e2e-session-${user.id}`,
+              userId: user.id,
+              token: `e2e-token-${user.id}`,
+              expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+              createdAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
+            },
+            user: {
+              id: user.id,
+              email: user.email,
+              emailVerified: true,
+              name: 'E2E Player',
+              createdAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
+            },
+          }
+        : null,
     })
   );
 }
@@ -46,14 +54,19 @@ export async function mockSession(page: Page) {
  * A minimal sync API in the test: the same responses as app/api/sync for one user. Mock
  * it on the browser context to share one account's records between tabs.
  */
-export async function mockSyncApi(target: Page | BrowserContext, options: { status?: number } = {}) {
-  const records = new Map<string, FakeRecord>();
+export async function mockSyncApi(
+  target: Page | BrowserContext,
+  options: { status?: number; userId?: string; records?: Map<string, FakeRecord> } = {}
+) {
+  const expectedUserId = options.userId ?? E2E_USER.id;
+  const records = options.records ?? new Map<string, FakeRecord>();
   const writes: string[] = [];
+  await target.unroute('**/api/sync/**');
   await target.route('**/api/sync/**', async (route: Route) => {
     if (options.status) return route.fulfill({ status: options.status, json: { error: 'mocked' } });
     const request = route.request();
     // Like the real API: requests must name the signed-in account
-    if (request.headers()['x-sync-user'] !== E2E_USER.id) {
+    if (request.headers()['x-sync-user'] !== expectedUserId) {
       return route.fulfill({ status: 403, json: { error: 'user-mismatch' } });
     }
     const [, , , collection, id] = new URL(request.url()).pathname.split('/');

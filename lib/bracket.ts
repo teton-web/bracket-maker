@@ -412,7 +412,7 @@ export function resolveByes(matches: Match[]): Match[] {
 export function getSingleEliminationFinalMatch(matches: Match[]): Match | null {
   const winnersMatches = matches.filter((m) => m.bracket === 'winners');
   if (winnersMatches.length === 0) return null;
-  const maxRound = Math.max(...winnersMatches.map((m) => m.round));
+  const maxRound = winnersMatches.reduce((max, m) => (m.round > max ? m.round : max), 0);
   return winnersMatches.find((m) => m.round === maxRound && !!m.winnerId) ?? null;
 }
 
