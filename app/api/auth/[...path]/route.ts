@@ -1,12 +1,8 @@
 import { getAuth } from '@/lib/auth/server';
-import type { NextRequest } from 'next/server';
+import { createBoundedAuthHandler, type AuthMethod } from '@/lib/auth/route-handler';
 
-type AuthHandlers = ReturnType<ReturnType<typeof getAuth>['handler']>;
-
-function lazy(method: keyof AuthHandlers) {
-  return (request: NextRequest, context: { params: Promise<{ path: string[] }> }) => {
-    return getAuth().handler()[method](request, context);
-  };
+function lazy(method: AuthMethod) {
+  return createBoundedAuthHandler(() => getAuth().handler(), method);
 }
 
 export const GET = lazy('GET');

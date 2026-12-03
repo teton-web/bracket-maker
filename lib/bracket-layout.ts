@@ -15,6 +15,21 @@ const STANDINGS_NODE_HEIGHT = 400;
 // Spacing
 const HORIZONTAL_SPACING = 90;
 const VERTICAL_SPACING = 36;
+const MAX_LAYOUT_EXPONENT = 20;
+
+function groupMatchesByRound(matches: Match[]): { rounds: number[]; byRound: Map<number, Match[]> } {
+  const byRound = new Map<number, Match[]>();
+  for (const match of matches) {
+    const bucket = byRound.get(match.round);
+    if (bucket) bucket.push(match);
+    else byRound.set(match.round, [match]);
+  }
+  for (const bucket of byRound.values()) {
+    bucket.sort((a, b) => a.position - b.position);
+  }
+  const rounds = Array.from(byRound.keys()).sort((a, b) => a - b);
+  return { rounds, byRound };
+}
 
 function isDeadMatch(match: Match): boolean {
   return match.isBye && !match.winnerId;
@@ -72,29 +87,21 @@ export function layoutSingleElimination(
   const edges: BracketEdge[] = [];
   
   const winnersMatches = matches.filter(m => m.bracket === 'winners');
-  const maxRound = Math.max(...winnersMatches.map(m => m.round), 0);
-  
-  // Group matches by round
-  const matchesByRound: Record<number, Match[]> = {};
-  for (let r = 1; r <= maxRound; r++) {
-    matchesByRound[r] = winnersMatches
-      .filter(m => m.round === r)
-      .sort((a, b) => a.position - b.position);
-  }
-  
-  // Position matches: Round 1 has spacingMultiplier = 1, and each later round
+  const { rounds, byRound } = groupMatchesByRound(winnersMatches);
+
+  // Position matches: the first round has spacingMultiplier = 1, and each later round
   // doubles spacing so every match sits vertically centered between its two feeders.
   const colPitch = MATCH_NODE_WIDTH + HORIZONTAL_SPACING;
   const rowPitch = MATCH_NODE_HEIGHT + VERTICAL_SPACING;
-  for (let round = 1; round <= maxRound; round++) {
-    const roundMatches = matchesByRound[round] || [];
-    const spacingMultiplier = Math.pow(2, round - 1);
-    
+  rounds.forEach((round, roundIndex) => {
+    const roundMatches = byRound.get(round) ?? [];
+    const spacingMultiplier = Math.pow(2, Math.min(roundIndex, MAX_LAYOUT_EXPONENT));
+
     roundMatches.forEach((match, index) => {
-      const x = (round - 1) * colPitch;
+      const x = roundIndex * colPitch;
       const y = index * rowPitch * spacingMultiplier +
                 ((spacingMultiplier - 1) * rowPitch) / 2;
-      
+
       nodes.push({
         id: match.id,
         type: 'matchNode',
@@ -105,7 +112,7 @@ export function layoutSingleElimination(
           ...callbacks,
         },
       });
-      
+
       // Create edge to next match (dimmed structural track while pending, glowing when decided)
       if (match.nextMatchId && !isDeadMatch(match)) {
         edges.push({
@@ -122,13 +129,14 @@ export function layoutSingleElimination(
         });
       }
     });
-  }
-  
+  });
+
   // Add champion node if tournament is complete
-  if (winner) {
-    const finalMatch = winnersMatches.find(m => m.round === maxRound);
+  if (winner && rounds.length > 0) {
+    const finalRound = rounds[rounds.length - 1];
+    const finalMatch = byRound.get(finalRound)?.[0];
     if (finalMatch) {
-      const x = maxRound * (MATCH_NODE_WIDTH + HORIZONTAL_SPACING);
+      const x = rounds.length * colPitch;
       const y = (nodes.find(n => n.id === finalMatch.id)?.position.y || 0);
       
       nodes.push({
@@ -181,36 +189,34 @@ export function layoutDoubleElimination(
     .filter(m => m.bracket === 'grand-finals')
     .sort((a, b) => a.round - b.round);
   
-  const maxWinnersRound = Math.max(...winnersMatches.map(m => m.round), 0);
-  const maxLosersRound = Math.max(...losersMatches.map(m => m.round), 0);
-  
+  const winnersGroup = groupMatchesByRound(winnersMatches);
+  const losersGroup = groupMatchesByRound(losersMatches);
+
   const colPitch = MATCH_NODE_WIDTH + HORIZONTAL_SPACING;
   const rowPitch = MATCH_NODE_HEIGHT + VERTICAL_SPACING;
-  
+
   // Calculate winners bracket height for losers offset
-  const winnersRound1Count = Math.max(1, winnersMatches.filter(m => m.round === 1).length);
+  const winnersRound1Count = Math.max(1, winnersGroup.byRound.get(1)?.length ?? 0);
   const winnersHeight = winnersRound1Count * rowPitch;
   const losersOffsetY = winnersHeight + 120;
-  
+
   // Layout winners bracket
-  for (let round = 1; round <= maxWinnersRound; round++) {
-    const roundMatches = winnersMatches
-      .filter(m => m.round === round)
-      .sort((a, b) => a.position - b.position);
-    
+  winnersGroup.rounds.forEach((round, roundIndex) => {
+    const roundMatches = winnersGroup.byRound.get(round) ?? [];
+    const spacingMultiplier = Math.pow(2, Math.min(roundIndex, MAX_LAYOUT_EXPONENT));
+
     roundMatches.forEach((match, index) => {
-      const x = (round - 1) * colPitch;
-      const spacingMultiplier = Math.pow(2, round - 1);
+      const x = roundIndex * colPitch;
       const y = index * rowPitch * spacingMultiplier +
                 ((spacingMultiplier - 1) * rowPitch) / 2;
-      
+
       nodes.push({
         id: match.id,
         type: 'matchNode',
         position: { x, y },
         data: { match, players, ...callbacks },
       });
-      
+
       // Winner advancement edge
       if (match.nextMatchId && !isDeadMatch(match)) {
         edges.push({
@@ -223,7 +229,7 @@ export function layoutDoubleElimination(
           data: { isWinnerPath: Boolean(match.winnerId), isAnimated: false },
         });
       }
-      
+
       // Loser drop-down edge (only when a real match produced a loser, never on byes)
       if (match.loserNextMatchId && hasRealLoser(match)) {
         edges.push({
@@ -237,32 +243,29 @@ export function layoutDoubleElimination(
         });
       }
     });
-  }
-  
+  });
+
   // Layout losers bracket: each losers round gets its own column so odd/even
   // rounds never stack on top of each other, and pairs of rounds (1-2, 3-4, ...)
   // double their vertical spacing as match counts halve.
-  for (let round = 1; round <= maxLosersRound; round++) {
-    const roundMatches = losersMatches
-      .filter(m => m.round === round)
-      .sort((a, b) => a.position - b.position);
-    
-    const pairIndex = Math.floor((round - 1) / 2);
-    const spacingMultiplier = Math.pow(2, pairIndex);
-    
+  losersGroup.rounds.forEach((round, roundIndex) => {
+    const roundMatches = losersGroup.byRound.get(round) ?? [];
+    const pairIndex = Math.floor(roundIndex / 2);
+    const spacingMultiplier = Math.pow(2, Math.min(pairIndex, MAX_LAYOUT_EXPONENT));
+
     roundMatches.forEach((match, index) => {
-      const x = (round - 1) * colPitch;
+      const x = roundIndex * colPitch;
       const y = losersOffsetY +
                 index * rowPitch * spacingMultiplier +
                 ((spacingMultiplier - 1) * rowPitch) / 2;
-      
+
       nodes.push({
         id: match.id,
         type: 'matchNode',
         position: { x, y },
         data: { match, players, ...callbacks },
       });
-      
+
       if (match.nextMatchId && !isDeadMatch(match)) {
         edges.push({
           id: `${match.id}->${match.nextMatchId}`,
@@ -275,12 +278,14 @@ export function layoutDoubleElimination(
         });
       }
     });
-  }
-  
+  });
+
   // Layout grand finals to the right of whichever bracket has more columns
-  const gfX = Math.max(maxWinnersRound, maxLosersRound) * colPitch;
-  const winnersFinalMatch = winnersMatches.find(m => m.round === maxWinnersRound);
-  const losersFinalMatch = losersMatches.find(m => m.round === maxLosersRound);
+  const gfX = Math.max(winnersGroup.rounds.length, losersGroup.rounds.length) * colPitch;
+  const finalWinnersRound = winnersGroup.rounds[winnersGroup.rounds.length - 1];
+  const finalLosersRound = losersGroup.rounds[losersGroup.rounds.length - 1];
+  const winnersFinalMatch = finalWinnersRound !== undefined ? winnersGroup.byRound.get(finalWinnersRound)?.[0] : undefined;
+  const losersFinalMatch = finalLosersRound !== undefined ? losersGroup.byRound.get(finalLosersRound)?.[0] : undefined;
   const winnersFinalNode = winnersFinalMatch ? nodes.find(n => n.id === winnersFinalMatch.id) : undefined;
   const losersFinalNode = losersFinalMatch ? nodes.find(n => n.id === losersFinalMatch.id) : undefined;
   const gfY = winnersFinalNode && losersFinalNode
@@ -455,9 +460,9 @@ export function layoutSwiss(
   const rounds = Array.from(matchesByRound.keys()).sort((a, b) => a - b);
   const startX = STANDINGS_NODE_WIDTH + HORIZONTAL_SPACING;
   
-  rounds.forEach((round) => {
+  rounds.forEach((round, roundIndex) => {
     const roundMatches = matchesByRound.get(round) || [];
-    const x = startX + (round - 1) * (MATCH_NODE_WIDTH + HORIZONTAL_SPACING);
+    const x = startX + roundIndex * (MATCH_NODE_WIDTH + HORIZONTAL_SPACING);
     
     roundMatches.forEach((match, index) => {
       const y = index * (MATCH_NODE_HEIGHT + VERTICAL_SPACING / 2);

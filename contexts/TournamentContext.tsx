@@ -17,7 +17,7 @@ import {
 import { isGroupStageComplete, isRoundComplete, countQualifiedPlayers, getPlayerRecord } from '@/lib/standings';
 import { useLocalStorage } from '@/hooks/useLocalStorage';
 import { useHydrated } from '@/hooks/useHydrated';
-import { partitionTournaments } from '@/lib/validators';
+import { partitionTournaments, sanitizeTournamentFormatConfig } from '@/lib/validators';
 import { LOCAL_DATA_CHANGED_EVENT, STORAGE_KEY, announceDataChange } from '@/lib/storage';
 import { serializeTournament } from '@/lib/sync/local-data';
 import { toast } from 'sonner';
@@ -190,7 +190,7 @@ export function TournamentProvider({
       id: uuidv4(),
       name,
       format,
-      formatConfig,
+      formatConfig: sanitizeTournamentFormatConfig(format, formatConfig),
       status: 'draft',
       players: players.map((p, index) => ({
         ...p,
@@ -207,12 +207,17 @@ export function TournamentProvider({
   };
 
   const updateTournament = (tournament: Tournament) => {
+    const sanitizedConfig = sanitizeTournamentFormatConfig(tournament.format, tournament.formatConfig);
+    const normalized =
+      sanitizedConfig === tournament.formatConfig
+        ? tournament
+        : { ...tournament, formatConfig: sanitizedConfig };
     const updated = tournamentsRef.current.map((t) =>
-      t.id === tournament.id ? tournament : t
+      t.id === normalized.id ? normalized : t
     );
     updateTournamentsStorage(updated);
-    if (currentTournament?.id === tournament.id) {
-      setCurrentTournamentState(tournament);
+    if (currentTournament?.id === normalized.id) {
+      setCurrentTournamentState(normalized);
     }
   };
 
