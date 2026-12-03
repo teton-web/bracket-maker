@@ -3,12 +3,15 @@ import {
   generateDoubleEliminationBracket,
   generateGroupKnockoutBracket,
   generateKnockoutFromGroups,
+  generateSingleEliminationBracket,
   getDoubleEliminationFinalMatch,
   updateMatchResult,
 } from '@/lib/bracket';
 import {
   layoutDoubleElimination,
   layoutGroupKnockout,
+  layoutSingleElimination,
+  layoutSwiss,
   MATCH_NODE_HEIGHT,
   MATCH_NODE_WIDTH,
   type BracketNode,
@@ -163,5 +166,74 @@ describe('double elimination layout', () => {
     expect(nodes.some((n) => n.data.match?.bracket === 'losers')).toBe(true);
     expect(nodes.some((n) => n.data.match?.bracket === 'grand-finals')).toBe(true);
     assertNoOverlappingNodes(nodes, 'group-knockout DE');
+  });
+});
+
+describe('sparse round grouping in bracket layout', () => {
+  test('single-elimination positions valid rounds and champion at exact expected coordinates', () => {
+    const players = makePlayers(4);
+    let matches = generateSingleEliminationBracket(players);
+    for (;;) {
+      const next = matches.find(isPlayable);
+      if (!next) break;
+      matches = updateMatchResult(matches, next.id, 2, 1);
+    }
+    const finalMatch = matches.find((m) => m.round === 2)!;
+    const champion = players.find((p) => p.id === finalMatch.winnerId)!;
+
+    const { nodes, edges } = layoutSingleElimination(matches, players, champion, {});
+    assertNoOverlappingNodes(nodes, '4-player SE completed');
+
+    const byId = new Map(nodes.map((n) => [n.id, n.position]));
+    const r1 = matches.filter((m) => m.round === 1).sort((a, b) => a.position - b.position);
+    expect(byId.get(r1[0].id)).toEqual({ x: 0, y: 0 });
+    expect(byId.get(r1[1].id)).toEqual({ x: 0, y: 200 });
+    expect(byId.get(finalMatch.id)).toEqual({ x: 310, y: 100 });
+    expect(byId.get('champion')).toEqual({ x: 620, y: 100 });
+    expect(edges.some((e) => e.source === finalMatch.id && e.target === 'champion')).toBe(true);
+  });
+
+  test('groups only present matches for sparse round indices with finite coordinates', () => {
+    const players = makePlayers(2);
+    const sparseMatch = (id: string, bracket: Match['bracket'], round: number): Match => ({
+      id,
+      bracket,
+      round,
+      position: 1,
+      player1Id: 'p1',
+      player2Id: 'p2',
+      player1Score: null,
+      player2Score: null,
+      winnerId: null,
+      isBye: false,
+      nextMatchId: null,
+      nextMatchPosition: null,
+      loserNextMatchId: null,
+      loserNextMatchPosition: null,
+    });
+
+    const se = layoutSingleElimination([sparseMatch('w-far', 'winners', 1_000_000)], players, null, {});
+    expect(se.nodes).toHaveLength(1);
+    expect(Number.isFinite(se.nodes[0].position.x)).toBe(true);
+    expect(Number.isFinite(se.nodes[0].position.y)).toBe(true);
+
+    const de = layoutDoubleElimination(
+      [sparseMatch('w-far', 'winners', 1_000_000), sparseMatch('l-far', 'losers', 2_000_000)],
+      players,
+      null,
+      {}
+    );
+    expect(de.nodes).toHaveLength(2);
+    for (const node of de.nodes) {
+      expect(Number.isFinite(node.position.x)).toBe(true);
+      expect(Number.isFinite(node.position.y)).toBe(true);
+    }
+
+    const swiss = layoutSwiss([sparseMatch('s-far', 'swiss', 1_000_000)], players, 1, {});
+    expect(swiss.nodes).toHaveLength(2); // standings + 1 match
+    for (const node of swiss.nodes) {
+      expect(Number.isFinite(node.position.x)).toBe(true);
+      expect(Number.isFinite(node.position.y)).toBe(true);
+    }
   });
 });

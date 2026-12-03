@@ -111,7 +111,7 @@ export function calculateGroupStandings(
 export function getCurrentSwissRound(matches: Match[]): number {
   const swissMatches = matches.filter((m) => m.bracket === 'swiss');
   if (swissMatches.length === 0) return 0;
-  return Math.max(...swissMatches.map((m) => m.round));
+  return swissMatches.reduce((max, m) => (m.round > max ? m.round : max), 0);
 }
 
 /**

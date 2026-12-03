@@ -28,20 +28,21 @@ export function WinnersBracket({
     Map<string, { id: string; x: number; y: number; width: number; height: number }>
   >(new Map());
 
-  const rounds = useMemo(() => {
-    const maxRound = Math.max(...matches.map((m) => m.round), 0);
-    return Array.from({ length: maxRound }, (_, i) => i + 1);
+  const { rounds, matchesByRound } = useMemo(() => {
+    const grouped = new Map<number, Match[]>();
+    for (const match of matches) {
+      const bucket = grouped.get(match.round);
+      if (bucket) bucket.push(match);
+      else grouped.set(match.round, [match]);
+    }
+    for (const bucket of grouped.values()) {
+      bucket.sort((a, b) => a.position - b.position);
+    }
+    return {
+      rounds: Array.from(grouped.keys()).sort((a, b) => a - b),
+      matchesByRound: grouped,
+    };
   }, [matches]);
-
-  const matchesByRound = useMemo(() => {
-    const grouped: Record<number, Match[]> = {};
-    rounds.forEach((round) => {
-      grouped[round] = matches
-        .filter((m) => m.round === round)
-        .sort((a, b) => a.position - b.position);
-    });
-    return grouped;
-  }, [matches, rounds]);
 
   useEffect(() => {
     const updatePositions = () => {
@@ -103,7 +104,7 @@ export function WinnersBracket({
               Round {round}
             </div>
             <div className="space-y-4">
-              {matchesByRound[round]?.map((match) => (
+              {matchesByRound.get(round)?.map((match) => (
                 <div
                   key={match.id}
                   ref={(el) => setMatchRef(match.id, el)}
