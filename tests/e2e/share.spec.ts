@@ -288,6 +288,70 @@ test.describe('Public share pages', () => {
     expect(documentNavigations).toEqual(['/t']);
   });
 
+  test('resets the LeetLytics share guard after a persisted pageshow (bfcache restore)', async ({ page }) => {
+    const leetlyticsSrc = 'https://leetlytics.com/js/leetlytics.js';
+    const leetlyticsRequests: string[] = [];
+    const documentNavigations: string[] = [];
+
+    await page.route('https://leetlytics.com/**', async (route) => {
+      leetlyticsRequests.push(route.request().url());
+      await route.fulfill({ status: 200, contentType: 'application/javascript', body: '' });
+    });
+
+    page.on('response', (res) => {
+      if (res.request().isNavigationRequest()) {
+        documentNavigations.push(new URL(res.url()).pathname);
+      }
+    });
+
+    await page.goto('/');
+    await expect(page.locator(`script[src="${leetlyticsSrc}"]`)).toHaveCount(1);
+    await expect.poll(() => leetlyticsRequests).toContain(leetlyticsSrc);
+
+    // Fulfill the forced share navigation with 204 No Content so Chromium keeps the
+    // tracked document mounted with navigatingToShare latched, matching bfcache state.
+    const latchedSlug = randomSlug();
+    await page.route(`**/t/${latchedSlug}`, (route) => route.fulfill({ status: 204, body: '' }));
+
+    const shareAttempt = page.waitForResponse(
+      (res) => res.request().isNavigationRequest() && new URL(res.url()).pathname === `/t/${latchedSlug}`
+    );
+    await page.evaluate((target) => {
+      window.history.pushState(null, '', target);
+    }, `/t/${latchedSlug}`);
+    expect((await shareAttempt).status()).toBe(204);
+
+    // While latched, non-share history updates are discarded.
+    await page.evaluate(() => {
+      window.history.pushState(null, '', '/players');
+    });
+    expect(new URL(page.url()).pathname).toBe('/');
+
+    // Restoring from bfcache fires a persisted pageshow and unlocks SPA navigation + Back/Forward.
+    documentNavigations.length = 0;
+    await page.evaluate(() => {
+      window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+    });
+    await page.getByRole('link', { name: /Players/i }).first().click();
+    await expect(page).toHaveURL(/\/players$/);
+    await page.goBack();
+    await expect(page).toHaveURL(/\/$/);
+    expect(documentNavigations).toEqual([]);
+
+    // Subsequent share navigations from the restored tracked page still force a clean load.
+    const nextSlug = randomSlug();
+    const cleanShareNav = page.waitForResponse(
+      (res) => res.request().isNavigationRequest() && new URL(res.url()).pathname === `/t/${nextSlug}`
+    );
+    await page.evaluate((target) => {
+      window.history.pushState(null, '', target);
+    }, `/t/${nextSlug}`);
+    expect((await cleanShareNav).status()).toBe(404);
+    await page.waitForURL((url) => url.pathname === `/t/${nextSlug}`, { waitUntil: 'domcontentloaded' });
+    await expect(page.locator(`script[src="${leetlyticsSrc}"]`)).toHaveCount(0);
+    expect(documentNavigations).toEqual([`/t/${nextSlug}`]);
+  });
+
   test('image optimizer rejects share preview paths and accepts allowlisted static assets', async ({ request }) => {
     const slug = randomSlug();
     const ogRes = await request.get(`/_next/image?url=${encodeURIComponent(`/t/${slug}/opengraph-image`)}&w=1200&q=75`);

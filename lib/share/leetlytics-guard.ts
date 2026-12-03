@@ -44,6 +44,10 @@ export interface ShareGuardPopStateEvent {
   stopImmediatePropagation(): void;
 }
 
+export interface ShareGuardPageShowEvent {
+  readonly persisted: boolean;
+}
+
 export interface ShareGuardDocument {
   querySelectorAll(selector: string): Iterable<ShareGuardRemovableNode>;
   addEventListener(
@@ -66,9 +70,19 @@ export interface ShareGuardWindow {
     listener: (event: ShareGuardPopStateEvent) => void,
     options?: boolean | AddEventListenerOptions
   ): void;
+  addEventListener(
+    type: 'pageshow',
+    listener: (event: ShareGuardPageShowEvent) => void,
+    options?: boolean | AddEventListenerOptions
+  ): void;
   removeEventListener(
     type: 'popstate',
     listener: (event: ShareGuardPopStateEvent) => void,
+    options?: boolean | EventListenerOptions
+  ): void;
+  removeEventListener(
+    type: 'pageshow',
+    listener: (event: ShareGuardPageShowEvent) => void,
     options?: boolean | EventListenerOptions
   ): void;
 }
@@ -246,6 +260,12 @@ export function createLeetLyticsShareGuard(options: LeetLyticsShareGuardOptions)
     forceDocumentNavigation(win.location.href, 'replace');
   };
 
+  const onPageShow = (event: ShareGuardPageShowEvent) => {
+    if (!event.persisted) return;
+    navigatingToShare = false;
+    ensureHistoryGuard();
+  };
+
   const onClick = (event: ShareGuardClickEvent) => {
     if (
       event.defaultPrevented ||
@@ -271,6 +291,7 @@ export function createLeetLyticsShareGuard(options: LeetLyticsShareGuardOptions)
   };
 
   win.addEventListener('popstate', onPopState, true);
+  win.addEventListener('pageshow', onPageShow, true);
   doc.addEventListener('click', onClick, true);
 
   function enforceForPathname(pathname: string | null | undefined): boolean {
@@ -287,6 +308,7 @@ export function createLeetLyticsShareGuard(options: LeetLyticsShareGuardOptions)
 
   function dispose(): void {
     win.removeEventListener('popstate', onPopState, true);
+    win.removeEventListener('pageshow', onPageShow, true);
     doc.removeEventListener('click', onClick, true);
     while (wrappedHistoryEntries.length > 0) {
       const entry = wrappedHistoryEntries.pop()!;

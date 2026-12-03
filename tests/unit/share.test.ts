@@ -11,6 +11,7 @@ import {
   resolveSameOriginShareUrl,
   type ShareGuardClickEvent,
   type ShareGuardDocument,
+  type ShareGuardPageShowEvent,
   type ShareGuardPopStateEvent,
   type ShareGuardRemovableNode,
   type ShareGuardWindow,
@@ -365,6 +366,7 @@ function createGuardHarness(initialHref = 'https://www.bracket-magic.com/') {
   const underlyingPushCalls: Array<string | URL | null | undefined> = [];
   const underlyingReplaceCalls: Array<string | URL | null | undefined> = [];
   const popstateListeners: Array<{ fn: (event: ShareGuardPopStateEvent) => void; capture: boolean }> = [];
+  const pageshowListeners: Array<{ fn: (event: ShareGuardPageShowEvent) => void; capture: boolean }> = [];
   const clickListeners: Array<{ fn: (event: ShareGuardClickEvent) => void; capture: boolean }> = [];
 
   const nodes = new Set<ShareGuardRemovableNode>();
@@ -384,6 +386,54 @@ function createGuardHarness(initialHref = 'https://www.bracket-magic.com/') {
       currentUrl = new URL(String(url), currentUrl.href);
     }
   };
+
+  function addWindowListener(
+    type: 'popstate',
+    listener: (event: ShareGuardPopStateEvent) => void,
+    options?: boolean | AddEventListenerOptions
+  ): void;
+  function addWindowListener(
+    type: 'pageshow',
+    listener: (event: ShareGuardPageShowEvent) => void,
+    options?: boolean | AddEventListenerOptions
+  ): void;
+  function addWindowListener(
+    type: 'popstate' | 'pageshow',
+    listener: ((event: ShareGuardPopStateEvent) => void) | ((event: ShareGuardPageShowEvent) => void),
+    options?: boolean | AddEventListenerOptions
+  ): void {
+    const capture = typeof options === 'boolean' ? options : Boolean(options?.capture);
+    if (type === 'popstate') {
+      popstateListeners.push({ fn: listener as (event: ShareGuardPopStateEvent) => void, capture });
+    } else {
+      pageshowListeners.push({ fn: listener as (event: ShareGuardPageShowEvent) => void, capture });
+    }
+  }
+
+  function removeWindowListener(
+    type: 'popstate',
+    listener: (event: ShareGuardPopStateEvent) => void,
+    options?: boolean | EventListenerOptions
+  ): void;
+  function removeWindowListener(
+    type: 'pageshow',
+    listener: (event: ShareGuardPageShowEvent) => void,
+    options?: boolean | EventListenerOptions
+  ): void;
+  function removeWindowListener(
+    type: 'popstate' | 'pageshow',
+    listener: ((event: ShareGuardPopStateEvent) => void) | ((event: ShareGuardPageShowEvent) => void),
+    options?: boolean | EventListenerOptions
+  ): void {
+    const capture = typeof options === 'boolean' ? options : Boolean(options?.capture);
+    if (type === 'popstate') {
+      const index = popstateListeners.findIndex((entry) => entry.fn === listener && entry.capture === capture);
+      if (index !== -1) popstateListeners.splice(index, 1);
+    } else {
+      const index = pageshowListeners.findIndex((entry) => entry.fn === listener && entry.capture === capture);
+      if (index !== -1) pageshowListeners.splice(index, 1);
+    }
+  }
 
   const win: ShareGuardWindow = {
     location: {
@@ -417,15 +467,8 @@ function createGuardHarness(initialHref = 'https://www.bracket-magic.com/') {
         }
       },
     },
-    addEventListener(_type, listener, options) {
-      const capture = typeof options === 'boolean' ? options : Boolean(options?.capture);
-      popstateListeners.push({ fn: listener, capture });
-    },
-    removeEventListener(_type, listener, options) {
-      const capture = typeof options === 'boolean' ? options : Boolean(options?.capture);
-      const index = popstateListeners.findIndex((entry) => entry.fn === listener && entry.capture === capture);
-      if (index !== -1) popstateListeners.splice(index, 1);
-    },
+    addEventListener: addWindowListener,
+    removeEventListener: removeWindowListener,
   };
 
   const doc: ShareGuardDocument = {
@@ -459,6 +502,17 @@ function createGuardHarness(initialHref = 'https://www.bracket-magic.com/') {
       if (stopped) break;
     }
     return { stopped };
+  };
+
+  const dispatchPageShow = (persisted: boolean) => {
+    const event: ShareGuardPageShowEvent = { persisted };
+    const ordered = [
+      ...pageshowListeners.filter((entry) => entry.capture),
+      ...pageshowListeners.filter((entry) => !entry.capture),
+    ];
+    for (const entry of ordered) {
+      entry.fn(event);
+    }
   };
 
   const dispatchClick = (href: string, overrides: Partial<ShareGuardClickEvent & { targetAttr: string; download: boolean }> = {}) => {
@@ -507,9 +561,11 @@ function createGuardHarness(initialHref = 'https://www.bracket-magic.com/') {
     underlyingPushCalls,
     underlyingReplaceCalls,
     dispatchPopState,
+    dispatchPageShow,
     dispatchClick,
     setHref,
     popstateListeners,
+    pageshowListeners,
     clickListeners,
   };
 }
@@ -694,6 +750,7 @@ describe('LeetLytics share-route navigation guard', () => {
     expect(h.replaceCalls).toEqual(['https://www.bracket-magic.com/t/FallbackSlug0123456789']);
     guard.dispose();
     expect(h.popstateListeners).toHaveLength(0);
+    expect(h.pageshowListeners).toHaveLength(0);
     expect(h.clickListeners).toHaveLength(0);
   });
 
@@ -713,5 +770,80 @@ describe('LeetLytics share-route navigation guard', () => {
     expect(h.nativeReplaceCalls).toEqual(['/']);
     expect(h.replaceCalls).toEqual(['https://www.bracket-magic.com/t/PreHydrationSlug012345']);
     guard.dispose();
+  });
+
+  test('resets the navigation latch on persisted pageshow after bfcache restore', () => {
+    const h = createGuardHarness('https://www.bracket-magic.com/');
+    const guard = createLeetLyticsShareGuard({
+      win: h.win,
+      doc: h.doc,
+      scriptId: 'leetlytics',
+      scriptSrc,
+      nativeReplaceState: h.nativeReplaceState,
+    });
+    guard.ensureHistoryGuard();
+    guard.markInjected();
+    h.addDomNode();
+
+    // Navigating to a share route latches navigatingToShare while unloading.
+    h.win.history.pushState(null, '', '/t/SecretSlug123456789012');
+    expect(h.assignCalls).toEqual(['https://www.bracket-magic.com/t/SecretSlug123456789012']);
+    expect(h.underlyingPushCalls).toEqual([]);
+
+    // A non-persisted pageshow does not release the latch.
+    h.dispatchPageShow(false);
+    h.win.history.pushState(null, '', '/players');
+    h.win.history.replaceState(null, '', '/players?ignored=1');
+    expect(h.underlyingPushCalls).toEqual([]);
+    expect(h.underlyingReplaceCalls).toEqual([]);
+    expect(h.dispatchPopState().stopped).toBe(true);
+
+    // Restoring the document from bfcache fires persisted pageshow:
+    // clears the latch without forcing another share navigation.
+    h.dispatchPageShow(true);
+    expect(h.assignCalls).toEqual(['https://www.bracket-magic.com/t/SecretSlug123456789012']);
+    expect(h.replaceCalls).toEqual([]);
+
+    // Non-share pushState, replaceState, and popstate resume normally.
+    h.win.history.pushState(null, '', '/players');
+    expect(h.underlyingPushCalls).toEqual(['/players']);
+    expect(h.win.location.pathname).toBe('/players');
+
+    h.win.history.replaceState(null, '', '/players?tab=lists');
+    expect(h.underlyingReplaceCalls).toEqual(['/players?tab=lists']);
+    expect(h.dispatchPopState().stopped).toBe(false);
+
+    // Share-route clicks still force a clean document navigation because the page remains tracked.
+    expect(h.dispatchClick('/t/SecondSlug123456789012')).toEqual({ prevented: true, stopped: true });
+    expect(h.assignCalls).toEqual([
+      'https://www.bracket-magic.com/t/SecretSlug123456789012',
+      'https://www.bracket-magic.com/t/SecondSlug123456789012',
+    ]);
+
+    // Persisted pageshow also re-ensures history wrappers if anything wrapped history after the guard.
+    const trackerSeen: string[] = [];
+    const beforeTrackerPush = h.win.history.pushState;
+    h.win.history.pushState = function lateTrackerPush(data, unused, url) {
+      const res = beforeTrackerPush.call(this, data, unused, url);
+      trackerSeen.push(h.win.location.pathname);
+      return res;
+    };
+    h.dispatchPageShow(true);
+
+    h.win.history.pushState(null, '', '/tournament/new');
+    expect(trackerSeen).toEqual(['/tournament/new']);
+
+    h.win.history.pushState(null, '', '/t/ThirdSlug1234567890123');
+    expect(trackerSeen).toEqual(['/tournament/new']);
+    expect(h.assignCalls).toEqual([
+      'https://www.bracket-magic.com/t/SecretSlug123456789012',
+      'https://www.bracket-magic.com/t/SecondSlug123456789012',
+      'https://www.bracket-magic.com/t/ThirdSlug1234567890123',
+    ]);
+
+    guard.dispose();
+    expect(h.popstateListeners).toHaveLength(0);
+    expect(h.pageshowListeners).toHaveLength(0);
+    expect(h.clickListeners).toHaveLength(0);
   });
 });
