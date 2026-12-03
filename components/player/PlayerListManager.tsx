@@ -4,7 +4,8 @@ import { useEffect, useState } from 'react';
 import { v4 as uuidv4 } from 'uuid';
 import { toast } from 'sonner';
 import type { PlayerList } from '@/types/tournament';
-import { loadPlayerLists, savePlayerList, deletePlayerList, onSavedDataChange } from '@/lib/storage';
+import { loadVisiblePlayerLists, savePlayerList, deletePlayerList, onSavedDataChange } from '@/lib/storage';
+import { useSync } from '@/components/sync/SyncProvider';
 import { ImportExportButtons } from './ImportExportButtons';
 import { PlayerForm } from './PlayerForm';
 import { PlayerList as PlayerListComponent } from './PlayerList';
@@ -20,21 +21,26 @@ import {
 
 export function PlayerListManager() {
   const hydrated = useHydrated();
+  const { userId } = useSync();
   const [playerLists, setPlayerLists] = useState<PlayerList[]>([]);
-  const [listsLoaded, setListsLoaded] = useState(false);
+  const [loadedFor, setLoadedFor] = useState<string | null | undefined>(undefined);
   const [selectedListId, setSelectedListId] = useState<string | null>(null);
   const [listName, setListName] = useState('');
   const [players, setPlayers] = useState<Player[]>([]);
   const [isEditing, setIsEditing] = useState(false);
 
   // Saved lists are in localStorage, which the server render can't see: read them once hydrated
-  if (hydrated && !listsLoaded) {
-    setListsLoaded(true);
-    setPlayerLists(loadPlayerLists());
+  // and re-read whenever the active account scope changes
+  if (hydrated && loadedFor !== userId) {
+    setLoadedFor(userId);
+    setPlayerLists(loadVisiblePlayerLists(userId));
   }
 
   // Cloud sync (signed-in users) can bring in lists from other devices, in this tab or another
-  useEffect(() => onSavedDataChange('player-lists', () => setPlayerLists(loadPlayerLists())), []);
+  useEffect(
+    () => onSavedDataChange('player-lists', () => setPlayerLists(loadVisiblePlayerLists(userId)), userId),
+    [userId]
+  );
 
   const selectedList = selectedListId
     ? playerLists.find((l) => l.id === selectedListId)
@@ -86,8 +92,8 @@ export function PlayerListManager() {
       updatedAt: now,
     };
 
-    savePlayerList(playerList);
-    setPlayerLists(loadPlayerLists());
+    savePlayerList(playerList, userId);
+    setPlayerLists(loadVisiblePlayerLists(userId));
     setIsEditing(false);
   };
 
@@ -97,8 +103,8 @@ export function PlayerListManager() {
       return;
     }
 
-    deletePlayerList(selectedListId);
-    setPlayerLists(loadPlayerLists());
+    deletePlayerList(selectedListId, userId);
+    setPlayerLists(loadVisiblePlayerLists(userId));
     setSelectedListId(null);
     setListName('');
     setPlayers([]);

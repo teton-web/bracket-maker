@@ -14,15 +14,20 @@ import {
 import { canonicalJson, hashRecord } from '@/lib/sync/hash';
 import { createMemorySyncStore } from '@/lib/sync/memory-store';
 import {
+  bindPendingRecord,
   contentHeldByOtherUsers,
   emptySyncMeta,
+  hiddenGuestIdsForUser,
+  idsOwnedByOtherUsers,
   idsSyncedByOtherUsers,
+  loadSyncMeta,
   parseSyncMeta,
   syncMetaKey,
   type MetaStorage,
 } from '@/lib/sync/meta';
+import { storageKeyFor } from '@/lib/storage';
 import { syncCollection, type LocalCollection, type SyncApi } from '@/lib/sync/runner';
-import { serializeTournament, tournamentsFromRecords } from '@/lib/sync/local-data';
+import { migrateLegacyAccountStorage, serializeTournament, tournamentsFromRecords } from '@/lib/sync/local-data';
 import type { SyncSummary } from '@/lib/sync/types';
 import { depsFor, inProcessApi, tournamentData } from './helpers/sync';
 
@@ -355,6 +360,108 @@ describe('sync meta', () => {
     expect(held('other', 'theirs')).toBeNull();
     expect(contentHeldByOtherUsers(storage, 'me', 'player-lists')('t', 'theirs')).toBeNull();
     expect(contentHeldByOtherUsers(storage, 'them', 'tournaments')('t', 'mine')).toBe('synced');
+  });
+
+  test('includes pending records awaiting first upload in foreign ownership checks', () => {
+    const alice = emptySyncMeta();
+    alice.collections.tournaments.pending = ['p1'];
+    alice.collections['player-lists'].changes.c1 = { at: T0, hash: 'h1' };
+    const storage = memoryStorage({ [syncMetaKey('alice')]: JSON.stringify(alice) });
+
+    expect([...idsOwnedByOtherUsers(storage, 'bob', 'tournaments')]).toEqual(['p1']);
+    expect([...idsSyncedByOtherUsers(storage, 'bob', 'tournaments')]).toEqual(['p1']);
+    expect([...idsOwnedByOtherUsers(storage, 'bob', 'player-lists')]).toEqual(['c1']);
+    expect([...idsOwnedByOtherUsers(storage, 'alice', 'tournaments')]).toEqual([]);
+
+    const held = contentHeldByOtherUsers(storage, 'bob', 'tournaments');
+    expect(held('p1', 'any-hash')).toBe('unsynced');
+    expect(held('other', 'any-hash')).toBeNull();
+
+    bindPendingRecord(storage, 'bob', 'tournaments', 'b1');
+    expect(loadSyncMeta(storage, 'bob').collections.tournaments.pending).toEqual(['b1']);
+    expect([...hiddenGuestIdsForUser(storage, 'bob', 'tournaments')].sort()).toEqual(['b1', 'p1']);
+  });
+
+  test('noteLocalChanges and planSync ignore unnoted tracked mismatches when requireNotedChanges is set', () => {
+    const original = tournamentData('t1', 'original');
+    const changed = { ...original, name: 'unnoted change' };
+    const state = tracked({ t1: { version: 1, data: original } });
+
+    const next = noteLocalChanges(state, [{ id: 't1', data: changed }], T0 + 1000, undefined, {
+      preserveExistingOnly: true,
+    });
+    expect(next.changes).toEqual({});
+
+    expect(
+      planSync({
+        local: [{ id: 't1', data: changed }],
+        state,
+        remote: [summary('t1', 1)],
+        shouldUpload: () => true,
+        requireNotedChanges: true,
+      })
+    ).toEqual([{ kind: 'pull', id: 't1' }]);
+
+    expect(
+      planSync({
+        local: [{ id: 't1', data: changed }],
+        state,
+        remote: [],
+        shouldUpload: () => true,
+        requireNotedChanges: true,
+      })
+    ).toEqual([{ kind: 'forget', id: 't1' }]);
+
+    const noted = { ...state, changes: { t1: { at: T0 + 500, hash: hashRecord(changed) } } };
+    expect(
+      planSync({
+        local: [{ id: 't1', data: changed }],
+        state: noted,
+        remote: [summary('t1', 1)],
+        shouldUpload: () => true,
+        requireNotedChanges: true,
+      })
+    ).toEqual([{ kind: 'push', id: 't1', base: { version: 1, createdAt: C0 } }]);
+  });
+
+  test('legacy account migration copies only matching account copies and skips guest-modified copies', () => {
+    const unmodified = tournamentData('t1', 'Synced copy');
+    const offlineEdit = tournamentData('t2', 'Owner offline edit');
+    const guestModified = tournamentData('t3', 'Guest modified copy');
+    const pendingCreate = tournamentData('t4', 'Pending create');
+    const trackedOriginal = tournamentData('t3', 'Cloud copy');
+
+    const alice = emptySyncMeta();
+    alice.collections.tournaments.tracked.t1 = { version: 1, createdAt: C0, hash: hashRecord(unmodified) };
+    alice.collections.tournaments.tracked.t2 = { version: 1, createdAt: C0, hash: hashRecord(tournamentData('t2', 'Old')) };
+    alice.collections.tournaments.changes.t2 = { at: T0, hash: hashRecord(offlineEdit) };
+    alice.collections.tournaments.tracked.t3 = { version: 1, createdAt: C0, hash: hashRecord(trackedOriginal) };
+    alice.collections.tournaments.pending = ['t4'];
+
+    const entries: Record<string, string> = {
+      [syncMetaKey('alice')]: JSON.stringify(alice),
+      [storageKeyFor('tournaments', null)]: JSON.stringify([unmodified, offlineEdit, guestModified, pendingCreate]),
+    };
+    const storage: MetaStorage = {
+      getItem: (key) => entries[key] ?? null,
+      setItem: (key, value) => {
+        entries[key] = value;
+      },
+      get length() {
+        return Object.keys(entries).length;
+      },
+      key: (index) => Object.keys(entries)[index] ?? null,
+    };
+
+    expect(storageKeyFor('tournaments', null)).toBe('bracket-maker-tournaments');
+    expect(storageKeyFor('tournaments', 'alice')).toBe('bracket-maker-tournaments:alice');
+    expect(storageKeyFor('player-lists', null)).toBe('bracket-maker-player-lists');
+    expect(storageKeyFor('player-lists', 'alice')).toBe('bracket-maker-player-lists:alice');
+
+    const result = migrateLegacyAccountStorage(storage, 'alice');
+    expect(result).toEqual({ tournaments: true, playerLists: false });
+    const migrated = JSON.parse(entries[storageKeyFor('tournaments', 'alice')] ?? '[]') as { id: string }[];
+    expect(migrated.map((item) => item.id).sort()).toEqual(['t1', 't2', 't4']);
   });
 });
 

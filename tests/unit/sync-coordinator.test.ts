@@ -497,3 +497,204 @@ describe('bookkeeping saved by the first BM-8 build', () => {
     expect(loadSyncMeta(b.storage, 'alice').collections.tournaments.tracked.t1.createdAt).toBe(row?.createdAt);
   });
 });
+
+/** A browser with a separate guest working copy and one dedicated working copy per account. */
+function scopedBrowser() {
+  const storage = memoryStorage();
+  const scopes = new Map<string, { tournaments: Map<string, unknown>; lists: Map<string, unknown> }>();
+  const scopeFor = (scopeKey: string) => {
+    let scope = scopes.get(scopeKey);
+    if (!scope) {
+      scope = { tournaments: new Map(), lists: new Map() };
+      scopes.set(scopeKey, scope);
+    }
+    return scope;
+  };
+  const collection = (items: Map<string, unknown>, kind: SyncCollection): LocalCollection => ({
+    read: () => [...items].map(([id, data]) => ({ id, data })),
+    apply({ upsert, remove }) {
+      const rejected: string[] = [];
+      if (kind === 'tournaments') {
+        const { tournaments: valid, rejected: bad } = tournamentsFromRecords(upsert);
+        for (const t of valid) items.set(t.id, serializeTournament(t));
+        rejected.push(...bad);
+      } else {
+        for (const record of upsert) items.set(record.id, record.data);
+      }
+      for (const id of remove) items.delete(id);
+      return { rejected, saved: true };
+    },
+  });
+  let queue: Promise<unknown> = Promise.resolve();
+  const withLock = <T,>(pass: () => Promise<T>): Promise<T> => {
+    const run = queue.then(pass, pass);
+    queue = run.catch(() => undefined);
+    return run;
+  };
+  const localsFor = (scopeKey: string) => {
+    const scope = scopeFor(scopeKey);
+    return {
+      tournaments: collection(scope.tournaments, 'tournaments'),
+      'player-lists': collection(scope.lists, 'player-lists'),
+    };
+  };
+  return {
+    storage,
+    guest: scopeFor('guest'),
+    account: (userId: string) => scopeFor(`user:${userId}`),
+    tab(store: ReturnType<typeof createMemorySyncStore>, userId: string): SyncSessionDeps {
+      const guestScope = scopeFor('guest');
+      return {
+        storage,
+        userId,
+        api: inProcessApi({ getUserId: async () => userId, getStore: () => store }, userId),
+        locals: localsFor(`user:${userId}`),
+        guestLocals: localsFor('guest'),
+        baseline: {
+          tournaments: new Set(guestScope.tournaments.keys()),
+          'player-lists': new Set(guestScope.lists.keys()),
+        },
+        now: () => clock.now,
+        isActive: () => true,
+        withLock,
+      };
+    },
+  };
+}
+
+function withMatchScore(id: string, name: string, p1Score: number, p2Score: number) {
+  const base = tournamentData(id, name);
+  return {
+    ...base,
+    status: 'active',
+    matches: [
+      {
+        id: 'm1',
+        round: 1,
+        position: 1,
+        bracket: 'winners',
+        player1Id: 'p1',
+        player2Id: 'p2',
+        player1Score: p1Score,
+        player2Score: p2Score,
+        winnerId: p1Score > p2Score ? 'p1' : 'p2',
+        isBye: false,
+        nextMatchId: null,
+        nextMatchPosition: null,
+        loserNextMatchId: null,
+        loserNextMatchPosition: null,
+      },
+    ],
+  };
+}
+
+const scoreOf = (data: unknown) => {
+  const m = (data as { matches?: { player1Score?: number; player2Score?: number }[] } | undefined)?.matches?.[0];
+  return m ? [m.player1Score, m.player2Score] : null;
+};
+
+describe('guest edits and pending record ownership', () => {
+  test('a guest score edit on a shared cache leaves the owner cloud score intact after sign-in', async () => {
+    const store = createMemorySyncStore(() => new Date(clock.now));
+    const b = browser();
+    const alice = tab(b, store, 'alice');
+    b.tournaments.set('t1', withMatchScore('t1', 'League Night', 3, 1));
+    recordLocalChange(alice, 'tournaments');
+    expect(await runSyncPass(alice)).toBe('synced');
+    expect(scoreOf((await store.get('tournaments', 'alice', 't1'))?.data)).toEqual([3, 1]);
+
+    // Alice signs out; a guest edits the cached score locally (no signed-in change note for Alice)
+    clock.now += 1000;
+    b.tournaments.set('t1', withMatchScore('t1', 'League Night', 0, 5));
+
+    // Alice signs back in and syncs: her cloud score stays intact and is restored locally
+    clock.now += 1000;
+    expect(await runSyncPass(tab(b, store, 'alice'))).toBe('synced');
+    const serverRow = await store.get('tournaments', 'alice', 't1');
+    expect(scoreOf(serverRow?.data)).toEqual([3, 1]);
+    expect(serverRow?.version).toBe(1);
+    expect(scoreOf(b.tournaments.get('t1'))).toEqual([3, 1]);
+  });
+
+  test('separate guest and account working copies keep guest score edits isolated from the owner cloud score', async () => {
+    const store = createMemorySyncStore(() => new Date(clock.now));
+    const b = scopedBrowser();
+
+    // Guest creates a tournament before anyone signs in
+    b.guest.tournaments.set('t1', withMatchScore('t1', 'League Night', 0, 0));
+
+    // Alice signs in, imports it to her account copy, scores 3-1, and syncs
+    const alice = b.tab(store, 'alice');
+    expect(importOffer(alice)).toEqual({ tournaments: 1, playerLists: 0 });
+    expect(importAll(alice)).toBe(true);
+    expect(await runSyncPass(alice)).toBe('synced');
+    clock.now += 1000;
+    b.account('alice').tournaments.set('t1', withMatchScore('t1', 'League Night', 3, 1));
+    recordLocalChange(alice, 'tournaments');
+    expect(await runSyncPass(alice)).toBe('synced');
+    expect(scoreOf((await store.get('tournaments', 'alice', 't1'))?.data)).toEqual([3, 1]);
+
+    // Alice signs out; a guest edits the guest working copy to 0-5
+    clock.now += 1000;
+    b.guest.tournaments.set('t1', withMatchScore('t1', 'League Night', 0, 5));
+
+    // Alice signs back in: her cloud and account score stay 3-1, while guest keeps 0-5
+    clock.now += 1000;
+    expect(await runSyncPass(b.tab(store, 'alice'))).toBe('synced');
+    expect(scoreOf((await store.get('tournaments', 'alice', 't1'))?.data)).toEqual([3, 1]);
+    expect(scoreOf(b.account('alice').tournaments.get('t1'))).toEqual([3, 1]);
+    expect(scoreOf(b.guest.tournaments.get('t1'))).toEqual([0, 5]);
+  });
+
+  test('switching accounts before a first upload keeps the pending record exclusively with its creator (shared cache)', async () => {
+    const store = createMemorySyncStore(() => new Date(clock.now));
+    const b = browser();
+    const alice = tab(b, store, 'alice');
+
+    // Account A creates a tournament while signed in, before any upload occurs
+    b.tournaments.set('pending-1', tournamentData('pending-1', "Alice's Pending"));
+    recordLocalChange(alice, 'tournaments');
+
+    // Account B signs in and attempts to import local data
+    clock.now += 1000;
+    const bob = tab(b, store, 'bob');
+    expect(importOffer(bob)).toBeNull();
+    importAll(bob);
+    expect(await runSyncPass(bob)).toBe('synced');
+    expect(await store.get('tournaments', 'bob', 'pending-1')).toBeNull();
+
+    // Account A signs back in and completes the upload exclusively to A
+    clock.now += 1000;
+    expect(await runSyncPass(tab(b, store, 'alice'))).toBe('synced');
+    expect(await store.get('tournaments', 'bob', 'pending-1')).toBeNull();
+    expect(nameOf((await store.get('tournaments', 'alice', 'pending-1'))?.data)).toBe("Alice's Pending");
+  });
+
+  test('switching accounts before a first upload keeps the pending record exclusively with its creator (scoped copies)', async () => {
+    const store = createMemorySyncStore(() => new Date(clock.now));
+    const b = scopedBrowser();
+
+    // Existing guest record in browser
+    b.guest.tournaments.set('guest-1', tournamentData('guest-1', 'Guest Bracket'));
+
+    // Account A signs in offline and creates a tournament in A's working copy before first upload
+    const alice = b.tab(store, 'alice');
+    b.account('alice').tournaments.set('pending-a', tournamentData('pending-a', "Alice's Pending"));
+    recordLocalChange(alice, 'tournaments');
+
+    // Account B signs in and imports local guest data
+    clock.now += 1000;
+    const bob = b.tab(store, 'bob');
+    expect(importOffer(bob)).toEqual({ tournaments: 1, playerLists: 0 });
+    expect(importAll(bob)).toBe(true);
+    expect(await runSyncPass(bob)).toBe('synced');
+    expect(await store.get('tournaments', 'bob', 'guest-1')).not.toBeNull();
+    expect(await store.get('tournaments', 'bob', 'pending-a')).toBeNull();
+
+    // Account A signs back in and uploads pending-a exclusively to A
+    clock.now += 1000;
+    expect(await runSyncPass(b.tab(store, 'alice'))).toBe('synced');
+    expect(await store.get('tournaments', 'bob', 'pending-a')).toBeNull();
+    expect(nameOf((await store.get('tournaments', 'alice', 'pending-a'))?.data)).toBe("Alice's Pending");
+  });
+});

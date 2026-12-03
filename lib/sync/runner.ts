@@ -72,6 +72,8 @@ export interface SyncCollectionInput {
   readNotes?(): CollectionSyncState;
   /** Content other accounts on this browser hold (records whose ids collide with theirs) */
   foreign?: ForeignContent;
+  /** Only treat recorded signed-in edits as local changes to tracked records */
+  requireNotedChanges?: boolean;
   now(): number;
   shouldUpload(id: string): boolean;
   /** False once the user signed out or switched accounts: stop before the next request or write */
@@ -80,9 +82,11 @@ export interface SyncCollectionInput {
 
 /** One sync pass for a collection: list, plan, then push / pull / delete record by record. */
 export async function syncCollection(input: SyncCollectionInput): Promise<{ state: CollectionSyncState; outcome: SyncOutcome }> {
-  const { collection, api, local, now, foreign } = input;
+  const { collection, api, local, now, foreign, requireNotedChanges } = input;
   const active = () => input.isActive?.() ?? true;
-  let state = noteLocalChanges(input.state, local.read(), now(), foreign);
+  let state = noteLocalChanges(input.state, local.read(), now(), foreign, {
+    preserveExistingOnly: requireNotedChanges,
+  });
 
   /**
    * Take the change notes as they are now: an edit made while a request was in flight
@@ -92,7 +96,9 @@ export async function syncCollection(input: SyncCollectionInput): Promise<{ stat
   const refreshNotes = (items: LocalItem[]) => {
     const noted = input.readNotes?.();
     if (noted) state = mergeConcurrentNotes(state, input.state, noted);
-    state = noteLocalChanges(state, items, now(), foreign);
+    state = noteLocalChanges(state, items, now(), foreign, {
+      preserveExistingOnly: requireNotedChanges,
+    });
   };
 
   if (!active()) return { state, outcome: 'cancelled' };
@@ -102,7 +108,14 @@ export async function syncCollection(input: SyncCollectionInput): Promise<{ stat
 
   const planned = local.read();
   refreshNotes(planned);
-  const actions = planSync({ local: planned, state, remote: listed.value, shouldUpload: input.shouldUpload, foreign });
+  const actions = planSync({
+    local: planned,
+    state,
+    remote: listed.value,
+    shouldUpload: input.shouldUpload,
+    foreign,
+    requireNotedChanges,
+  });
   /** Each local copy as planned. A download replaces only that copy, never an edit made since. */
   const plannedHashes = new Map(planned.map((item) => [item.id, hashRecord(item.data)]));
 

@@ -7,14 +7,14 @@ import {
 } from '@/lib/sync/engine';
 import {
   contentHeldByOtherUsers,
-  idsSyncedByOtherUsers,
+  idsOwnedByOtherUsers,
   loadSyncMeta,
   saveSyncMeta,
   type MetaStorage,
   type SyncMeta,
 } from '@/lib/sync/meta';
 import { syncCollection, type LocalCollection, type SyncApi, type SyncOutcome } from '@/lib/sync/runner';
-import { SYNC_COLLECTIONS, type SyncCollection } from '@/lib/sync/types';
+import { SYNC_COLLECTIONS, type SyncCollection, type SyncRecord } from '@/lib/sync/types';
 
 /**
  * One signed-in user's sync in one browser tab (BM-8). The per-user bookkeeping in
@@ -29,6 +29,12 @@ export interface SyncSessionDeps {
   userId: string;
   api: SyncApi;
   locals: Record<SyncCollection, LocalCollection>;
+  /**
+   * Separate guest working copies in localStorage. When provided, import candidates are
+   * read from guest storage and copied into this account's `locals` upon explicit import,
+   * keeping guest edits isolated from the account's working copy.
+   */
+  guestLocals?: Record<SyncCollection, Pick<LocalCollection, 'read'>>;
   /** Ids already in this browser when this tab's session started (import prompt candidates) */
   baseline: Record<SyncCollection, ReadonlySet<string>>;
   now(): number;
@@ -63,10 +69,11 @@ function update(deps: SyncSessionDeps, change: (meta: SyncMeta) => SyncMeta): Sy
 
 /** Records already in this browser at sign-in that the import prompt would offer. */
 export function importCandidateIds(deps: SyncSessionDeps, collection: SyncCollection, meta = load(deps)): string[] {
+  const source = deps.guestLocals ? deps.guestLocals[collection] : deps.locals[collection];
   return importCandidates(
-    deps.locals[collection].read(),
+    source.read(),
     meta.collections[collection],
-    idsSyncedByOtherUsers(deps.storage, deps.userId, collection)
+    idsOwnedByOtherUsers(deps.storage, deps.userId, collection)
   ).filter((id) => deps.baseline[collection].has(id));
 }
 
@@ -94,8 +101,49 @@ export function keepLocal(deps: SyncSessionDeps): void {
   });
 }
 
-export function importAll(deps: SyncSessionDeps): void {
-  update(deps, (meta) => ({ ...meta, importChoice: 'imported' }));
+function toImportRecord(id: string, data: unknown): SyncRecord {
+  const name =
+    data && typeof data === 'object' && 'name' in data && typeof (data as { name?: unknown }).name === 'string'
+      ? (data as { name: string }).name
+      : id;
+  return { id, name, data, version: 0, updatedAt: '', createdAt: '' };
+}
+
+export function importAll(deps: SyncSessionDeps): boolean {
+  const initial = load(deps);
+  const importedByCollection: Partial<Record<SyncCollection, string[]>> = {};
+
+  if (deps.guestLocals) {
+    for (const collection of SYNC_COLLECTIONS) {
+      const candidateIds = importCandidateIds(deps, collection, initial);
+      if (candidateIds.length === 0) continue;
+      const candidateSet = new Set(candidateIds);
+      const existingIds = new Set(deps.locals[collection].read().map((item) => item.id));
+      const toCopy = deps.guestLocals[collection]
+        .read()
+        .filter((item) => candidateSet.has(item.id) && !existingIds.has(item.id))
+        .map((item) => toImportRecord(item.id, item.data));
+      if (toCopy.length > 0) {
+        const applied = deps.locals[collection].apply({ upsert: toCopy, remove: [] });
+        if (!applied.saved) return false;
+      }
+      importedByCollection[collection] = candidateIds;
+    }
+  }
+
+  update(deps, (meta) => {
+    let next: SyncMeta = { ...meta, importChoice: 'imported' };
+    for (const collection of SYNC_COLLECTIONS) {
+      const ids = importedByCollection[collection];
+      if (!ids || ids.length === 0) continue;
+      let state = notePendingCreates(next.collections[collection], ids);
+      const imported = [...new Set([...(state.imported ?? []), ...ids])];
+      state = { ...state, imported };
+      next = { ...next, collections: { ...next.collections, [collection]: state } };
+    }
+    return next;
+  });
+  return true;
 }
 
 /** At session start: a remembered "Keep on this device" also covers records from later guest sessions. */
@@ -108,6 +156,7 @@ export function recordLocalChange(deps: SyncSessionDeps, collection: SyncCollect
   update(deps, (meta) => {
     const now = deps.now();
     const items = deps.locals[collection].read();
+    const ownedByOthers = idsOwnedByOtherUsers(deps.storage, deps.userId, collection);
     // Deletes first, while a deleted pending record is still listed as pending: its first
     // upload may be in flight, and without the note the pass that tracks it would leave it
     // to be downloaded again (noteLocalChanges drops pending ids that are gone)
@@ -116,7 +165,13 @@ export function recordLocalChange(deps: SyncSessionDeps, collection: SyncCollect
     state = noteLocalChanges(state, items, now, contentHeldByOtherUsers(deps.storage, deps.userId, collection));
     const created = items
       .map((item) => item.id)
-      .filter((id) => !deps.baseline[collection].has(id) && !state.tracked[id] && !state.localOnly.includes(id));
+      .filter(
+        (id) =>
+          (deps.guestLocals ? true : !deps.baseline[collection].has(id)) &&
+          !state.tracked[id] &&
+          !state.localOnly.includes(id) &&
+          !ownedByOthers.has(id)
+      );
     state = notePendingCreates(state, created);
     return { ...meta, collections: { ...meta.collections, [collection]: state } };
   });
@@ -135,7 +190,7 @@ export async function runSyncPass(deps: SyncSessionDeps): Promise<SyncOutcome> {
     let outcome: SyncOutcome = 'synced';
     for (const collection of SYNC_COLLECTIONS) {
       if (!deps.isActive()) return 'cancelled';
-      const exclude = idsSyncedByOtherUsers(deps.storage, deps.userId, collection);
+      const exclude = idsOwnedByOtherUsers(deps.storage, deps.userId, collection);
       const before = load(deps).collections[collection];
       const result = await syncCollection({
         collection,
@@ -144,16 +199,15 @@ export async function runSyncPass(deps: SyncSessionDeps): Promise<SyncOutcome> {
         state: before,
         readNotes: () => load(deps).collections[collection],
         foreign: contentHeldByOtherUsers(deps.storage, deps.userId, collection),
+        requireNotedChanges: true,
         now: deps.now,
         isActive: deps.isActive,
         shouldUpload: (id) => {
           const meta = load(deps);
-          return (
-            !exclude.has(id) &&
-            (meta.importChoice === 'imported' ||
-              !deps.baseline[collection].has(id) ||
-              meta.collections[collection].pending.includes(id))
-          );
+          if (exclude.has(id) || meta.collections[collection].localOnly.includes(id)) return false;
+          if (meta.collections[collection].pending.includes(id)) return true;
+          if (deps.guestLocals) return true;
+          return meta.importChoice === 'imported' || !deps.baseline[collection].has(id);
         },
       });
       update(deps, (meta) => ({

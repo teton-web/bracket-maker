@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 
 function parseStored<T>(item: string | null, initialValue: T): T {
   if (item === null) {
@@ -14,6 +14,18 @@ function parseStored<T>(item: string | null, initialValue: T): T {
   }
 }
 
+function readStored<T>(key: string, initialValue: T): T {
+  if (typeof window === 'undefined') {
+    return initialValue;
+  }
+  try {
+    return parseStored(window.localStorage.getItem(key), initialValue);
+  } catch (error) {
+    console.error(error);
+    return initialValue;
+  }
+}
+
 /**
  * `onlyIfSaved`: change the value only if it can be saved (otherwise the value changes in
  * this tab even when the write fails). The setter returns whether the write succeeded.
@@ -21,53 +33,70 @@ function parseStored<T>(item: string | null, initialValue: T): T {
 export type SetStoredValue<T> = (value: T | ((val: T) => T), options?: { onlyIfSaved?: boolean }) => boolean;
 
 export function useLocalStorage<T>(key: string, initialValue: T): [T, SetStoredValue<T>] {
-  const [storedValue, setStoredValue] = useState<T>(() => {
-    if (typeof window === 'undefined') {
-      return initialValue;
-    }
-    try {
-      return parseStored(window.localStorage.getItem(key), initialValue);
-    } catch (error) {
-      console.error(error);
-      return initialValue;
-    }
-  });
+  const [entry, setEntry] = useState<{ key: string; value: T }>(() => ({
+    key,
+    value: readStored(key, initialValue),
+  }));
+
+  // When the key changes (e.g. switching between guest and account working copies),
+  // read the new key synchronously before paint.
+  if (entry.key !== key) {
+    setEntry({ key, value: readStored(key, initialValue) });
+  }
+
+  const storedValue = entry.key === key ? entry.value : readStored(key, initialValue);
 
   // Follow writes from other tabs, so this tab never writes a stale copy back over them
   // (with cloud sync on, another tab may have just downloaded records)
   const initialValueRef = useRef(initialValue);
+  const entryRef = useRef(entry);
   useEffect(() => {
     initialValueRef.current = initialValue;
+    entryRef.current = entry;
   });
+
   useEffect(() => {
     const onStorage = (event: StorageEvent) => {
       if (event.storageArea !== window.localStorage) return;
       if (event.key !== null && event.key !== key) return;
-      try {
-        setStoredValue(parseStored(window.localStorage.getItem(key), initialValueRef.current));
-      } catch (error) {
-        console.error(error);
-      }
+      const next = { key, value: readStored(key, initialValueRef.current) };
+      entryRef.current = next;
+      setEntry(next);
     };
     window.addEventListener('storage', onStorage);
     return () => window.removeEventListener('storage', onStorage);
   }, [key]);
 
-  const setValue: SetStoredValue<T> = (value, options = {}) => {
-    try {
-      const valueToStore =
-        value instanceof Function ? value(storedValue) : value;
-      if (!options.onlyIfSaved) setStoredValue(valueToStore);
-      if (typeof window !== 'undefined') {
-        window.localStorage.setItem(key, JSON.stringify(valueToStore));
+  const setValue: SetStoredValue<T> = useCallback(
+    (value, options = {}) => {
+      try {
+        const currentValue =
+          entryRef.current.key === key
+            ? entryRef.current.value
+            : readStored(key, initialValueRef.current);
+        const valueToStore =
+          value instanceof Function ? value(currentValue) : value;
+        if (!options.onlyIfSaved) {
+          const next = { key, value: valueToStore };
+          entryRef.current = next;
+          setEntry(next);
+        }
+        if (typeof window !== 'undefined') {
+          window.localStorage.setItem(key, JSON.stringify(valueToStore));
+        }
+        if (options.onlyIfSaved) {
+          const next = { key, value: valueToStore };
+          entryRef.current = next;
+          setEntry(next);
+        }
+        return true;
+      } catch (error) {
+        console.error(error);
+        return false;
       }
-      if (options.onlyIfSaved) setStoredValue(valueToStore);
-      return true;
-    } catch (error) {
-      console.error(error);
-      return false;
-    }
-  };
+    },
+    [key]
+  );
 
   return [storedValue, setValue];
 }
