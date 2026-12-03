@@ -5,7 +5,21 @@ import { createMemoryShareStore } from '@/lib/share/memory-store';
 import { renderShareImage } from '@/lib/share/og-image';
 import { loadSharedTournament } from '@/lib/share/server';
 import { SHARE_SLUG_BYTES, SHARE_SLUG_PATTERN, createShareSlug, isShareSlug, sharePath } from '@/lib/share/slug';
-import { analyticsRouteFor, filterAnalyticsEvent, isSharePath } from '@/lib/share/privacy';
+import { analyticsRouteFor, filterAnalyticsEvent, isSharePath, shouldLoadAnalytics } from '@/lib/share/privacy';
+import {
+  DEFAULT_NAVIGATION_RECOVERY_MS,
+  createLeetLyticsShareGuard,
+  resolveSameOriginShareUrl,
+  type ShareGuardClickEvent,
+  type ShareGuardDocument,
+  type ShareGuardNavigateEvent,
+  type ShareGuardNavigation,
+  type ShareGuardPageHideEvent,
+  type ShareGuardPageShowEvent,
+  type ShareGuardPopStateEvent,
+  type ShareGuardRemovableNode,
+  type ShareGuardWindow,
+} from '@/lib/share/leetlytics-guard';
 import { summarizeTournament } from '@/lib/share/summary';
 import { getTournamentWinner } from '@/lib/champion';
 import { createMemorySyncStore } from '@/lib/sync/memory-store';
@@ -304,10 +318,38 @@ describe('share routes', () => {
     expect(analyticsRouteFor('/', {})).toEqual({ route: '/', path: '/' });
   });
 
+  test('shouldLoadAnalytics allows app routes and fails closed on share and not-found paths', () => {
+    const slug = 'SynthSlug01234567890AB';
+    expect(shouldLoadAnalytics('/')).toBe(true);
+    expect(shouldLoadAnalytics('/tournament/abc')).toBe(true);
+    expect(shouldLoadAnalytics('/players')).toBe(true);
+    expect(shouldLoadAnalytics('/team')).toBe(true);
+
+    expect(shouldLoadAnalytics('/t')).toBe(false);
+    expect(shouldLoadAnalytics('/t/missing')).toBe(false);
+    expect(shouldLoadAnalytics(`/t/${slug}`)).toBe(false);
+    expect(shouldLoadAnalytics(`/t/${slug}/opengraph-image`)).toBe(false);
+    expect(shouldLoadAnalytics(`/%74/${slug}`)).toBe(false);
+    expect(shouldLoadAnalytics('/_not-found')).toBe(false);
+    expect(shouldLoadAnalytics('')).toBe(false);
+    expect(shouldLoadAnalytics(null)).toBe(false);
+    expect(shouldLoadAnalytics(undefined)).toBe(false);
+  });
+
   test('root layout, share layout, sync provider, and account menu omit share-route analytics and session checks', () => {
     const rootLayout = readFileSync('app/layout.tsx', 'utf8');
     expect(rootLayout).toContain('<AppAnalytics />');
     expect(rootLayout).not.toContain('@vercel/analytics/react');
+    expect(rootLayout).not.toContain('leetlytics.com');
+    expect(rootLayout).not.toContain('wk_admin_');
+
+    const appAnalytics = readFileSync('components/layout/AppAnalytics.tsx', 'utf8');
+    expect(appAnalytics).toContain("from 'next/script'");
+    expect(appAnalytics).toContain('shouldLoadAnalytics');
+    expect(appAnalytics).toContain('createLeetLyticsShareGuard');
+    expect(appAnalytics).toContain('https://leetlytics.com/js/leetlytics.js');
+    expect(appAnalytics).toContain('wk_admin_N150Fa3u0Lvpd_d-5OI-U-yjUNQ4UbZ_');
+    expect(appAnalytics).toContain('data-workspace-key');
 
     const shareLayout = readFileSync('app/t/layout.tsx', 'utf8');
     expect(shareLayout).toContain("referrer: 'no-referrer'");
@@ -317,5 +359,813 @@ describe('share routes', () => {
 
     const accountMenu = readFileSync('components/auth/AccountMenu.tsx', 'utf8');
     expect(accountMenu).toContain('isSharePath');
+  });
+});
+
+function createGuardHarness(
+  initialHref = 'https://www.bracket-magic.com/',
+  options: {
+    withNavigation?: boolean;
+    onAssign?: (url: string) => void;
+    onReplace?: (url: string) => void;
+  } = {}
+) {
+  let currentUrl = new URL(initialHref);
+  const assignCalls: string[] = [];
+  const replaceCalls: string[] = [];
+  const nativeReplaceCalls: Array<string | URL | null | undefined> = [];
+  const underlyingPushCalls: Array<string | URL | null | undefined> = [];
+  const underlyingReplaceCalls: Array<string | URL | null | undefined> = [];
+  const popstateListeners: Array<{ fn: (event: ShareGuardPopStateEvent) => void; capture: boolean }> = [];
+  const pageshowListeners: Array<{ fn: (event: ShareGuardPageShowEvent) => void; capture: boolean }> = [];
+  const pagehideListeners: Array<{ fn: (event: ShareGuardPageHideEvent) => void; capture: boolean }> = [];
+  const clickListeners: Array<{ fn: (event: ShareGuardClickEvent) => void; capture: boolean }> = [];
+  const navigateListeners: Array<(event: ShareGuardNavigateEvent) => void> = [];
+  const navigateErrorListeners: Array<() => void> = [];
+  let nextTimerId = 1;
+  const pendingTimers = new Map<number, { fn: () => void; ms: number }>();
+
+  const setTimeoutMock = (callback: () => void, ms: number): number => {
+    const id = nextTimerId++;
+    pendingTimers.set(id, { fn: callback, ms });
+    return id;
+  };
+
+  const clearTimeoutMock = (handle: unknown): void => {
+    pendingTimers.delete(handle as number);
+  };
+
+  const flushTimers = (): number => {
+    const queued = Array.from(pendingTimers.entries());
+    pendingTimers.clear();
+    for (const [, entry] of queued) {
+      entry.fn();
+    }
+    return queued.length;
+  };
+
+  const nodes = new Set<ShareGuardRemovableNode>();
+  const addDomNode = () => {
+    const node: ShareGuardRemovableNode = {
+      remove() {
+        nodes.delete(node);
+      },
+    };
+    nodes.add(node);
+    return node;
+  };
+
+  const nativeReplaceState = (_data: unknown, _unused: string, url?: string | URL | null) => {
+    nativeReplaceCalls.push(url);
+    if (url != null && url !== '') {
+      currentUrl = new URL(String(url), currentUrl.href);
+    }
+  };
+
+  function addWindowListener(
+    type: 'popstate',
+    listener: (event: ShareGuardPopStateEvent) => void,
+    options?: boolean | AddEventListenerOptions
+  ): void;
+  function addWindowListener(
+    type: 'pageshow',
+    listener: (event: ShareGuardPageShowEvent) => void,
+    options?: boolean | AddEventListenerOptions
+  ): void;
+  function addWindowListener(
+    type: 'pagehide',
+    listener: (event: ShareGuardPageHideEvent) => void,
+    options?: boolean | AddEventListenerOptions
+  ): void;
+  function addWindowListener(
+    type: 'popstate' | 'pageshow' | 'pagehide',
+    listener:
+      | ((event: ShareGuardPopStateEvent) => void)
+      | ((event: ShareGuardPageShowEvent) => void)
+      | ((event: ShareGuardPageHideEvent) => void),
+    options?: boolean | AddEventListenerOptions
+  ): void {
+    const capture = typeof options === 'boolean' ? options : Boolean(options?.capture);
+    if (type === 'popstate') {
+      popstateListeners.push({ fn: listener as (event: ShareGuardPopStateEvent) => void, capture });
+    } else if (type === 'pageshow') {
+      pageshowListeners.push({ fn: listener as (event: ShareGuardPageShowEvent) => void, capture });
+    } else {
+      pagehideListeners.push({ fn: listener as (event: ShareGuardPageHideEvent) => void, capture });
+    }
+  }
+
+  function removeWindowListener(
+    type: 'popstate',
+    listener: (event: ShareGuardPopStateEvent) => void,
+    options?: boolean | EventListenerOptions
+  ): void;
+  function removeWindowListener(
+    type: 'pageshow',
+    listener: (event: ShareGuardPageShowEvent) => void,
+    options?: boolean | EventListenerOptions
+  ): void;
+  function removeWindowListener(
+    type: 'pagehide',
+    listener: (event: ShareGuardPageHideEvent) => void,
+    options?: boolean | EventListenerOptions
+  ): void;
+  function removeWindowListener(
+    type: 'popstate' | 'pageshow' | 'pagehide',
+    listener:
+      | ((event: ShareGuardPopStateEvent) => void)
+      | ((event: ShareGuardPageShowEvent) => void)
+      | ((event: ShareGuardPageHideEvent) => void),
+    options?: boolean | EventListenerOptions
+  ): void {
+    const capture = typeof options === 'boolean' ? options : Boolean(options?.capture);
+    if (type === 'popstate') {
+      const index = popstateListeners.findIndex((entry) => entry.fn === listener && entry.capture === capture);
+      if (index !== -1) popstateListeners.splice(index, 1);
+    } else if (type === 'pageshow') {
+      const index = pageshowListeners.findIndex((entry) => entry.fn === listener && entry.capture === capture);
+      if (index !== -1) pageshowListeners.splice(index, 1);
+    } else {
+      const index = pagehideListeners.findIndex((entry) => entry.fn === listener && entry.capture === capture);
+      if (index !== -1) pagehideListeners.splice(index, 1);
+    }
+  }
+
+  function addNavigationListener(
+    type: 'navigate',
+    listener: (event: ShareGuardNavigateEvent) => void
+  ): void;
+  function addNavigationListener(type: 'navigateerror', listener: () => void): void;
+  function addNavigationListener(
+    type: 'navigate' | 'navigateerror',
+    listener: ((event: ShareGuardNavigateEvent) => void) | (() => void)
+  ): void {
+    if (type === 'navigate') {
+      navigateListeners.push(listener as (event: ShareGuardNavigateEvent) => void);
+    } else {
+      navigateErrorListeners.push(listener as () => void);
+    }
+  }
+
+  function removeNavigationListener(
+    type: 'navigate',
+    listener: (event: ShareGuardNavigateEvent) => void
+  ): void;
+  function removeNavigationListener(type: 'navigateerror', listener: () => void): void;
+  function removeNavigationListener(
+    type: 'navigate' | 'navigateerror',
+    listener: ((event: ShareGuardNavigateEvent) => void) | (() => void)
+  ): void {
+    if (type === 'navigate') {
+      const index = navigateListeners.indexOf(listener as (event: ShareGuardNavigateEvent) => void);
+      if (index !== -1) navigateListeners.splice(index, 1);
+    } else {
+      const index = navigateErrorListeners.indexOf(listener as () => void);
+      if (index !== -1) navigateErrorListeners.splice(index, 1);
+    }
+  }
+
+  const navigation: ShareGuardNavigation | undefined = options.withNavigation
+    ? {
+        addEventListener: addNavigationListener,
+        removeEventListener: removeNavigationListener,
+      }
+    : undefined;
+
+  const win: ShareGuardWindow = {
+    location: {
+      get href() {
+        return currentUrl.href;
+      },
+      get origin() {
+        return currentUrl.origin;
+      },
+      get pathname() {
+        return currentUrl.pathname;
+      },
+      assign(url: string) {
+        assignCalls.push(url);
+        options.onAssign?.(url);
+      },
+      replace(url: string) {
+        replaceCalls.push(url);
+        options.onReplace?.(url);
+      },
+    },
+    history: {
+      pushState(_data: unknown, _unused: string, url?: string | URL | null) {
+        underlyingPushCalls.push(url);
+        if (url != null && url !== '') {
+          currentUrl = new URL(String(url), currentUrl.href);
+        }
+      },
+      replaceState(_data: unknown, _unused: string, url?: string | URL | null) {
+        underlyingReplaceCalls.push(url);
+        if (url != null && url !== '') {
+          currentUrl = new URL(String(url), currentUrl.href);
+        }
+      },
+    },
+    ...(navigation ? { navigation } : {}),
+    addEventListener: addWindowListener,
+    removeEventListener: removeWindowListener,
+  };
+
+  const doc: ShareGuardDocument = {
+    querySelectorAll() {
+      return Array.from(nodes);
+    },
+    addEventListener(_type, listener, options) {
+      const capture = typeof options === 'boolean' ? options : Boolean(options?.capture);
+      clickListeners.push({ fn: listener, capture });
+    },
+    removeEventListener(_type, listener, options) {
+      const capture = typeof options === 'boolean' ? options : Boolean(options?.capture);
+      const index = clickListeners.findIndex((entry) => entry.fn === listener && entry.capture === capture);
+      if (index !== -1) clickListeners.splice(index, 1);
+    },
+  };
+
+  const dispatchPopState = () => {
+    let stopped = false;
+    const event: ShareGuardPopStateEvent = {
+      stopImmediatePropagation() {
+        stopped = true;
+      },
+    };
+    const ordered = [
+      ...popstateListeners.filter((entry) => entry.capture),
+      ...popstateListeners.filter((entry) => !entry.capture),
+    ];
+    for (const entry of ordered) {
+      entry.fn(event);
+      if (stopped) break;
+    }
+    return { stopped };
+  };
+
+  const dispatchPageShow = (persisted: boolean) => {
+    const event: ShareGuardPageShowEvent = { persisted };
+    const ordered = [
+      ...pageshowListeners.filter((entry) => entry.capture),
+      ...pageshowListeners.filter((entry) => !entry.capture),
+    ];
+    for (const entry of ordered) {
+      entry.fn(event);
+    }
+  };
+
+  const dispatchPageHide = (persisted: boolean) => {
+    const event: ShareGuardPageHideEvent = { persisted };
+    const ordered = [
+      ...pagehideListeners.filter((entry) => entry.capture),
+      ...pagehideListeners.filter((entry) => !entry.capture),
+    ];
+    for (const entry of ordered) {
+      entry.fn(event);
+    }
+  };
+
+  const dispatchNavigate = (event: ShareGuardNavigateEvent) => {
+    for (const listener of [...navigateListeners]) {
+      listener(event);
+    }
+  };
+
+  const dispatchNavigateError = () => {
+    for (const listener of [...navigateErrorListeners]) {
+      listener();
+    }
+  };
+
+  const dispatchClick = (href: string, overrides: Partial<ShareGuardClickEvent & { targetAttr: string; download: boolean }> = {}) => {
+    let prevented = false;
+    let stopped = false;
+    const anchor = {
+      href,
+      target: overrides.targetAttr ?? '',
+      hasAttribute: (name: string) => name === 'download' && Boolean(overrides.download),
+    };
+    const event: ShareGuardClickEvent = {
+      defaultPrevented: overrides.defaultPrevented ?? false,
+      button: overrides.button ?? 0,
+      metaKey: overrides.metaKey ?? false,
+      ctrlKey: overrides.ctrlKey ?? false,
+      shiftKey: overrides.shiftKey ?? false,
+      altKey: overrides.altKey ?? false,
+      target: { closest: (sel: string) => (sel === 'a[href]' ? anchor : null) },
+      preventDefault() {
+        prevented = true;
+      },
+      stopImmediatePropagation() {
+        stopped = true;
+      },
+    };
+    for (const entry of [...clickListeners]) {
+      entry.fn(event);
+      if (stopped) break;
+    }
+    return { prevented, stopped };
+  };
+
+  const setHref = (href: string) => {
+    currentUrl = new URL(href, currentUrl.href);
+  };
+
+  return {
+    win,
+    doc,
+    nodes,
+    addDomNode,
+    nativeReplaceState,
+    assignCalls,
+    replaceCalls,
+    nativeReplaceCalls,
+    underlyingPushCalls,
+    underlyingReplaceCalls,
+    dispatchPopState,
+    dispatchPageShow,
+    dispatchPageHide,
+    dispatchNavigate,
+    dispatchNavigateError,
+    dispatchClick,
+    setHref,
+    setTimeout: setTimeoutMock,
+    clearTimeout: clearTimeoutMock,
+    pendingTimers,
+    flushTimers,
+    popstateListeners,
+    pageshowListeners,
+    pagehideListeners,
+    navigateListeners,
+    navigateErrorListeners,
+    clickListeners,
+  };
+}
+
+describe('LeetLytics share-route navigation guard', () => {
+  const scriptSrc = 'https://leetlytics.com/js/leetlytics.js';
+
+  test('resolveSameOriginShareUrl matches same-origin share paths and ignores everything else', () => {
+    const loc = { href: 'https://www.bracket-magic.com/', origin: 'https://www.bracket-magic.com' };
+    expect(resolveSameOriginShareUrl('/t', loc)).toBe('https://www.bracket-magic.com/t');
+    expect(resolveSameOriginShareUrl('/t/SynthSlug01234567890AB?x=1#top', loc)).toBe(
+      'https://www.bracket-magic.com/t/SynthSlug01234567890AB?x=1#top'
+    );
+    expect(resolveSameOriginShareUrl('/%74/abc', loc)).toBe('https://www.bracket-magic.com/%74/abc');
+    expect(resolveSameOriginShareUrl('/T/abc', loc)).toBe('https://www.bracket-magic.com/T/abc');
+    expect(resolveSameOriginShareUrl('t/abc', loc)).toBe('https://www.bracket-magic.com/t/abc');
+    expect(resolveSameOriginShareUrl(new URL('https://www.bracket-magic.com/t/abc'), loc)).toBe(
+      'https://www.bracket-magic.com/t/abc'
+    );
+
+    expect(resolveSameOriginShareUrl('/players', loc)).toBeNull();
+    expect(resolveSameOriginShareUrl('/team', loc)).toBeNull();
+    expect(resolveSameOriginShareUrl('https://evil.example/t/abc', loc)).toBeNull();
+    expect(resolveSameOriginShareUrl('', loc)).toBeNull();
+    expect(resolveSameOriginShareUrl(null, loc)).toBeNull();
+    expect(resolveSameOriginShareUrl(undefined, loc)).toBeNull();
+  });
+
+  test('does not reload on direct share visits where LeetLytics was never injected', () => {
+    const h = createGuardHarness('https://www.bracket-magic.com/t/SynthSlug01234567890AB');
+    const guard = createLeetLyticsShareGuard({
+      win: h.win,
+      doc: h.doc,
+      scriptId: 'leetlytics',
+      scriptSrc,
+      nativeReplaceState: h.nativeReplaceState,
+    });
+    guard.ensureHistoryGuard();
+
+    expect(guard.isActive()).toBe(false);
+    expect(guard.enforceForPathname('/t/SynthSlug01234567890AB')).toBe(false);
+    h.win.history.replaceState(null, '', '/t/SynthSlug01234567890AB');
+    h.dispatchPopState();
+    h.dispatchClick('/t/another');
+
+    expect(h.assignCalls).toEqual([]);
+    expect(h.replaceCalls).toEqual([]);
+    expect(h.underlyingReplaceCalls).toEqual(['/t/SynthSlug01234567890AB']);
+    guard.dispose();
+  });
+
+  test('intercepts pushState before tracker wrappers see a share slug and preserves non-share navigations', () => {
+    const h = createGuardHarness('https://www.bracket-magic.com/');
+    const guard = createLeetLyticsShareGuard({
+      win: h.win,
+      doc: h.doc,
+      scriptId: 'leetlytics',
+      scriptSrc,
+      nativeReplaceState: h.nativeReplaceState,
+    });
+    guard.ensureHistoryGuard();
+    guard.markInjected();
+    h.addDomNode();
+
+    const trackerSeen: string[] = [];
+    const beforeTrackerPush = h.win.history.pushState;
+    h.win.history.pushState = function trackerPush(data, unused, url) {
+      const res = beforeTrackerPush.call(this, data, unused, url);
+      trackerSeen.push(h.win.location.pathname);
+      return res;
+    };
+    // Re-wrap after script onLoad so our guard sits outside the tracker hook.
+    guard.ensureHistoryGuard();
+
+    // Non-share navigation passes through to Next.js and tracker normally.
+    h.win.history.pushState(null, '', '/players');
+    expect(trackerSeen).toEqual(['/players']);
+    expect(h.assignCalls).toEqual([]);
+
+    // Share navigation is stopped before tracker runs, removes nodes, and forces full load.
+    h.win.history.pushState(null, '', '/t/SecretSlug123456789012');
+    expect(trackerSeen).toEqual(['/players']);
+    expect(h.nodes.size).toBe(0);
+    expect(h.win.location.pathname).toBe('/players');
+    expect(h.assignCalls).toEqual(['https://www.bracket-magic.com/t/SecretSlug123456789012']);
+
+    // Follow-up synthetic popstate while unloading is suppressed.
+    const pop = h.dispatchPopState();
+    expect(pop.stopped).toBe(true);
+    guard.dispose();
+  });
+
+  test('intercepts replaceState for bare /t and forces location.replace', () => {
+    const h = createGuardHarness('https://www.bracket-magic.com/');
+    const guard = createLeetLyticsShareGuard({
+      win: h.win,
+      doc: h.doc,
+      scriptId: 'leetlytics',
+      scriptSrc,
+      nativeReplaceState: h.nativeReplaceState,
+    });
+    guard.ensureHistoryGuard();
+    guard.markInjected();
+    h.addDomNode();
+
+    h.win.history.replaceState(null, '', '/t');
+    expect(h.nodes.size).toBe(0);
+    expect(h.replaceCalls).toEqual(['https://www.bracket-magic.com/t']);
+    expect(h.underlyingReplaceCalls).toEqual([]);
+    guard.dispose();
+  });
+
+  test('intercepts popstate before tracker listeners, scrubs share URL before unload, and reloads', () => {
+    const h = createGuardHarness('https://www.bracket-magic.com/');
+    const guard = createLeetLyticsShareGuard({
+      win: h.win,
+      doc: h.doc,
+      scriptId: 'leetlytics',
+      scriptSrc,
+      nativeReplaceState: h.nativeReplaceState,
+    });
+    guard.markInjected();
+    h.addDomNode();
+
+    const trackerPopStates: string[] = [];
+    h.win.addEventListener('popstate', () => {
+      trackerPopStates.push(h.win.location.pathname);
+    });
+
+    h.setHref('https://www.bracket-magic.com/t/BackSlug01234567890123#bracket');
+    const result = h.dispatchPopState();
+
+    expect(result.stopped).toBe(true);
+    expect(trackerPopStates).toEqual([]);
+    expect(h.nodes.size).toBe(0);
+    expect(h.nativeReplaceCalls).toEqual(['/']);
+    expect(h.win.location.pathname).toBe('/');
+    expect(h.replaceCalls).toEqual(['https://www.bracket-magic.com/t/BackSlug01234567890123#bracket']);
+    guard.dispose();
+  });
+
+  test('intercepts plain share-link clicks and leaves modified, new-tab, and non-share clicks alone', () => {
+    const h = createGuardHarness('https://www.bracket-magic.com/');
+    const guard = createLeetLyticsShareGuard({
+      win: h.win,
+      doc: h.doc,
+      scriptId: 'leetlytics',
+      scriptSrc,
+      nativeReplaceState: h.nativeReplaceState,
+    });
+    guard.markInjected();
+    h.addDomNode();
+
+    expect(h.dispatchClick('/players')).toEqual({ prevented: false, stopped: false });
+    expect(h.dispatchClick('/t/slug1', { metaKey: true })).toEqual({ prevented: false, stopped: false });
+    expect(h.dispatchClick('/t/slug1', { targetAttr: '_blank' })).toEqual({ prevented: false, stopped: false });
+    expect(h.dispatchClick('/t/slug1', { download: true })).toEqual({ prevented: false, stopped: false });
+    expect(h.assignCalls).toEqual([]);
+
+    expect(h.dispatchClick('/t/slug1')).toEqual({ prevented: true, stopped: true });
+    expect(h.nodes.size).toBe(0);
+    expect(h.assignCalls).toEqual(['https://www.bracket-magic.com/t/slug1']);
+    guard.dispose();
+  });
+
+  test('enforceForPathname reloads once when share pathname is reached with active LeetLytics', () => {
+    const h = createGuardHarness('https://www.bracket-magic.com/t/FallbackSlug0123456789');
+    const guard = createLeetLyticsShareGuard({
+      win: h.win,
+      doc: h.doc,
+      scriptId: 'leetlytics',
+      scriptSrc,
+      nativeReplaceState: h.nativeReplaceState,
+    });
+    h.addDomNode();
+
+    expect(guard.enforceForPathname('/t/FallbackSlug0123456789')).toBe(true);
+    expect(guard.enforceForPathname('/t/FallbackSlug0123456789')).toBe(false);
+    expect(guard.isActive()).toBe(true);
+    expect(h.nodes.size).toBe(0);
+    expect(h.nativeReplaceCalls).toEqual(['/']);
+    expect(h.replaceCalls).toEqual(['https://www.bracket-magic.com/t/FallbackSlug0123456789']);
+    guard.dispose();
+    expect(h.popstateListeners).toHaveLength(0);
+    expect(h.pageshowListeners).toHaveLength(0);
+    expect(h.clickListeners).toHaveLength(0);
+  });
+
+  test('enforceForPathname catches a share window.location even while usePathname still reports /', () => {
+    const h = createGuardHarness('https://www.bracket-magic.com/t/PreHydrationSlug012345');
+    const guard = createLeetLyticsShareGuard({
+      win: h.win,
+      doc: h.doc,
+      scriptId: 'leetlytics',
+      scriptSrc,
+      nativeReplaceState: h.nativeReplaceState,
+    });
+    h.addDomNode();
+
+    expect(guard.enforceForPathname('/')).toBe(true);
+    expect(h.nodes.size).toBe(0);
+    expect(h.nativeReplaceCalls).toEqual(['/']);
+    expect(h.replaceCalls).toEqual(['https://www.bracket-magic.com/t/PreHydrationSlug012345']);
+    guard.dispose();
+  });
+
+  test('resets the navigation latch on persisted pageshow after bfcache restore', () => {
+    const h = createGuardHarness('https://www.bracket-magic.com/');
+    const guard = createLeetLyticsShareGuard({
+      win: h.win,
+      doc: h.doc,
+      scriptId: 'leetlytics',
+      scriptSrc,
+      nativeReplaceState: h.nativeReplaceState,
+    });
+    guard.ensureHistoryGuard();
+    guard.markInjected();
+    h.addDomNode();
+
+    // Navigating to a share route latches navigatingToShare while unloading.
+    h.win.history.pushState(null, '', '/t/SecretSlug123456789012');
+    expect(h.assignCalls).toEqual(['https://www.bracket-magic.com/t/SecretSlug123456789012']);
+    expect(h.underlyingPushCalls).toEqual([]);
+
+    // A non-persisted pageshow does not release the latch.
+    h.dispatchPageShow(false);
+    h.win.history.pushState(null, '', '/players');
+    h.win.history.replaceState(null, '', '/players?ignored=1');
+    expect(h.underlyingPushCalls).toEqual([]);
+    expect(h.underlyingReplaceCalls).toEqual([]);
+    expect(h.dispatchPopState().stopped).toBe(true);
+
+    // Restoring the document from bfcache fires persisted pageshow:
+    // clears the latch without forcing another share navigation.
+    h.dispatchPageShow(true);
+    expect(h.assignCalls).toEqual(['https://www.bracket-magic.com/t/SecretSlug123456789012']);
+    expect(h.replaceCalls).toEqual([]);
+
+    // Non-share pushState, replaceState, and popstate resume normally.
+    h.win.history.pushState(null, '', '/players');
+    expect(h.underlyingPushCalls).toEqual(['/players']);
+    expect(h.win.location.pathname).toBe('/players');
+
+    h.win.history.replaceState(null, '', '/players?tab=lists');
+    expect(h.underlyingReplaceCalls).toEqual(['/players?tab=lists']);
+    expect(h.dispatchPopState().stopped).toBe(false);
+
+    // Share-route clicks still force a clean document navigation because the page remains tracked.
+    expect(h.dispatchClick('/t/SecondSlug123456789012')).toEqual({ prevented: true, stopped: true });
+    expect(h.assignCalls).toEqual([
+      'https://www.bracket-magic.com/t/SecretSlug123456789012',
+      'https://www.bracket-magic.com/t/SecondSlug123456789012',
+    ]);
+
+    // Persisted pageshow also re-ensures history wrappers if anything wrapped history after the guard.
+    const trackerSeen: string[] = [];
+    const beforeTrackerPush = h.win.history.pushState;
+    h.win.history.pushState = function lateTrackerPush(data, unused, url) {
+      const res = beforeTrackerPush.call(this, data, unused, url);
+      trackerSeen.push(h.win.location.pathname);
+      return res;
+    };
+    h.dispatchPageShow(true);
+
+    h.win.history.pushState(null, '', '/tournament/new');
+    expect(trackerSeen).toEqual(['/tournament/new']);
+
+    h.win.history.pushState(null, '', '/t/ThirdSlug1234567890123');
+    expect(trackerSeen).toEqual(['/tournament/new']);
+    expect(h.assignCalls).toEqual([
+      'https://www.bracket-magic.com/t/SecretSlug123456789012',
+      'https://www.bracket-magic.com/t/SecondSlug123456789012',
+      'https://www.bracket-magic.com/t/ThirdSlug1234567890123',
+    ]);
+
+    guard.dispose();
+    expect(h.popstateListeners).toHaveLength(0);
+    expect(h.pageshowListeners).toHaveLength(0);
+    expect(h.pagehideListeners).toHaveLength(0);
+    expect(h.clickListeners).toHaveLength(0);
+  });
+
+  test('releases the latch via fallback recovery when a forced share navigation does not unload', () => {
+    const h = createGuardHarness('https://www.bracket-magic.com/');
+    const guard = createLeetLyticsShareGuard({
+      win: h.win,
+      doc: h.doc,
+      scriptId: 'leetlytics',
+      scriptSrc,
+      nativeReplaceState: h.nativeReplaceState,
+      setTimeout: h.setTimeout,
+      clearTimeout: h.clearTimeout,
+    });
+    guard.ensureHistoryGuard();
+    guard.markInjected();
+    h.addDomNode();
+
+    // Start a forced share navigation that returns 204 (or cancels without Navigation API):
+    // no pagehide and no persisted pageshow ever fire.
+    h.win.history.pushState(null, '', '/t/NoContentSlug123456789');
+    expect(h.assignCalls).toEqual(['https://www.bracket-magic.com/t/NoContentSlug123456789']);
+    expect(h.pendingTimers.size).toBe(1);
+    expect(Array.from(h.pendingTimers.values())[0]?.ms).toBe(DEFAULT_NAVIGATION_RECOVERY_MS);
+
+    // While still latched in the same turn, history updates, popstate, and retry clicks stay suppressed.
+    h.win.history.pushState(null, '', '/players');
+    h.win.history.replaceState(null, '', '/players?ignored=1');
+    expect(h.underlyingPushCalls).toEqual([]);
+    expect(h.underlyingReplaceCalls).toEqual([]);
+    expect(h.dispatchPopState().stopped).toBe(true);
+    expect(h.dispatchClick('/t/IgnoredWhileLatched12')).toEqual({ prevented: true, stopped: true });
+    expect(h.assignCalls).toEqual(['https://www.bracket-magic.com/t/NoContentSlug123456789']);
+
+    // Simulate a late tracker wrapping history before the recovery timer fires.
+    const trackerSeen: string[] = [];
+    const beforeTrackerPush = h.win.history.pushState;
+    h.win.history.pushState = function lateTrackerPush(data, unused, url) {
+      const res = beforeTrackerPush.call(this, data, unused, url);
+      trackerSeen.push(h.win.location.pathname);
+      return res;
+    };
+
+    // Once the recovery timer runs because the tracked document stayed mounted,
+    // SPA history methods, popstate, and share-link retries all work again.
+    expect(h.flushTimers()).toBe(1);
+    expect(h.pendingTimers.size).toBe(0);
+
+    h.win.history.pushState(null, '', '/players');
+    expect(h.underlyingPushCalls).toEqual(['/players']);
+    expect(trackerSeen).toEqual(['/players']);
+    expect(h.win.location.pathname).toBe('/players');
+
+    h.win.history.replaceState(null, '', '/players?tab=lists');
+    expect(h.underlyingReplaceCalls).toEqual(['/players?tab=lists']);
+    expect(h.dispatchPopState().stopped).toBe(false);
+
+    // Retrying a share link forces a clean document navigation without leaking to the tracker.
+    expect(h.dispatchClick('/t/RetrySlug1234567890123')).toEqual({ prevented: true, stopped: true });
+    expect(trackerSeen).toEqual(['/players']);
+    expect(h.assignCalls).toEqual([
+      'https://www.bracket-magic.com/t/NoContentSlug123456789',
+      'https://www.bracket-magic.com/t/RetrySlug1234567890123',
+    ]);
+    expect(h.pendingTimers.size).toBe(1);
+
+    // dispose cancels any pending recovery timer and removes all listeners.
+    guard.dispose();
+    expect(h.pendingTimers.size).toBe(0);
+    expect(h.popstateListeners).toHaveLength(0);
+    expect(h.pageshowListeners).toHaveLength(0);
+    expect(h.pagehideListeners).toHaveLength(0);
+    expect(h.clickListeners).toHaveLength(0);
+  });
+
+  test('releases the latch immediately on Navigation API aborts and ignores stale pre-navigation errors', () => {
+    let abortController = new AbortController();
+    let emitStaleNavigateError = false;
+    let preventNextNavigate = false;
+    let throwOnNextAssign = false;
+
+    const h = createGuardHarness('https://www.bracket-magic.com/', {
+      withNavigation: true,
+      onAssign() {
+        if (throwOnNextAssign) {
+          throwOnNextAssign = false;
+          throw new Error('blocked navigation');
+        }
+        if (emitStaleNavigateError) {
+          emitStaleNavigateError = false;
+          // Chromium fires navigateerror for an uncompleted 204 navigation synchronously
+          // inside location.assign before firing navigate for the new navigation.
+          h.dispatchNavigateError();
+        }
+        abortController = new AbortController();
+        h.dispatchNavigate({
+          defaultPrevented: preventNextNavigate,
+          signal: abortController.signal,
+        });
+        preventNextNavigate = false;
+      },
+    });
+    const guard = createLeetLyticsShareGuard({
+      win: h.win,
+      doc: h.doc,
+      scriptId: 'leetlytics',
+      scriptSrc,
+      nativeReplaceState: h.nativeReplaceState,
+      setTimeout: h.setTimeout,
+      clearTimeout: h.clearTimeout,
+    });
+    guard.ensureHistoryGuard();
+    guard.markInjected();
+
+    // 1. Aborting the in-flight navigation signal (Escape / window.stop()) clears the latch
+    //    and cancels the fallback timer immediately without waiting for timers or pageshow.
+    h.win.history.pushState(null, '', '/t/CancelledSlug123456789');
+    expect(h.pendingTimers.size).toBe(1);
+    expect(h.dispatchPopState().stopped).toBe(true);
+
+    abortController.abort();
+    expect(h.pendingTimers.size).toBe(0);
+    h.win.history.pushState(null, '', '/players');
+    expect(h.underlyingPushCalls).toEqual(['/players']);
+    expect(h.dispatchPopState().stopped).toBe(false);
+
+    // 2. A stale synchronous navigateerror during the next assign does NOT prematurely
+    //    unlatch the new navigation, while an async navigateerror afterward DOES unlatch it.
+    emitStaleNavigateError = true;
+    expect(h.dispatchClick('/t/After204RetrySlug12345')).toEqual({ prevented: true, stopped: true });
+    expect(h.dispatchPopState().stopped).toBe(true);
+    expect(h.pendingTimers.size).toBe(1);
+
+    h.dispatchNavigateError();
+    expect(h.pendingTimers.size).toBe(0);
+    expect(h.dispatchPopState().stopped).toBe(false);
+
+    // 3. A synchronously defaultPrevented navigate event leaves the latch cleared immediately.
+    preventNextNavigate = true;
+    h.win.history.pushState(null, '', '/t/PreventedSlug123456789');
+    expect(h.pendingTimers.size).toBe(0);
+    expect(h.dispatchPopState().stopped).toBe(false);
+
+    // 4. A synchronous throw from location.assign clears the latch before rethrowing.
+    throwOnNextAssign = true;
+    expect(() => h.win.history.pushState(null, '', '/t/ThrowingSlug1234567890')).toThrow('blocked navigation');
+    expect(h.pendingTimers.size).toBe(0);
+    h.win.history.replaceState(null, '', '/players?recovered=1');
+    expect(h.underlyingReplaceCalls).toEqual(['/players?recovered=1']);
+
+    guard.dispose();
+    expect(h.navigateListeners).toHaveLength(0);
+    expect(h.navigateErrorListeners).toHaveLength(0);
+    expect(h.pagehideListeners).toHaveLength(0);
+  });
+
+  test('cancels fallback recovery on pagehide so bfcache stays latched until persisted pageshow', () => {
+    const h = createGuardHarness('https://www.bracket-magic.com/');
+    const guard = createLeetLyticsShareGuard({
+      win: h.win,
+      doc: h.doc,
+      scriptId: 'leetlytics',
+      scriptSrc,
+      nativeReplaceState: h.nativeReplaceState,
+      setTimeout: h.setTimeout,
+      clearTimeout: h.clearTimeout,
+    });
+    guard.ensureHistoryGuard();
+    guard.markInjected();
+
+    h.win.history.pushState(null, '', '/t/BfCacheSlug12345678901');
+    expect(h.pendingTimers.size).toBe(1);
+
+    // Committing into bfcache fires pagehide and cancels the abort-recovery timer.
+    h.dispatchPageHide(true);
+    expect(h.pendingTimers.size).toBe(0);
+
+    // While frozen/latched, history updates and popstate remain suppressed.
+    h.win.history.pushState(null, '', '/players');
+    expect(h.underlyingPushCalls).toEqual([]);
+    expect(h.dispatchPopState().stopped).toBe(true);
+
+    // Restoring from bfcache fires persisted pageshow and resets the latch.
+    h.dispatchPageShow(true);
+    h.win.history.pushState(null, '', '/players');
+    expect(h.underlyingPushCalls).toEqual(['/players']);
+    expect(h.dispatchPopState().stopped).toBe(false);
+
+    guard.dispose();
   });
 });

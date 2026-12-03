@@ -73,20 +73,403 @@ test.describe('Public share pages', () => {
 
     // Client-side navigation from / onto /t/<slug>
     authReferers.length = 0;
+    await page.route('https://leetlytics.com/**', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/javascript', body: '' })
+    );
     const home = await page.goto('/');
     expect(home?.headers()['referrer-policy']).toBe('strict-origin');
     expect(home?.headers()['content-security-policy']).toBe("frame-ancestors 'none'");
     expect(home?.headers()['x-frame-options']).toBe('DENY');
 
+    // Wait for AppAnalytics to hydrate on / before simulating client-side navigation.
+    await expect(page.locator('script#leetlytics')).toHaveCount(1);
+
+    const shareNavResponse = page.waitForResponse(
+      (res) => res.request().isNavigationRequest() && new URL(res.url()).pathname === `/t/${slug}`
+    );
     await page.evaluate((target) => {
       window.history.pushState(null, '', target);
       window.dispatchEvent(new PopStateEvent('popstate'));
     }, `/t/${slug}`);
+    expect((await shareNavResponse).status()).toBe(404);
+    await page.waitForURL((url) => url.pathname === `/t/${slug}`, { waitUntil: 'domcontentloaded' });
     await page.evaluate(() => fetch('/api/auth/get-session').catch(() => undefined));
 
     const navVaq = await page.evaluate(() => JSON.stringify((window as unknown as { vaq?: unknown[] }).vaq ?? []));
     expect(navVaq).not.toContain(slug);
     expect(authReferers.some((r) => r.includes(slug))).toBe(false);
+  });
+
+  test('loads LeetLytics on / and omits it on /t/* share routes', async ({ page, request }) => {
+    const leetlyticsSrc = 'https://leetlytics.com/js/leetlytics.js';
+    const workspaceKey = 'wk_admin_N150Fa3u0Lvpd_d-5OI-U-yjUNQ4UbZ_';
+    const leetlyticsRequests: string[] = [];
+
+    // Stub third-party script requests so the test stays deterministic and never hits live analytics.
+    await page.route('https://leetlytics.com/**', async (route) => {
+      leetlyticsRequests.push(route.request().url());
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/javascript',
+        body: '',
+      });
+    });
+
+    for (const shareUrl of ['/t/missing', `/t/${randomSlug()}`, '/t', '/t/missing/extra']) {
+      const doc = await request.get(shareUrl);
+      const html = await doc.text();
+      expect(html).not.toContain(workspaceKey);
+      expect(html).not.toContain('leetlytics.com/js/leetlytics.js');
+
+      const response = await page.goto(shareUrl);
+      expect(response?.status()).toBe(404);
+      await page.waitForLoadState('networkidle');
+      await page.waitForTimeout(300);
+      await expect(page.locator(`script[src="${leetlyticsSrc}"]`)).toHaveCount(0);
+      await expect(page.locator(`script[data-workspace-key="${workspaceKey}"]`)).toHaveCount(0);
+      expect(leetlyticsRequests).toEqual([]);
+    }
+
+    await page.goto('/');
+    const script = page.locator(`script[src="${leetlyticsSrc}"]`);
+    await expect(script).toHaveCount(1);
+    await expect(script).toHaveAttribute('data-workspace-key', workspaceKey);
+    expect(await script.evaluate((el: HTMLScriptElement) => el.async)).toBe(true);
+    await expect.poll(() => leetlyticsRequests).toContain(leetlyticsSrc);
+  });
+
+  test('unloads LeetLytics before client-side navigations into /t/* share routes', async ({ page }) => {
+    const leetlyticsSrc = 'https://leetlytics.com/js/leetlytics.js';
+    const workspaceKey = 'wk_admin_N150Fa3u0Lvpd_d-5OI-U-yjUNQ4UbZ_';
+    const leetlyticsRequests: string[] = [];
+    const documentNavigations: string[] = [];
+
+    // Stub LeetLytics with an active SPA tracker that hooks pushState, replaceState,
+    // popstate, and pagehide beacons so any leak of a share slug is caught.
+    const trackerStub = `
+      (function () {
+        var send = function (kind, path) {
+          fetch('https://leetlytics.com/collect?kind=' + encodeURIComponent(kind) + '&path=' + encodeURIComponent(path)).catch(function () {});
+        };
+        send('load', window.location.pathname);
+
+        var origPush = window.history.pushState;
+        window.history.pushState = function () {
+          var result = origPush.apply(this, arguments);
+          send('pushState', window.location.pathname);
+          return result;
+        };
+
+        var origReplace = window.history.replaceState;
+        window.history.replaceState = function () {
+          var result = origReplace.apply(this, arguments);
+          send('replaceState', window.location.pathname);
+          return result;
+        };
+
+        window.addEventListener('popstate', function () {
+          send('popstate', window.location.pathname);
+        });
+
+        window.addEventListener('pagehide', function () {
+          navigator.sendBeacon('https://leetlytics.com/beacon?path=' + encodeURIComponent(window.location.pathname));
+        });
+      })();
+    `;
+
+    await page.route('https://leetlytics.com/**', async (route) => {
+      const url = route.request().url();
+      leetlyticsRequests.push(url);
+      if (url === leetlyticsSrc) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/javascript',
+          body: trackerStub,
+        });
+        return;
+      }
+      await route.fulfill({ status: 204, body: '' });
+    });
+
+    page.on('response', (res) => {
+      if (res.request().isNavigationRequest()) {
+        documentNavigations.push(new URL(res.url()).pathname);
+      }
+    });
+
+    async function assertCleanShareDocument(expectedPathname: string, slugToCheck?: string) {
+      await page.waitForURL((url) => url.pathname === expectedPathname, { waitUntil: 'domcontentloaded' });
+      await page.waitForLoadState('networkidle');
+      await page.waitForTimeout(300);
+      await expect(page.getByText('This page could not be found.')).toBeVisible();
+      await expect(page.locator(`script[src="${leetlyticsSrc}"]`)).toHaveCount(0);
+      await expect(page.locator('[data-workspace-key]')).toHaveCount(0);
+      const html = await page.evaluate(() => document.documentElement.outerHTML);
+      expect(html).not.toContain(workspaceKey);
+      expect(html).not.toContain('leetlytics.com/js/leetlytics.js');
+      for (const reqUrl of leetlyticsRequests) {
+        if (slugToCheck) {
+          expect(reqUrl).not.toContain(slugToCheck);
+        }
+        expect(reqUrl).not.toMatch(/path=(?:%2F|\/)t(?:%2F|\/|$|&)/i);
+      }
+    }
+
+    // 1. Load / and verify normal non-share Next.js client navigation stays SPA and tracked.
+    await page.goto('/');
+    await expect(page.locator(`script[src="${leetlyticsSrc}"]`)).toHaveCount(1);
+    await expect.poll(() => leetlyticsRequests.some((u) => u.includes('kind=load&path=%2F'))).toBe(true);
+
+    documentNavigations.length = 0;
+    await page.getByRole('link', { name: /Players/i }).first().click();
+    await expect(page).toHaveURL(/\/players$/);
+    await expect.poll(() => leetlyticsRequests.some((u) => u.includes('path=%2Fplayers'))).toBe(true);
+    expect(documentNavigations).toEqual([]);
+
+    // 2. Client-side pushState + popstate navigation from / into /t/<slug> forces a clean share load.
+    const pushSlug = randomSlug();
+    await page.goto('/');
+    await expect(page.locator(`script[src="${leetlyticsSrc}"]`)).toHaveCount(1);
+    await expect
+      .poll(() => leetlyticsRequests.filter((u) => u.includes('kind=load&path=%2F')).length)
+      .toBeGreaterThanOrEqual(2);
+
+    documentNavigations.length = 0;
+    const pushNav = page.waitForResponse(
+      (res) => res.request().isNavigationRequest() && new URL(res.url()).pathname === `/t/${pushSlug}`
+    );
+    await page.evaluate((target) => {
+      window.history.pushState(null, '', target);
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    }, `/t/${pushSlug}`);
+    const pushRes = await pushNav;
+    expect(pushRes.status()).toBe(404);
+    expect(pushRes.headers()['referrer-policy']).toBe('no-referrer');
+    await assertCleanShareDocument(`/t/${pushSlug}`, pushSlug);
+    expect(documentNavigations).toEqual([`/t/${pushSlug}`]);
+
+    // 3. Real Next.js client navigation (/t/<slug> -> Dashboard / -> browser Back to /t/<slug>).
+    const backSlug = randomSlug();
+    const directRes = await page.goto(`/t/${backSlug}`);
+    expect(directRes?.status()).toBe(404);
+    await assertCleanShareDocument(`/t/${backSlug}`, backSlug);
+
+    const loadsBeforeDashboard = leetlyticsRequests.filter((u) => u.includes('kind=load&path=%2F')).length;
+    await page.getByRole('link', { name: /Dashboard/i }).first().click();
+    await expect(page).toHaveURL(/\/$/);
+    await expect(page.locator(`script[src="${leetlyticsSrc}"]`)).toHaveCount(1);
+    await expect
+      .poll(() => leetlyticsRequests.filter((u) => u.includes('kind=load&path=%2F')).length)
+      .toBeGreaterThan(loadsBeforeDashboard);
+
+    documentNavigations.length = 0;
+    const backNav = page.waitForResponse(
+      (res) => res.request().isNavigationRequest() && new URL(res.url()).pathname === `/t/${backSlug}`
+    );
+    await page.goBack();
+    const backRes = await backNav;
+    expect(backRes.status()).toBe(404);
+    expect(backRes.headers()['referrer-policy']).toBe('no-referrer');
+    await assertCleanShareDocument(`/t/${backSlug}`, backSlug);
+    expect(documentNavigations).toEqual([`/t/${backSlug}`]);
+
+    // 4. Client-side replaceState from / to bare /t forces a clean share load without reload loops.
+    await page.goto('/');
+    await expect(page.locator(`script[src="${leetlyticsSrc}"]`)).toHaveCount(1);
+    documentNavigations.length = 0;
+    const bareNav = page.waitForResponse(
+      (res) => res.request().isNavigationRequest() && new URL(res.url()).pathname === '/t'
+    );
+    await page.evaluate(() => {
+      window.history.replaceState(null, '', '/t');
+    });
+    expect((await bareNav).status()).toBe(404);
+    await assertCleanShareDocument('/t');
+    expect(documentNavigations).toEqual(['/t']);
+  });
+
+  test('recovers the LeetLytics share guard after a 204 or cancelled share navigation without pageshow', async ({
+    page,
+  }) => {
+    const leetlyticsSrc = 'https://leetlytics.com/js/leetlytics.js';
+    const leetlyticsRequests: string[] = [];
+    const documentNavigations: string[] = [];
+
+    await page.route('https://leetlytics.com/**', async (route) => {
+      leetlyticsRequests.push(route.request().url());
+      await route.fulfill({ status: 200, contentType: 'application/javascript', body: '' });
+    });
+
+    page.on('response', (res) => {
+      if (res.request().isNavigationRequest()) {
+        documentNavigations.push(new URL(res.url()).pathname);
+      }
+    });
+
+    await page.goto('/');
+    await expect(page.locator(`script[src="${leetlyticsSrc}"]`)).toHaveCount(1);
+    await expect.poll(() => leetlyticsRequests).toContain(leetlyticsSrc);
+
+    // 1. Fulfill a forced share navigation with 204 No Content so the tracked document stays
+    //    mounted without unloading or firing pageshow. Recovery must happen automatically.
+    const noContentSlug = randomSlug();
+    await page.route(`**/t/${noContentSlug}`, (route) => route.fulfill({ status: 204, body: '' }));
+
+    const noContentAttempt = page.waitForResponse(
+      (res) => res.request().isNavigationRequest() && new URL(res.url()).pathname === `/t/${noContentSlug}`
+    );
+    await page.evaluate((target) => {
+      window.history.pushState(null, '', target);
+    }, `/t/${noContentSlug}`);
+    expect((await noContentAttempt).status()).toBe(204);
+
+    // Without dispatching a synthetic pageshow, pushState, replaceState, Back/Forward, and SPA
+    // links all resume once the guard recovers.
+    documentNavigations.length = 0;
+    await expect
+      .poll(async () => {
+        await page.evaluate(() => {
+          window.history.pushState(null, '', '/players');
+        });
+        return new URL(page.url()).pathname;
+      })
+      .toBe('/players');
+
+    await page.evaluate(() => {
+      window.history.replaceState(null, '', '/players?recovered=1');
+    });
+    expect(new URL(page.url()).search).toBe('?recovered=1');
+
+    await page.goBack();
+    await expect(page).toHaveURL(/\/$/);
+    await page.getByRole('link', { name: /Players/i }).first().click();
+    await expect(page).toHaveURL(/\/players$/);
+    await page.goBack();
+    await expect(page).toHaveURL(/\/$/);
+    expect(documentNavigations).toEqual([]);
+
+    // 2. Cancelling an in-flight forced share navigation (window.stop(), same abort path as Escape)
+    //    releases the latch immediately without waiting for the fallback timer or pageshow.
+    const cancelledSlug = randomSlug();
+    let releaseCancelledRoute = () => {};
+    await page.route(`**/t/${cancelledSlug}`, async (route) => {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 600);
+        releaseCancelledRoute = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+      });
+      await route.fulfill({ status: 204, body: '' }).catch(() => {});
+    });
+
+    const cancelCheck = await page.evaluate((target) => {
+      return new Promise<{ beforeStop: string; afterStop: string }>((resolve) => {
+        window.history.pushState(null, '', target);
+        setTimeout(() => {
+          window.history.pushState(null, '', '/ignored-while-pending');
+          const beforeStop = window.location.pathname;
+          window.stop();
+          window.history.pushState(null, '', '/players');
+          const afterStop = window.location.pathname;
+          resolve({ beforeStop, afterStop });
+        }, 40);
+      });
+    }, `/t/${cancelledSlug}`);
+    releaseCancelledRoute();
+
+    expect(cancelCheck.beforeStop).toBe('/');
+    expect(cancelCheck.afterStop).toBe('/players');
+    await page.evaluate(() => {
+      window.history.replaceState(null, '', '/');
+    });
+    expect(new URL(page.url()).pathname).toBe('/');
+
+    // 3. Retrying a share-link click after recovery still forces a clean document navigation.
+    const retrySlug = randomSlug();
+    await page.evaluate((href) => {
+      const link = document.createElement('a');
+      link.href = href;
+      link.textContent = 'Retry share link';
+      link.dataset.testid = 'retry-share-link';
+      document.body.appendChild(link);
+    }, `/t/${retrySlug}`);
+
+    documentNavigations.length = 0;
+    const retryNav = page.waitForResponse(
+      (res) => res.request().isNavigationRequest() && new URL(res.url()).pathname === `/t/${retrySlug}`
+    );
+    await page.getByTestId('retry-share-link').click();
+    expect((await retryNav).status()).toBe(404);
+    await page.waitForURL((url) => url.pathname === `/t/${retrySlug}`, { waitUntil: 'domcontentloaded' });
+    await expect(page.locator(`script[src="${leetlyticsSrc}"]`)).toHaveCount(0);
+    expect(documentNavigations).toEqual([`/t/${retrySlug}`]);
+  });
+
+  test('resets the LeetLytics share guard after a persisted pageshow (bfcache restore)', async ({ page }) => {
+    const leetlyticsSrc = 'https://leetlytics.com/js/leetlytics.js';
+    const leetlyticsRequests: string[] = [];
+    const documentNavigations: string[] = [];
+
+    await page.route('https://leetlytics.com/**', async (route) => {
+      leetlyticsRequests.push(route.request().url());
+      await route.fulfill({ status: 200, contentType: 'application/javascript', body: '' });
+    });
+
+    page.on('response', (res) => {
+      if (res.request().isNavigationRequest()) {
+        documentNavigations.push(new URL(res.url()).pathname);
+      }
+    });
+
+    await page.goto('/');
+    await expect(page.locator(`script[src="${leetlyticsSrc}"]`)).toHaveCount(1);
+    await expect.poll(() => leetlyticsRequests).toContain(leetlyticsSrc);
+
+    // Simulate entering bfcache: a forced share navigation starts and pagehide(persisted: true)
+    // fires before the fallback recovery timer, keeping the latch held across the freeze.
+    const latchedSlug = randomSlug();
+    await page.route(`**/t/${latchedSlug}`, (route) => route.fulfill({ status: 204, body: '' }));
+
+    const shareAttempt = page.waitForResponse(
+      (res) => res.request().isNavigationRequest() && new URL(res.url()).pathname === `/t/${latchedSlug}`
+    );
+    await page.evaluate((target) => {
+      window.history.pushState(null, '', target);
+      window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
+    }, `/t/${latchedSlug}`);
+    expect((await shareAttempt).status()).toBe(204);
+
+    // Wait past the fallback recovery window to confirm pagehide kept the latch active for bfcache.
+    await page.waitForTimeout(350);
+    await page.evaluate(() => {
+      window.history.pushState(null, '', '/players');
+    });
+    expect(new URL(page.url()).pathname).toBe('/');
+
+    // Restoring from bfcache fires a persisted pageshow and unlocks SPA navigation + Back/Forward.
+    documentNavigations.length = 0;
+    await page.evaluate(() => {
+      window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+    });
+    await page.getByRole('link', { name: /Players/i }).first().click();
+    await expect(page).toHaveURL(/\/players$/);
+    await page.goBack();
+    await expect(page).toHaveURL(/\/$/);
+    expect(documentNavigations).toEqual([]);
+
+    // Subsequent share navigations from the restored tracked page still force a clean load.
+    const nextSlug = randomSlug();
+    const cleanShareNav = page.waitForResponse(
+      (res) => res.request().isNavigationRequest() && new URL(res.url()).pathname === `/t/${nextSlug}`
+    );
+    await page.evaluate((target) => {
+      window.history.pushState(null, '', target);
+    }, `/t/${nextSlug}`);
+    expect((await cleanShareNav).status()).toBe(404);
+    await page.waitForURL((url) => url.pathname === `/t/${nextSlug}`, { waitUntil: 'domcontentloaded' });
+    await expect(page.locator(`script[src="${leetlyticsSrc}"]`)).toHaveCount(0);
+    expect(documentNavigations).toEqual([`/t/${nextSlug}`]);
   });
 
   test('image optimizer rejects share preview paths and accepts allowlisted static assets', async ({ request }) => {
