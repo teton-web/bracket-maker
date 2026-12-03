@@ -1,4 +1,5 @@
 import type { PlayerList } from '@/types/tournament';
+import { parseCsvRows, serializeCsv } from '@/lib/csv';
 
 export interface ImportedPlayerList {
   name: string;
@@ -9,9 +10,10 @@ export interface ImportedPlayerList {
  * Export a player list to CSV format
  */
 export function exportToCSV(playerList: PlayerList): string {
-  const header = 'name\n';
-  const rows = playerList.players.map((p) => p.name).join('\n');
-  return header + rows;
+  return serializeCsv([
+    ['name'],
+    ...playerList.players.map((p) => [p.name]),
+  ]);
 }
 
 /**
@@ -44,16 +46,17 @@ export function downloadFile(content: string, filename: string, mimeType: string
  * Parse CSV content into an array of player names
  */
 export function parseCSV(content: string): string[] {
-  const lines = content.trim().split('\n');
-  if (lines.length === 0) return [];
-  
+  const rows = parseCsvRows(content);
+  if (rows.length === 0) return [];
+
   // Skip header if it exists
-  const startIndex = lines[0].toLowerCase().trim() === 'name' ? 1 : 0;
-  
-  return lines
+  const firstCell = (rows[0][0] ?? '').toLowerCase().trim();
+  const startIndex = firstCell === 'name' ? 1 : 0;
+
+  return rows
     .slice(startIndex)
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0);
+    .map((row) => (row[0] ?? '').trim())
+    .filter((name) => name.length > 0);
 }
 
 /**

@@ -1,4 +1,5 @@
 import type { Tournament } from '@/types/tournament';
+import { serializeCsv } from '@/lib/csv';
 
 export function exportToJSON(tournament: Tournament): string {
   const exportData = {
@@ -40,11 +41,7 @@ export function exportToCSV(tournament: Tournament): string {
     ];
   });
 
-  const csvContent = [headers, ...rows]
-    .map((row) => row.map((cell) => `"${cell}"`).join(','))
-    .join('\n');
-
-  return csvContent;
+  return serializeCsv([headers, ...rows]);
 }
 
 export function downloadFile(content: string, filename: string, mimeType: string) {
