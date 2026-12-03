@@ -129,7 +129,7 @@ export async function syncCollection(input: SyncCollectionInput): Promise<{ stat
   const track = (id: string, revision: Revision, hash: string) => {
     const tracked = { ...state.tracked, [id]: { ...revisionOf(revision), hash } };
     const changes = { ...state.changes };
-    if (localHash(id) === hash) delete changes[id];
+    if (localHash(id) === hash || changes[id]?.hash === hash) delete changes[id];
     state = { ...state, tracked, changes, pending: state.pending.filter((pendingId) => pendingId !== id) };
   };
 

@@ -381,7 +381,7 @@ describe('accounts whose records share ids on one browser (Codex PR #7 second re
     const alice = tab(b, store, 'alice');
     b.tournaments.set('a2', tournamentData('a2', 'made by Alice'));
     recordLocalChange(alice, 'tournaments');
-    expect(loadSyncMeta(b.storage, 'alice').collections.tournaments.changes).toEqual({});
+    expect(loadSyncMeta(b.storage, 'alice').collections.tournaments.changes.t1).toBeUndefined();
     expect(await runSyncPass(alice)).toBe('synced');
     expect(await serverName(store, 'alice')).toBe("Alice's copy");
     expect((await store.get('tournaments', 'alice', 't1'))?.version).toBe(1);
@@ -696,5 +696,70 @@ describe('guest edits and pending record ownership', () => {
     expect(await runSyncPass(b.tab(store, 'alice'))).toBe('synced');
     expect(await store.get('tournaments', 'bob', 'pending-a')).toBeNull();
     expect(nameOf((await store.get('tournaments', 'alice', 'pending-a'))?.data)).toBe("Alice's Pending");
+  });
+
+  test('an edit made while a new record’s first upload is in flight is kept and uploaded next pass', async () => {
+    const store = createMemorySyncStore(() => new Date(clock.now));
+    const b = scopedBrowser();
+    const alice = b.tab(store, 'alice');
+
+    const initialTournament = tournamentData('n1', 'Initial tournament');
+    const editedTournament = tournamentData('n1', 'Edited during first upload');
+    b.account('alice').tournaments.set('n1', initialTournament);
+    recordLocalChange(alice, 'tournaments');
+
+    const initialList = playerListData('l1', 'Initial list');
+    const editedList = playerListData('l1', 'Edited list during first upload');
+    b.account('alice').lists.set('l1', initialList);
+    recordLocalChange(alice, 'player-lists');
+
+    // Edit each new record while its first PUT is in flight
+    const racing: SyncSessionDeps = {
+      ...alice,
+      api: {
+        ...alice.api,
+        put: async (collection, id, data, base, editedAt) => {
+          const result = await alice.api.put(collection, id, data, base, editedAt);
+          if (collection === 'tournaments' && id === 'n1' && base === null) {
+            clock.now += 1000;
+            b.account('alice').tournaments.set('n1', editedTournament);
+            recordLocalChange(alice, 'tournaments');
+          } else if (collection === 'player-lists' && id === 'l1' && base === null) {
+            clock.now += 1000;
+            b.account('alice').lists.set('l1', editedList);
+            recordLocalChange(alice, 'player-lists');
+          }
+          return result;
+        },
+      },
+    };
+
+    expect(await runSyncPass(racing)).toBe('synced');
+    // The first upload tracked the initial hashes, while the in-flight edits remain noted
+    expect(nameOf((await store.get('tournaments', 'alice', 'n1'))?.data)).toBe('Initial tournament');
+    expect(nameOf((await store.get('player-lists', 'alice', 'l1'))?.data)).toBe('Initial list');
+    expect(nameOf(b.account('alice').tournaments.get('n1'))).toBe('Edited during first upload');
+    expect(nameOf(b.account('alice').lists.get('l1'))).toBe('Edited list during first upload');
+
+    const afterFirstPass = loadSyncMeta(b.storage, 'alice');
+    expect(afterFirstPass.collections.tournaments.changes.n1?.hash).toBe(hashRecord(editedTournament));
+    expect(afterFirstPass.collections['player-lists'].changes.l1?.hash).toBe(hashRecord(editedList));
+
+    // The next pass uploads the newer local edits instead of pulling the older server copies over them
+    clock.now += 1000;
+    expect(await runSyncPass(alice)).toBe('synced');
+    expect(nameOf(b.account('alice').tournaments.get('n1'))).toBe('Edited during first upload');
+    expect(nameOf(b.account('alice').lists.get('l1'))).toBe('Edited list during first upload');
+
+    const serverTournament = await store.get('tournaments', 'alice', 'n1');
+    const serverList = await store.get('player-lists', 'alice', 'l1');
+    expect(nameOf(serverTournament?.data)).toBe('Edited during first upload');
+    expect(serverTournament?.version).toBe(2);
+    expect(nameOf(serverList?.data)).toBe('Edited list during first upload');
+    expect(serverList?.version).toBe(2);
+
+    const settled = loadSyncMeta(b.storage, 'alice');
+    expect(settled.collections.tournaments.changes).toEqual({});
+    expect(settled.collections['player-lists'].changes).toEqual({});
   });
 });

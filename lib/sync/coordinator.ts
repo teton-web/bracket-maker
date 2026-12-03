@@ -162,17 +162,17 @@ export function recordLocalChange(deps: SyncSessionDeps, collection: SyncCollect
     // to be downloaded again (noteLocalChanges drops pending ids that are gone)
     let state = meta.collections[collection];
     if (deleted.length > 0) state = noteLocalDeletes(state, deleted, now);
-    state = noteLocalChanges(state, items, now, contentHeldByOtherUsers(deps.storage, deps.userId, collection));
     const created = items
       .map((item) => item.id)
       .filter(
         (id) =>
-          (deps.guestLocals ? true : !deps.baseline[collection].has(id)) &&
+          (deps.guestLocals || meta.importChoice === 'imported' ? true : !deps.baseline[collection].has(id)) &&
           !state.tracked[id] &&
           !state.localOnly.includes(id) &&
           !ownedByOthers.has(id)
       );
     state = notePendingCreates(state, created);
+    state = noteLocalChanges(state, items, now, contentHeldByOtherUsers(deps.storage, deps.userId, collection));
     return { ...meta, collections: { ...meta.collections, [collection]: state } };
   });
 }

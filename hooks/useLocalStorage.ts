@@ -32,7 +32,10 @@ function readStored<T>(key: string, initialValue: T): T {
  */
 export type SetStoredValue<T> = (value: T | ((val: T) => T), options?: { onlyIfSaved?: boolean }) => boolean;
 
-export function useLocalStorage<T>(key: string, initialValue: T): [T, SetStoredValue<T>] {
+export function useLocalStorage<T>(
+  key: string,
+  initialValue: T
+): [T, SetStoredValue<T>, () => void] {
   const [entry, setEntry] = useState<{ key: string; value: T }>(() => ({
     key,
     value: readStored(key, initialValue),
@@ -98,5 +101,11 @@ export function useLocalStorage<T>(key: string, initialValue: T): [T, SetStoredV
     [key]
   );
 
-  return [storedValue, setValue];
+  const reload = useCallback(() => {
+    const next = { key, value: readStored(key, initialValueRef.current) };
+    entryRef.current = next;
+    setEntry(next);
+  }, [key]);
+
+  return [storedValue, setValue, reload];
 }

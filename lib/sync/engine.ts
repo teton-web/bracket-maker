@@ -98,12 +98,14 @@ export function lastWriteWins(localChangedAt: number | undefined, remoteUpdatedA
 }
 
 /**
- * Note local edits of synced records. A change keeps its time while the content stays
- * the same and moves to `now` when the content changes again, so it is always the time
- * of the latest unsynced edit. Recorded deletes are kept while the record stays gone,
- * including the delete of a pending record not tracked yet: its first upload may be in
- * flight, and the pass that tracks it then deletes it (see `mergeConcurrentNotes`).
- * Another account's copy (`foreign`) is not an edit.
+ * Note local edits of synced and pending records. A change keeps its time while the
+ * content stays the same and moves to `now` when the content changes again, so it is
+ * always the time of the latest unsynced edit. Recording edits to pending records lets
+ * changes made while a first upload is in flight survive once that upload tracks the
+ * older hash. Recorded deletes are kept while the record stays gone, including the delete
+ * of a pending record not tracked yet: its first upload may be in flight, and the pass
+ * that tracks it then deletes it (see `mergeConcurrentNotes`). Another account's copy
+ * (`foreign`) is not an edit.
  */
 export function noteLocalChanges(
   state: CollectionSyncState,
@@ -133,6 +135,15 @@ export function noteLocalChanges(
     if (!state.tracked[id] && change.hash === null && !items.has(id)) changes[id] = change;
   }
   const pending = state.pending.filter((id) => items.has(id) && !state.tracked[id]);
+  for (const id of pending) {
+    const previous = state.changes[id];
+    const item = items.get(id)!;
+    const hash = hashRecord(item.data);
+    if (previous && previous.hash === hash) changes[id] = previous;
+    else if (foreign?.(id, hash)) continue;
+    else if (previous && previous.hash === '') changes[id] = { at: previous.at, hash };
+    else if (!options?.preserveExistingOnly) changes[id] = { at: now, hash };
+  }
   return { ...state, changes, pending };
 }
 
@@ -158,28 +169,37 @@ export function notePendingCreates(state: CollectionSyncState, ids: string[]): C
  * Combine a finished pass's state with notes taken while it ran. `before` is the state
  * the pass started from and `during` the stored state now (with edits, deletes, creates
  * and Keep-on-this-device choices any tab made meanwhile); notes that are new since
- * `before` are kept on top of `result`. Notes are only kept for tracked records (a
- * delete of a record that never uploaded is done), and not for content the server copy
- * already has.
+ * `before` are kept on top of `result`. Notes are kept for tracked records (including
+ * edits or deletes noted while a pending record's first upload was in flight) and for
+ * still-pending creates, and never for content the server copy already has.
  */
 export function mergeConcurrentNotes(
   result: CollectionSyncState,
   before: CollectionSyncState,
   during: CollectionSyncState
 ): CollectionSyncState {
+  const pending = result.pending.filter((id) => during.changes[id]?.hash !== null);
+  for (const id of during.pending) {
+    if (!before.pending.includes(id) && !result.tracked[id] && !pending.includes(id)) pending.push(id);
+  }
+  const pendingSet = new Set(pending);
   const changes: Record<string, LocalChange> = {};
-  for (const [id, change] of Object.entries(result.changes)) if (result.tracked[id]) changes[id] = change;
+  for (const [id, change] of Object.entries(result.changes)) {
+    const tracked = result.tracked[id];
+    if (tracked) {
+      if (change.hash !== tracked.hash) changes[id] = change;
+    } else if (pendingSet.has(id) && change.hash !== null) {
+      changes[id] = change;
+    }
+  }
   for (const [id, change] of Object.entries(during.changes)) {
     const old = before.changes[id];
     const tracked = result.tracked[id];
-    if (!tracked || (old && old.at === change.at && old.hash === change.hash)) continue;
-    if (change.hash === tracked.hash) continue;
+    const keepForPending = !tracked && pendingSet.has(id) && change.hash !== null;
+    if ((!tracked && !keepForPending) || (old && old.at === change.at && old.hash === change.hash)) continue;
+    if (tracked && change.hash === tracked.hash) continue;
     const current = changes[id];
     if (!current || change.at >= current.at) changes[id] = change;
-  }
-  const pending = [...result.pending];
-  for (const id of during.pending) {
-    if (!before.pending.includes(id) && !result.tracked[id] && !pending.includes(id)) pending.push(id);
   }
   const imported = during.imported ?? result.imported;
   return {

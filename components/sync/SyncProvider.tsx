@@ -119,8 +119,18 @@ interface Controls {
   syncNow(): void;
 }
 
-function SyncSessionBridge({ onUserId }: { onUserId: (userId: string | null) => void }) {
-  const { data: session } = authClient.useSession();
+type SyncSessionHook = () => { data: unknown };
+
+const defaultUseSession: SyncSessionHook = () => authClient.useSession();
+
+function SyncSessionBridge({
+  useSession,
+  onUserId,
+}: {
+  useSession: SyncSessionHook;
+  onUserId: (userId: string | null) => void;
+}) {
+  const { data: session } = useSession();
   const userId = sessionUserId(session);
   useEffect(() => {
     onUserId(userId);
@@ -131,26 +141,34 @@ function SyncSessionBridge({ onUserId }: { onUserId: (userId: string | null) => 
 export function SyncProvider({
   children,
   createApi = createSyncApi,
+  useSession = defaultUseSession,
 }: {
   children: React.ReactNode;
   /** Builds the account-bound API client (injectable for tests) */
   createApi?: (userId: string) => SyncApi;
+  /** Session hook override for tests */
+  useSession?: SyncSessionHook;
 }) {
   const pathname = usePathname();
   const sharePage = isSharePath(pathname);
   const [sessionUser, setSessionUser] = useState<string | null>(null);
   const handleUserId = useCallback((next: string | null) => {
+    if (next && typeof window !== 'undefined') {
+      migrateLegacyAccountStorage(window.localStorage, next);
+    }
     setSessionUser((prev) => (prev === next ? prev : next));
   }, []);
   const userId = sharePage ? null : sessionUser;
-  const { applySyncedTournaments } = useTournament();
+  const { applySyncedTournaments, reloadAccountTournaments } = useTournament();
   const applyTournamentsRef = useRef(applySyncedTournaments);
+  const reloadTournamentsRef = useRef(reloadAccountTournaments);
   const controlsRef = useRef<Controls | null>(null);
   const [view, setView] = useState<SyncView | null>(null);
 
   useEffect(() => {
     applyTournamentsRef.current = applySyncedTournaments;
-  }, [applySyncedTournaments]);
+    reloadTournamentsRef.current = reloadAccountTournaments;
+  }, [applySyncedTournaments, reloadAccountTournaments]);
 
   useEffect(() => {
     if (!userId) return;
@@ -162,17 +180,7 @@ export function SyncProvider({
 
     const migrated = migrateLegacyAccountStorage(window.localStorage, userId);
     if (migrated.tournaments) {
-      const { tournaments } = tournamentsFromRecords(
-        readLocalTournaments(userId).map((item) => ({
-          id: item.id,
-          name: item.id,
-          data: item.data,
-          version: 0,
-          updatedAt: '',
-          createdAt: '',
-        }))
-      );
-      if (tournaments.length > 0) applyTournamentsRef.current({ upsert: tournaments, remove: [] }, userId);
+      reloadTournamentsRef.current(userId);
       announceDataChange(SYNCED_DATA_APPLIED_EVENT, 'tournaments', undefined, userId);
     }
     if (migrated.playerLists) {
@@ -340,7 +348,7 @@ export function SyncProvider({
 
   return (
     <SyncContext.Provider value={value}>
-      {sharePage ? null : <SyncSessionBridge onUserId={handleUserId} />}
+      {sharePage ? null : <SyncSessionBridge useSession={useSession} onUserId={handleUserId} />}
       {children}
       {current?.offer ? (
         <ImportPrompt

@@ -30,7 +30,7 @@ import {
 import { authClient } from '@/lib/auth/client';
 import { sessionUserId } from '@/lib/auth/session-user';
 import { isSharePath } from '@/lib/share/privacy';
-import { serializeTournament } from '@/lib/sync/local-data';
+import { migrateLegacyAccountStorage, serializeTournament } from '@/lib/sync/local-data';
 import { bindPendingRecord, hiddenGuestIdsForUser, syncMetaKey } from '@/lib/sync/meta';
 import { toast } from 'sonner';
 
@@ -76,6 +76,8 @@ interface TournamentContextType {
    * Returns false when they couldn't be saved (storage full); nothing changes then.
    */
   applySyncedTournaments: (changes: { upsert: Tournament[]; remove: string[] }, expectedUserId?: string) => boolean;
+  /** Re-read the active account's tournament key from localStorage (e.g. after legacy migration). */
+  reloadAccountTournaments: (expectedUserId?: string) => void;
 }
 
 // Helper to serialize tournaments for storage
@@ -115,12 +117,18 @@ const TournamentContext = createContext<TournamentContextType | undefined>(
   undefined
 );
 
+type SessionHook = () => { data: unknown; isPending: boolean };
+
+const defaultUseSession: SessionHook = () => authClient.useSession();
+
 function SessionBridge({
+  useSession,
   onChange,
 }: {
+  useSession: SessionHook;
   onChange: (next: { userId: string | null; isPending: boolean }) => void;
 }) {
-  const { data: session, isPending } = authClient.useSession();
+  const { data: session, isPending } = useSession();
   const userId = sessionUserId(session);
   useEffect(() => {
     onChange({ userId, isPending });
@@ -130,8 +138,11 @@ function SessionBridge({
 
 export function TournamentProvider({
   children,
+  useSession = defaultUseSession,
 }: {
   children: React.ReactNode;
+  /** Session hook override for tests */
+  useSession?: SessionHook;
 }) {
   const pathname = usePathname();
   const sharePage = isSharePath(pathname);
@@ -140,6 +151,9 @@ export function TournamentProvider({
     isPending: !sharePage,
   }));
   const handleSessionChange = useCallback((next: { userId: string | null; isPending: boolean }) => {
+    if (next.userId && typeof window !== 'undefined') {
+      migrateLegacyAccountStorage(window.localStorage, next.userId);
+    }
     setSessionState((prev) =>
       prev.userId === next.userId && prev.isPending === next.isPending ? prev : next
     );
@@ -150,7 +164,7 @@ export function TournamentProvider({
 
   return (
     <>
-      {sharePage ? null : <SessionBridge onChange={handleSessionChange} />}
+      {sharePage ? null : <SessionBridge useSession={useSession} onChange={handleSessionChange} />}
       <TournamentProviderInner userId={userId} isSessionPending={isSessionPending}>
         {children}
       </TournamentProviderInner>
@@ -172,7 +186,7 @@ function TournamentProviderInner({
     []
   );
   const accountKey = userId ? storageKeyFor('tournaments', userId) : STORAGE_KEY;
-  const [rawAccountTournaments, setRawAccountTournaments] = useLocalStorage<unknown[]>(
+  const [rawAccountTournaments, setRawAccountTournaments, reloadAccountStorage] = useLocalStorage<unknown[]>(
     accountKey,
     []
   );
@@ -184,12 +198,14 @@ function TournamentProviderInner({
     useState<Tournament | null>(null);
   const [metaVersion, setMetaVersion] = useState(0);
 
-  // Refresh guest-visibility filter when sync bookkeeping changes in this tab or another
+  // Refresh account storage and guest-visibility filter when sync updates bookkeeping or migrated data
   useEffect(() => {
     if (!userId) return;
-    const unsubscribe = onDataChange(SYNCED_DATA_APPLIED_EVENT, 'tournaments', () =>
-      setMetaVersion((v) => v + 1)
-    );
+    const unsubscribe = onDataChange(SYNCED_DATA_APPLIED_EVENT, 'tournaments', (detail) => {
+      if (detail.ownerId !== undefined && detail.ownerId !== userId) return;
+      reloadAccountStorage();
+      setMetaVersion((v) => v + 1);
+    });
     const metaKey = syncMetaKey(userId);
     const onStorage = (event: StorageEvent) => {
       if (event.storageArea !== window.localStorage) return;
@@ -200,7 +216,7 @@ function TournamentProviderInner({
       unsubscribe();
       window.removeEventListener('storage', onStorage);
     };
-  }, [userId]);
+  }, [userId, reloadAccountStorage]);
 
   // Hydrate tournaments from localStorage - memoize to prevent recreation on every render.
   // Entries that fail validation are set aside, not dropped: they are written back
@@ -299,6 +315,15 @@ function TournamentProviderInner({
       return saved;
     },
     [setRawGuestTournaments, syncVisibleRef]
+  );
+
+  const reloadAccountTournaments = useCallback(
+    (expectedUserId?: string) => {
+      if (!userId || (expectedUserId && expectedUserId !== userId)) return;
+      reloadAccountStorage();
+      setMetaVersion((v) => v + 1);
+    },
+    [userId, reloadAccountStorage]
   );
 
   const applySyncedTournaments = useCallback(
@@ -698,6 +723,7 @@ function TournamentProviderInner({
         advanceSwissToKnockout,
         advanceToKnockout,
         applySyncedTournaments,
+        reloadAccountTournaments,
       }}
     >
       {children}
