@@ -18,14 +18,14 @@ const NATIVE_REPLACE_STATE =
   typeof History !== 'undefined' ? History.prototype.replaceState : undefined;
 
 /**
- * Wraps Vercel Web Analytics and LeetLytics so share-link routes (`/t/[slug]`)
- * never load tracking scripts or emit page-view events on either direct visits
- * or client-side navigations.
+ * Wraps Vercel Web Analytics and LeetLytics so excluded routes (`/t/[slug]`,
+ * `/auth/*`, and `/account/*`) never load tracking scripts or emit page-view
+ * events on either direct visits or client-side navigations.
  *
  * Because `next/script` appends scripts to `document.body` without unmount
  * cleanup, this watcher stays mounted and forces a full document navigation
- * whenever a client-side transition enters `/t` or `/t/*` after LeetLytics has
- * been injected, avoiding reload loops on direct share-route loads.
+ * whenever a client-side transition enters an excluded route after LeetLytics
+ * has been injected, avoiding reload loops on direct excluded-route loads.
  */
 export function AppAnalytics() {
   const pathname = usePathname();
