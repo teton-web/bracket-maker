@@ -1,6 +1,6 @@
 import { storeErrorResponse } from '@/lib/db/errors';
 import { readTextWithLimit } from '@/lib/http/body-limit';
-import { PlayerListSchema, TournamentSchema } from '@/lib/validators';
+import { PlayerListSchema, TournamentSchema, checkSyncCollectionCounts } from '@/lib/validators';
 import type { Revision } from '@/lib/sync/engine';
 import type { SyncStore } from '@/lib/sync/store';
 import {
@@ -44,20 +44,28 @@ function error(code: string, status: number): Response {
   return json({ error: code }, status);
 }
 
-type Context = { ownerId: string; store: SyncStore; collection: SyncCollection };
+type AuthContext = { ownerId: string; collection: SyncCollection };
+type Context = AuthContext & { store: SyncStore };
 
-async function open(deps: SyncDeps, collection: string, request: Request): Promise<Context | Response> {
+async function authenticate(deps: SyncDeps, collection: string, request: Request): Promise<AuthContext | Response> {
   const ownerId = await deps.getUserId();
   if (!ownerId) return error('unauthorized', 401);
   if (request.headers.get(SYNC_USER_HEADER) !== ownerId) return error('user-mismatch', 403);
   if (!isSyncCollection(collection)) return error('not-found', 404);
+  return { ownerId, collection };
+}
+
+async function open(deps: SyncDeps, collection: string, request: Request): Promise<Context | Response> {
+  const auth = await authenticate(deps, collection, request);
+  if (auth instanceof Response) return auth;
   const store = deps.getStore();
   if (!store) return error('sync-unavailable', 503);
-  return { ownerId, store, collection };
+  return { ...auth, store };
 }
 
 /** The record's display name, or null when `data` isn't a valid record with this id. */
 export function validateSyncData(collection: SyncCollection, id: string, data: unknown): string | null {
+  if (checkSyncCollectionCounts(collection, data)) return null;
   const result = collection === 'tournaments' ? TournamentSchema.safeParse(data) : PlayerListSchema.safeParse(data);
   if (!result.success || result.data.id !== id) return null;
   return result.data.name.slice(0, MAX_SYNC_NAME_LENGTH);
@@ -129,16 +137,20 @@ export async function putRecord(deps: SyncDeps, collection: string, id: string, 
   if (!read.ok) {
     return error(read.reason === 'too-large' ? 'too-large' : 'invalid-body', read.reason === 'too-large' ? 413 : 400);
   }
-  const ctx = await open(deps, collection, request);
-  if (ctx instanceof Response) return ctx;
+  const auth = await authenticate(deps, collection, request);
+  if (auth instanceof Response) return auth;
   if (!SYNC_ID_PATTERN.test(id)) return error('not-found', 404);
   const body = parsePutBody(read.text);
   if (body instanceof Response) return body;
-  const name = validateSyncData(ctx.collection, id, body.data);
+  if (checkSyncCollectionCounts(auth.collection, body.data)) return error('too-large', 413);
+  const name = validateSyncData(auth.collection, id, body.data);
   if (name === null) return error('invalid-data', 400);
 
+  const store = deps.getStore();
+  if (!store) return error('sync-unavailable', 503);
+
   const write = { id, name, data: body.data, editedAt: body.editedAt };
-  const { store, collection: c, ownerId } = ctx;
+  const { collection: c, ownerId } = auth;
 
   try {
     if (body.base) {

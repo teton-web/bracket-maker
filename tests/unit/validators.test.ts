@@ -1,22 +1,38 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, spyOn, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import {
   generateBracket,
   generateKnockoutFromGroups,
   generateKnockoutFromSwiss,
+  generateRoundRobinBracket,
   generateSwissNextRound,
   updateMatchResult,
 } from '@/lib/bracket';
 import { countQualifiedPlayers, getPlayerRecord } from '@/lib/standings';
 import { validateSyncData } from '@/lib/sync/handlers';
 import {
+  MAX_LEGACY_ROUND_ROBIN_PLAYERS,
   MAX_MATCH_ROUND,
+  MAX_PLAYER_LIST_PLAYERS,
+  MAX_ROUND_ROBIN_PLAYERS,
+  MAX_ROUND_ROBIN_ROUNDS,
   MAX_SWISS_CONFIGURED_ROUNDS,
+  MAX_TOURNAMENT_MATCHES,
+  MAX_TOURNAMENT_PLAYERS,
+  MAX_TOURNAMENT_TOTAL_ITEMS,
   MIN_SWISS_CONFIGURED_ROUNDS,
+  MatchSchema,
+  PlayerListEntrySchema,
+  PlayerListSchema,
+  PlayerSchema,
   TournamentSchema,
+  checkPlayerListCollectionCounts,
+  checkTournamentCollectionCounts,
   getEliminationMaxRounds,
   getMaxRoundForMatch,
+  getSwissFixedMaxRounds,
   getSwissQualificationMaxRounds,
+  isValidRoundRobinPlayerCount,
   isValidSwissConfiguredRounds,
   partitionTournaments,
   sanitizeTournamentFormatConfig,
@@ -319,7 +335,8 @@ describe('match round bounds', () => {
     // Hard absolute cap applies even for very large player counts
     expect(getEliminationMaxRounds(1_000_000)).toEqual({ winners: 16, losers: 30, grandFinals: 2 });
     expect(getMaxRoundForMatch('round-robin', 'round-robin', 1000)).toBe(MAX_MATCH_ROUND);
-    expect(getMaxRoundForMatch('swiss', 'swiss', 1000)).toBe(MAX_MATCH_ROUND);
+    expect(getMaxRoundForMatch('swiss', 'swiss', 1000)).toBe(10);
+    expect(getMaxRoundForMatch('swiss', 'swiss', 1000, { numberOfRounds: 500 })).toBe(MAX_MATCH_ROUND);
     expect(
       getMaxRoundForMatch('swiss', 'swiss', 100, { winsToQualify: 10, qualifyingPlayers: 16 })
     ).toBe(MAX_MATCH_ROUND);
@@ -482,6 +499,18 @@ describe('match round bounds', () => {
     // Match-round bounds and hard MAX_MATCH_ROUND ceiling remain enforced
     expect(
       validateTournament({
+        ...savedAtCap,
+        matches: [makeMatch('swiss', MAX_SWISS_CONFIGURED_ROUNDS + 1)],
+      })
+    ).toBeNull();
+    expect(
+      validateTournament({
+        ...savedAtCap,
+        currentSwissRound: MAX_SWISS_CONFIGURED_ROUNDS + 1,
+      })
+    ).toBeNull();
+    expect(
+      validateTournament({
         ...savedAboveCap,
         matches: [makeMatch('swiss', MAX_SWISS_CONFIGURED_ROUNDS + 1)],
       })
@@ -489,7 +518,7 @@ describe('match round bounds', () => {
     expect(
       validateTournament({
         ...savedAboveCap,
-        currentSwissRound: MAX_SWISS_CONFIGURED_ROUNDS + 1,
+        currentSwissRound: MAX_SWISS_CONFIGURED_ROUNDS + 2,
       })
     ).toBeNull();
     expect(
@@ -542,5 +571,317 @@ describe('match round bounds', () => {
 
     const contextSource = readFileSync('contexts/TournamentContext.tsx', 'utf8');
     expect(contextSource).toContain('sanitizeTournamentFormatConfig');
+  });
+
+  test('bounds fixed-round Swiss to reachable rounds and preserves already-progressed legacy Swiss events', () => {
+    const players32 = makePlayers(32);
+
+    // Configured fixed rounds: 32 players with 5 rounds cannot reach round 6
+    expect(getSwissFixedMaxRounds(32, { numberOfRounds: 5 })).toBe(5);
+    expect(getMaxRoundForMatch('swiss', 'swiss', 32, { numberOfRounds: 5 })).toBe(5);
+    expect(
+      TournamentSchema.safeParse({
+        ...validTournament,
+        format: 'swiss',
+        formatConfig: { numberOfRounds: 5 },
+        status: 'active',
+        currentSwissRound: 5,
+        players: players32,
+        matches: [makeMatch('swiss', 5)],
+      }).success
+    ).toBe(true);
+    expect(
+      TournamentSchema.safeParse({
+        ...validTournament,
+        format: 'swiss',
+        formatConfig: { numberOfRounds: 5 },
+        status: 'active',
+        currentSwissRound: 6,
+        players: players32,
+        matches: [makeMatch('swiss', 6)],
+      }).success
+    ).toBe(false);
+    expect(
+      TournamentSchema.safeParse({
+        ...validTournament,
+        format: 'swiss',
+        formatConfig: { numberOfRounds: 5 },
+        status: 'active',
+        currentSwissRound: 5,
+        players: players32,
+        matches: [makeMatch('swiss', 6)],
+      }).success
+    ).toBe(false);
+
+    // Unconfigured fixed rounds default to ceil(log2(playerCount)): 32 -> 5, 8 -> 3, 4 -> 2
+    expect(getSwissFixedMaxRounds(32)).toBe(5);
+    expect(getSwissFixedMaxRounds(8)).toBe(3);
+    expect(getSwissFixedMaxRounds(4)).toBe(2);
+    expect(getSwissFixedMaxRounds(2)).toBe(1);
+    expect(
+      TournamentSchema.safeParse({
+        ...validTournament,
+        format: 'swiss',
+        status: 'active',
+        currentSwissRound: 5,
+        players: players32,
+        matches: [makeMatch('swiss', 5)],
+      }).success
+    ).toBe(true);
+    expect(
+      TournamentSchema.safeParse({
+        ...validTournament,
+        format: 'swiss',
+        status: 'active',
+        currentSwissRound: 6,
+        players: players32,
+        matches: [makeMatch('swiss', 6)],
+      }).success
+    ).toBe(false);
+    expect(
+      TournamentSchema.safeParse({
+        ...validTournament,
+        format: 'swiss',
+        status: 'active',
+        currentSwissRound: 3,
+        players: makePlayers(4),
+        matches: [makeMatch('swiss', 3)],
+      }).success
+    ).toBe(false);
+
+    // Match round above currentSwissRound is rejected
+    expect(
+      TournamentSchema.safeParse({
+        ...validTournament,
+        format: 'swiss',
+        formatConfig: { numberOfRounds: 5 },
+        status: 'active',
+        currentSwissRound: 2,
+        players: players32,
+        matches: [makeMatch('swiss', 3)],
+      }).success
+    ).toBe(false);
+
+    // Legacy already-progressed Swiss tournament configured above MAX_SWISS_CONFIGURED_ROUNDS
+    // remains readable without rewriting formatConfig.numberOfRounds
+    const progressedLegacy = {
+      ...validTournament,
+      id: 'swiss-legacy-12',
+      format: 'swiss' as const,
+      formatConfig: { numberOfRounds: 12 },
+      status: 'active' as const,
+      currentSwissRound: 11,
+      players: makePlayers(16),
+      matches: Array.from({ length: 11 }, (_, idx) => makeMatch('swiss', idx + 1)),
+    };
+
+    const readLegacy = validateTournament(progressedLegacy);
+    expect(readLegacy).not.toBeNull();
+    expect(readLegacy?.formatConfig?.numberOfRounds).toBe(12);
+    expect(readLegacy?.currentSwissRound).toBe(11);
+    expect(partitionTournaments([progressedLegacy]).invalid).toEqual([]);
+
+    // Updating an already-progressed legacy Swiss tournament preserves its configured round count
+    expect(
+      sanitizeTournamentFormatConfig('swiss', { numberOfRounds: 12 }, {
+        currentSwissRound: 11,
+        matches: progressedLegacy.matches,
+      })
+    ).toEqual({ numberOfRounds: 12 });
+
+    // Strict write schema still blocks creating/syncing new records above MAX_SWISS_CONFIGURED_ROUNDS
+    expect(TournamentSchema.safeParse(progressedLegacy).success).toBe(false);
+    expect(validateSyncData('tournaments', progressedLegacy.id, progressedLegacy)).toBeNull();
+
+    // Even for already-progressed legacy Swiss, rounds above numberOfRounds or MAX_MATCH_ROUND fail
+    expect(
+      validateTournament({
+        ...progressedLegacy,
+        currentSwissRound: 13,
+        matches: [...progressedLegacy.matches, makeMatch('swiss', 13)],
+      })
+    ).toBeNull();
+    expect(
+      validateTournament({
+        ...progressedLegacy,
+        formatConfig: { numberOfRounds: MAX_MATCH_ROUND + 1 },
+      })
+    ).toBeNull();
+  });
+
+  test('aligns round-robin limits while keeping previously saved larger schedules readable', () => {
+    expect(MAX_ROUND_ROBIN_PLAYERS).toBe(64);
+    expect(MAX_ROUND_ROBIN_ROUNDS).toBe(63);
+    expect(MAX_ROUND_ROBIN_ROUNDS).toBeLessThanOrEqual(MAX_MATCH_ROUND);
+    expect(isValidRoundRobinPlayerCount(2)).toBe(true);
+    expect(isValidRoundRobinPlayerCount(MAX_ROUND_ROBIN_PLAYERS)).toBe(true);
+    expect(isValidRoundRobinPlayerCount(1)).toBe(false);
+    expect(isValidRoundRobinPlayerCount(MAX_ROUND_ROBIN_PLAYERS + 1)).toBe(false);
+    expect(isValidRoundRobinPlayerCount(257)).toBe(false);
+
+    // Max-size round-robin created through bracket generation validates directly
+    const maxPlayers = makePlayers(MAX_ROUND_ROBIN_PLAYERS);
+    const maxMatches = generateRoundRobinBracket(maxPlayers);
+    expect(maxMatches).toHaveLength((MAX_ROUND_ROBIN_PLAYERS * (MAX_ROUND_ROBIN_PLAYERS - 1)) / 2);
+    const maxRound = maxMatches.reduce((highest, match) => Math.max(highest, match.round), 0);
+    expect(maxRound).toBe(MAX_ROUND_ROBIN_ROUNDS);
+
+    const maxTournament = {
+      ...validTournament,
+      id: 'rr-max',
+      format: 'round-robin' as const,
+      status: 'active' as const,
+      players: maxPlayers,
+      matches: maxMatches,
+    };
+    expect(TournamentSchema.safeParse(maxTournament).success).toBe(true);
+    expect(validateTournament(maxTournament)).not.toBeNull();
+    expect(validateSyncData('tournaments', maxTournament.id, maxTournament)).toBe(maxTournament.name);
+
+    // Previously saved larger round-robin schedules (including legacy 257-player round 257) stay readable
+    const legacy257 = {
+      ...validTournament,
+      id: 'rr-legacy-257',
+      format: 'round-robin' as const,
+      status: 'active' as const,
+      players: makePlayers(257),
+      matches: [makeMatch('round-robin', 1), makeMatch('round-robin', 257)],
+    };
+    const parsedLegacy257 = validateTournament(legacy257);
+    expect(parsedLegacy257).not.toBeNull();
+    expect(parsedLegacy257?.matches[1].round).toBe(257);
+    expect(partitionTournaments([legacy257]).invalid).toEqual([]);
+
+    // Strict write schema still enforces MAX_MATCH_ROUND on new writes
+    expect(TournamentSchema.safeParse(legacy257).success).toBe(false);
+
+    // Out-of-range legacy round-robin rounds (above player schedule or above legacy cap) are rejected
+    expect(
+      validateTournament({
+        ...legacy257,
+        matches: [makeMatch('round-robin', 258)],
+      })
+    ).toBeNull();
+    expect(
+      validateTournament({
+        ...validTournament,
+        id: 'rr-too-large',
+        format: 'round-robin',
+        players: makePlayers(MAX_LEGACY_ROUND_ROBIN_PLAYERS + 2),
+        matches: [makeMatch('round-robin', MAX_LEGACY_ROUND_ROBIN_PLAYERS + 1)],
+      })
+    ).toBeNull();
+
+    // Form and context wire the round-robin player cap
+    const newPage = readFileSync('app/tournament/new/page.tsx', 'utf8');
+    expect(newPage).toContain('MAX_ROUND_ROBIN_PLAYERS');
+    const contextSource = readFileSync('contexts/TournamentContext.tsx', 'utf8');
+    expect(contextSource).toContain('MAX_ROUND_ROBIN_PLAYERS');
+  });
+
+  test('enforces collection-count limits before element parsing and bounds error collection', () => {
+    expect(
+      checkTournamentCollectionCounts({
+        players: Array(MAX_TOURNAMENT_PLAYERS + 1).fill(0),
+        matches: [],
+      })
+    ).toEqual({
+      field: 'players',
+      count: MAX_TOURNAMENT_PLAYERS + 1,
+      max: MAX_TOURNAMENT_PLAYERS,
+    });
+    expect(
+      checkTournamentCollectionCounts({
+        players: [],
+        matches: Array(MAX_TOURNAMENT_MATCHES + 1).fill(0),
+      })
+    ).toEqual({
+      field: 'matches',
+      count: MAX_TOURNAMENT_MATCHES + 1,
+      max: MAX_TOURNAMENT_MATCHES,
+    });
+    expect(
+      checkTournamentCollectionCounts({
+        players: Array(MAX_TOURNAMENT_PLAYERS).fill(0),
+        matches: Array(MAX_TOURNAMENT_TOTAL_ITEMS - MAX_TOURNAMENT_PLAYERS + 1).fill(0),
+      })
+    ).toEqual({
+      field: 'total',
+      count: MAX_TOURNAMENT_TOTAL_ITEMS + 1,
+      max: MAX_TOURNAMENT_TOTAL_ITEMS,
+    });
+    expect(
+      checkPlayerListCollectionCounts({
+        players: Array(MAX_PLAYER_LIST_PLAYERS + 1).fill(0),
+      })
+    ).toEqual({
+      field: 'players',
+      count: MAX_PLAYER_LIST_PLAYERS + 1,
+      max: MAX_PLAYER_LIST_PLAYERS,
+    });
+
+    const playerSpy = spyOn(PlayerSchema, 'safeParse');
+    const matchSpy = spyOn(MatchSchema, 'safeParse');
+    const entrySpy = spyOn(PlayerListEntrySchema, 'safeParse');
+    try {
+      // Over per-collection matches limit: 0 player or match parses
+      const overMatches = TournamentSchema.safeParse({
+        ...validTournament,
+        matches: Array(MAX_TOURNAMENT_MATCHES + 1).fill({}),
+      });
+      expect(overMatches.success).toBe(false);
+      expect(playerSpy).toHaveBeenCalledTimes(0);
+      expect(matchSpy).toHaveBeenCalledTimes(0);
+
+      // Over combined total limit while each individual array is within its own cap: 0 parses
+      const overTotal = TournamentSchema.safeParse({
+        ...validTournament,
+        players: makePlayers(MAX_TOURNAMENT_PLAYERS),
+        matches: Array(MAX_TOURNAMENT_TOTAL_ITEMS - MAX_TOURNAMENT_PLAYERS + 1).fill({}),
+      });
+      expect(overTotal.success).toBe(false);
+      expect(playerSpy).toHaveBeenCalledTimes(0);
+      expect(matchSpy).toHaveBeenCalledTimes(0);
+
+      // Under cap with many invalid match items: stops at the first invalid entry (1 parse, 1 issue)
+      const manyInvalidMatches = TournamentSchema.safeParse({
+        ...validTournament,
+        matches: Array(500).fill({}),
+      });
+      expect(manyInvalidMatches.success).toBe(false);
+      expect(matchSpy).toHaveBeenCalledTimes(1);
+      if (!manyInvalidMatches.success) {
+        expect(manyInvalidMatches.error.issues).toHaveLength(1);
+      }
+
+      // Over player-list limit: 0 entry parses
+      const overList = PlayerListSchema.safeParse({
+        id: 'l-over',
+        name: 'Too Many',
+        players: Array(MAX_PLAYER_LIST_PLAYERS + 1).fill({}),
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      });
+      expect(overList.success).toBe(false);
+      expect(entrySpy).toHaveBeenCalledTimes(0);
+
+      // Under player-list cap with many invalid items: stops at first invalid entry
+      const manyInvalidPlayers = PlayerListSchema.safeParse({
+        id: 'l-bad',
+        name: 'Bad Items',
+        players: Array(200).fill({}),
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      });
+      expect(manyInvalidPlayers.success).toBe(false);
+      expect(entrySpy).toHaveBeenCalledTimes(1);
+      if (!manyInvalidPlayers.success) {
+        expect(manyInvalidPlayers.error.issues).toHaveLength(1);
+      }
+    } finally {
+      playerSpy.mockRestore();
+      matchSpy.mockRestore();
+      entrySpy.mockRestore();
+    }
   });
 });

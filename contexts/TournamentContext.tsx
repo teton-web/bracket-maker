@@ -18,7 +18,12 @@ import {
 import { isGroupStageComplete, isRoundComplete, countQualifiedPlayers, getPlayerRecord } from '@/lib/standings';
 import { useLocalStorage } from '@/hooks/useLocalStorage';
 import { useHydrated } from '@/hooks/useHydrated';
-import { partitionTournaments, sanitizeTournamentFormatConfig } from '@/lib/validators';
+import {
+  MAX_ROUND_ROBIN_PLAYERS,
+  getSwissFixedMaxRounds,
+  partitionTournaments,
+  sanitizeTournamentFormatConfig,
+} from '@/lib/validators';
 import {
   LOCAL_DATA_CHANGED_EVENT,
   STORAGE_KEY,
@@ -417,7 +422,11 @@ function TournamentProviderInner({
   };
 
   const updateTournament = (tournament: Tournament) => {
-    const sanitizedConfig = sanitizeTournamentFormatConfig(tournament.format, tournament.formatConfig);
+    const sanitizedConfig = sanitizeTournamentFormatConfig(
+      tournament.format,
+      tournament.formatConfig,
+      { currentSwissRound: tournament.currentSwissRound, matches: tournament.matches }
+    );
     const normalized =
       sanitizedConfig === tournament.formatConfig
         ? tournament
@@ -455,6 +464,11 @@ function TournamentProviderInner({
   const startTournament = (id: string) => {
     const tournament = findTournament(id);
     if (!tournament || tournament.status !== 'draft') return;
+
+    if (tournament.format === 'round-robin' && tournament.players.length > MAX_ROUND_ROBIN_PLAYERS) {
+      toast.error(`Round robin supports at most ${MAX_ROUND_ROBIN_PLAYERS} players`);
+      return;
+    }
 
     const matches = generateBracket(
       tournament.players,
@@ -608,8 +622,7 @@ function TournamentProviderInner({
       toast.success(`Qualification Round ${currentRound + 1} generated`);
     } else {
       // Fixed rounds mode
-      const totalRounds = tournament.formatConfig?.numberOfRounds ||
-        Math.ceil(Math.log2(tournament.players.length));
+      const totalRounds = getSwissFixedMaxRounds(tournament.players.length, tournament.formatConfig);
 
       if (currentRound >= totalRounds) {
         toast.info('All Swiss rounds are complete');

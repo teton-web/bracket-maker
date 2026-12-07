@@ -5,12 +5,14 @@ import {
   generateDoubleEliminationBracket,
   generateGroupKnockoutBracket,
   generateKnockoutFromGroups,
+  generateRoundRobinBracket,
   generateSingleEliminationBracket,
   getBracketSeedOrder,
   isTournamentComplete,
   resetDownstreamMatches,
   updateMatchResult,
 } from '@/lib/bracket';
+import { MAX_MATCH_ROUND, MAX_ROUND_ROBIN_PLAYERS, MAX_ROUND_ROBIN_ROUNDS } from '@/lib/validators';
 import type { Match, Player, Tournament, TournamentFormat } from '@/types/tournament';
 
 // ---------------------------------------------------------------------------
@@ -338,5 +340,21 @@ describe('group knockout', () => {
     for (const m of knockout.filter((x) => x.round === 1 && x.player1Id && x.player2Id)) {
       expect(groupOf.get(m.player1Id!)).not.toBe(groupOf.get(m.player2Id!));
     }
+  });
+});
+
+describe('round-robin generation limits', () => {
+  test('generates a complete schedule up to MAX_ROUND_ROBIN_PLAYERS within MAX_MATCH_ROUND', () => {
+    const players = makePlayers(MAX_ROUND_ROBIN_PLAYERS);
+    const matches = generateRoundRobinBracket(players);
+    expect(matches).toHaveLength((MAX_ROUND_ROBIN_PLAYERS * (MAX_ROUND_ROBIN_PLAYERS - 1)) / 2);
+    const maxRound = matches.reduce((highest, match) => Math.max(highest, match.round), 0);
+    expect(maxRound).toBe(MAX_ROUND_ROBIN_ROUNDS);
+    expect(maxRound).toBeLessThanOrEqual(MAX_MATCH_ROUND);
+  });
+
+  test('rejects rosters above MAX_ROUND_ROBIN_PLAYERS including 257 players', () => {
+    expect(() => generateRoundRobinBracket(makePlayers(MAX_ROUND_ROBIN_PLAYERS + 1))).toThrow(RangeError);
+    expect(() => generateRoundRobinBracket(makePlayers(257))).toThrow(RangeError);
   });
 });

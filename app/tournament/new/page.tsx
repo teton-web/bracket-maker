@@ -13,7 +13,9 @@ import { cn } from '@/lib/utils';
 import { loadVisiblePlayerLists, onSavedDataChange, savePlayerList } from '@/lib/storage';
 import { useSync } from '@/components/sync/SyncProvider';
 import {
+  MAX_ROUND_ROBIN_PLAYERS,
   MAX_SWISS_CONFIGURED_ROUNDS,
+  MAX_TOURNAMENT_PLAYERS,
   MIN_SWISS_CONFIGURED_ROUNDS,
   isValidSwissConfiguredRounds,
   sanitizeTournamentFormatConfig,
@@ -120,6 +122,15 @@ export default function NewTournamentPage() {
     }
   };
 
+  const getMaxPlayers = (): number => {
+    switch (format) {
+      case 'round-robin':
+        return MAX_ROUND_ROBIN_PLAYERS;
+      default:
+        return MAX_TOURNAMENT_PLAYERS;
+    }
+  };
+
   const validateBeforeCreate = (): boolean => {
     if (!name.trim()) {
       toast.error('Please enter a tournament name');
@@ -128,6 +139,15 @@ export default function NewTournamentPage() {
     const minPlayers = getMinPlayers();
     if (players.length < minPlayers) {
       toast.error(`Please add at least ${minPlayers} players for this format`);
+      return false;
+    }
+    const maxPlayers = getMaxPlayers();
+    if (players.length > maxPlayers) {
+      toast.error(
+        format === 'round-robin'
+          ? `Round robin supports at most ${MAX_ROUND_ROBIN_PLAYERS} players`
+          : `Tournaments support at most ${MAX_TOURNAMENT_PLAYERS} players`
+      );
       return false;
     }
 
@@ -313,6 +333,19 @@ export default function NewTournamentPage() {
           </div>
 
           {/* Format-specific options */}
+          {format === 'round-robin' && (
+            <div className="mt-6 rounded-lg border border-gray-200 bg-gray-50 p-4 dark:border-gray-600 dark:bg-gray-700/50">
+              <p className="text-sm text-gray-700 dark:text-gray-300">
+                Supports up to {MAX_ROUND_ROBIN_PLAYERS} players.
+                {players.length > MAX_ROUND_ROBIN_PLAYERS && (
+                  <span className="text-red-600 dark:text-red-400">
+                    {' '}• Too many players ({players.length}/{MAX_ROUND_ROBIN_PLAYERS})
+                  </span>
+                )}
+              </p>
+            </div>
+          )}
+
           {format === 'swiss' && (
             <div className="mt-6 rounded-lg border border-gray-200 bg-gray-50 p-4 dark:border-gray-600 dark:bg-gray-700/50">
               <h3 className="mb-4 font-medium">Swiss Tournament Mode</h3>

@@ -1,6 +1,7 @@
 import { expect, test } from '@playwright/test';
 import { addPlayers, createTournament, matchCards, resetApp, statusBadge } from '../fixtures/test-utils';
 import { PLAYERS_4 } from '../fixtures/players';
+import { MAX_ROUND_ROBIN_PLAYERS, MAX_ROUND_ROBIN_ROUNDS } from '../../lib/validators';
 
 const FOUR = PLAYERS_4.players.map((p) => p.name);
 
@@ -88,5 +89,59 @@ test.describe('Creating a tournament', () => {
     await page.reload();
     await page.getByRole('combobox').filter({ hasText: 'Load saved list...' }).selectOption({ label: 'Regulars (4 players)' });
     await expect(page.getByTestId('player-name')).toHaveText(FOUR);
+  });
+
+  test('enforces the round-robin player limit and creates a max-size round-robin schedule', async ({ page }) => {
+    test.slow();
+    await page.evaluate((maxPlayers) => {
+      const now = new Date().toISOString();
+      const makeList = (id: string, name: string, count: number) => ({
+        id,
+        name,
+        players: Array.from({ length: count }, (_, i) => ({ name: `Player ${i + 1}` })),
+        createdAt: now,
+        updatedAt: now,
+      });
+      window.localStorage.setItem(
+        'bracket-maker-player-lists',
+        JSON.stringify([
+          makeList('list-over', 'Over Limit', maxPlayers + 1),
+          makeList('list-max', 'At Limit', maxPlayers),
+        ])
+      );
+    }, MAX_ROUND_ROBIN_PLAYERS);
+
+    await page.reload();
+    await page.getByLabel('Tournament Name').fill('Big Round Robin');
+    await page.getByRole('button', { name: 'Round Robin' }).click();
+
+    await page
+      .getByRole('combobox')
+      .filter({ hasText: 'Load saved list...' })
+      .selectOption({ label: `Over Limit (${MAX_ROUND_ROBIN_PLAYERS + 1} players)` });
+    await page.getByRole('button', { name: 'Create & Start Tournament' }).click();
+    await expect(page.getByText(`Round robin supports at most ${MAX_ROUND_ROBIN_PLAYERS} players`)).toBeVisible();
+    await expect(page).toHaveURL(/\/tournament\/new$/);
+
+    await page
+      .getByRole('combobox')
+      .filter({ hasText: 'Load saved list...' })
+      .selectOption({ label: `At Limit (${MAX_ROUND_ROBIN_PLAYERS} players)` });
+    await page.getByRole('button', { name: 'Create & Start Tournament' }).click();
+    await expect(page).toHaveURL(/\/tournament\/[^/]+$/, { timeout: 30_000 });
+    await expect(statusBadge(page)).toHaveText('Status: active', { timeout: 45_000 });
+
+    const stored = await page.evaluate(() => {
+      const raw = window.localStorage.getItem('bracket-maker-tournaments');
+      return raw ? JSON.parse(raw) : [];
+    });
+    expect(stored).toHaveLength(1);
+    expect(stored[0].players).toHaveLength(MAX_ROUND_ROBIN_PLAYERS);
+    expect(stored[0].matches).toHaveLength((MAX_ROUND_ROBIN_PLAYERS * (MAX_ROUND_ROBIN_PLAYERS - 1)) / 2);
+    const highestRound = stored[0].matches.reduce(
+      (max: number, match: { round: number }) => Math.max(max, match.round),
+      0
+    );
+    expect(highestRound).toBe(MAX_ROUND_ROBIN_ROUNDS);
   });
 });
