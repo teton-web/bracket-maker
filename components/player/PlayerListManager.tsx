@@ -18,6 +18,7 @@ import {
   parseJSON,
   readFileAsText,
 } from '@/lib/playerListIO';
+import { MAX_PLAYER_LIST_PLAYERS } from '@/lib/validators';
 
 export function PlayerListManager() {
   const { userId } = useSync();
@@ -36,6 +37,7 @@ function PlayerListManagerScope({ userId }: { userId: string | null }) {
   const [listName, setListName] = useState('');
   const [players, setPlayers] = useState<Player[]>([]);
   const [isEditing, setIsEditing] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   // Saved lists are in localStorage, which the server render can't see: read them once hydrated
   // and reset editor state whenever the active account scope changes
@@ -46,6 +48,7 @@ function PlayerListManagerScope({ userId }: { userId: string | null }) {
     setListName('');
     setPlayers([]);
     setIsEditing(false);
+    setErrorMessage(null);
   }
 
   // Cloud sync (signed-in users) can bring in lists from other devices, in this tab or another
@@ -63,6 +66,7 @@ function PlayerListManagerScope({ userId }: { userId: string | null }) {
     setListName('');
     setPlayers([]);
     setIsEditing(false);
+    setErrorMessage(null);
   };
 
   const loadEditor = (list: PlayerList) => {
@@ -82,6 +86,7 @@ function PlayerListManagerScope({ userId }: { userId: string | null }) {
       setSelectedListId(id);
       loadEditor(list);
       setIsEditing(false);
+      setErrorMessage(null);
     }
   };
 
@@ -94,6 +99,12 @@ function PlayerListManagerScope({ userId }: { userId: string | null }) {
       toast.error('Please add at least one player');
       return;
     }
+    if (players.length > MAX_PLAYER_LIST_PLAYERS) {
+      const message = `Player lists support at most ${MAX_PLAYER_LIST_PLAYERS} players`;
+      setErrorMessage(message);
+      toast.error(message);
+      return;
+    }
 
     const now = new Date();
     const playerList: PlayerList = {
@@ -104,7 +115,13 @@ function PlayerListManagerScope({ userId }: { userId: string | null }) {
       updatedAt: now,
     };
 
-    savePlayerList(playerList, userId);
+    if (!savePlayerList(playerList, userId)) {
+      const message = 'Could not save player list';
+      setErrorMessage(message);
+      toast.error(message);
+      return;
+    }
+    setErrorMessage(null);
     setPlayerLists(loadVisiblePlayerLists(userId));
     setIsEditing(false);
   };
@@ -121,6 +138,7 @@ function PlayerListManagerScope({ userId }: { userId: string | null }) {
     setListName('');
     setPlayers([]);
     setIsEditing(false);
+    setErrorMessage(null);
   };
 
   const handleEdit = () => {
@@ -128,11 +146,20 @@ function PlayerListManagerScope({ userId }: { userId: string | null }) {
     // selected (or a cancelled edit left other values), and saving would write over it
     if (selectedList) loadEditor(selectedList);
     setIsEditing(true);
+    setErrorMessage(null);
   };
 
-  const handleAddPlayer = (player: Player) => {
+  const handleAddPlayer = (player: Player): boolean => {
+    if (players.length >= MAX_PLAYER_LIST_PLAYERS) {
+      const message = `Player lists support at most ${MAX_PLAYER_LIST_PLAYERS} players`;
+      setErrorMessage(message);
+      toast.error(message);
+      return false;
+    }
     const updatedPlayers = [...players, { ...player, seed: players.length + 1 }];
     setPlayers(updatedPlayers);
+    setErrorMessage(null);
+    return true;
   };
 
   const handleUpdatePlayers = (updatedPlayers: Player[]) => {
@@ -144,9 +171,18 @@ function PlayerListManagerScope({ userId }: { userId: string | null }) {
       .filter((p) => p.id !== id)
       .map((p, index) => ({ ...p, seed: index + 1 }));
     setPlayers(updatedPlayers);
+    if (updatedPlayers.length <= MAX_PLAYER_LIST_PLAYERS) {
+      setErrorMessage(null);
+    }
   };
 
   const handleImport = async (imported: ImportedPlayerList) => {
+    if (imported.players.length > MAX_PLAYER_LIST_PLAYERS) {
+      const message = `Player lists support at most ${MAX_PLAYER_LIST_PLAYERS} players (file has ${imported.players.length})`;
+      setErrorMessage(message);
+      toast.error(message);
+      return;
+    }
     setListName(imported.name);
     setPlayers(
       imported.players.map((name, idx) => ({
@@ -155,6 +191,7 @@ function PlayerListManagerScope({ userId }: { userId: string | null }) {
         seed: idx + 1,
       }))
     );
+    setErrorMessage(null);
     setIsEditing(true);
   };
 
@@ -181,11 +218,19 @@ function PlayerListManagerScope({ userId }: { userId: string | null }) {
         return;
       }
 
-      handleImport(imported);
+      await handleImport(imported);
     } catch (error) {
       toast.error(`Failed to import file: ${error instanceof Error ? error.message : 'Unknown error'}`);
+    } finally {
+      e.target.value = '';
     }
   };
+
+  const visibleError =
+    errorMessage ??
+    (players.length > MAX_PLAYER_LIST_PLAYERS
+      ? `Player lists support at most ${MAX_PLAYER_LIST_PLAYERS} players (currently ${players.length}). Remove ${players.length - MAX_PLAYER_LIST_PLAYERS} to save and sync.`
+      : null);
 
   return (
     <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
@@ -259,6 +304,15 @@ function PlayerListManagerScope({ userId }: { userId: string | null }) {
           {selectedListId ? (isEditing ? 'Edit List' : 'View List') : 'Create New List'}
         </h2>
 
+        {visibleError && (
+          <p
+            role="alert"
+            className="mb-4 rounded-lg border border-red-200 bg-red-50 px-4 py-2 text-sm text-red-700 dark:border-red-900/50 dark:bg-red-950/30 dark:text-red-300"
+          >
+            {visibleError}
+          </p>
+        )}
+
         {selectedListId && !isEditing && (
           <div className="mb-4 flex gap-2">
             <button
@@ -331,7 +385,10 @@ function PlayerListManagerScope({ userId }: { userId: string | null }) {
               </button>
               {selectedListId && (
                 <button
-                  onClick={() => setIsEditing(false)}
+                  onClick={() => {
+                    setIsEditing(false);
+                    setErrorMessage(null);
+                  }}
                   className={cn(
                     'rounded px-4 py-2 font-medium',
                     'border border-gray-300 bg-white hover:bg-gray-50',

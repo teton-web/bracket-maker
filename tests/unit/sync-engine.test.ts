@@ -27,7 +27,13 @@ import {
 } from '@/lib/sync/meta';
 import { storageKeyFor } from '@/lib/storage';
 import { syncCollection, type LocalCollection, type SyncApi } from '@/lib/sync/runner';
-import { migrateLegacyAccountStorage, serializeTournament, tournamentsFromRecords } from '@/lib/sync/local-data';
+import {
+  localPlayerListsFor,
+  migrateLegacyAccountStorage,
+  serializeTournament,
+  tournamentsFromRecords,
+} from '@/lib/sync/local-data';
+import { MAX_PLAYER_LIST_PLAYERS } from '@/lib/validators';
 import type { SyncSummary } from '@/lib/sync/types';
 import { depsFor, inProcessApi, playerListData, tournamentData } from './helpers/sync';
 
@@ -1399,5 +1405,154 @@ describe('two devices through the sync API', () => {
 
     const future = await laptop.api.put('tournaments', 't9', tournamentData('t9'), null, clock.now + 86_400_000);
     expect(future.ok && future.value.updatedAt).toBe(new Date(clock.now).toISOString());
+  });
+
+  test('oversized or invalid local player lists are never treated as missing or overwritten by sync', async () => {
+    // Pure planning check: tracked, remote, and pending ids in invalidLocalIds are skipped
+    const serverList = {
+      ...playerListData('l1', 'League v1'),
+      players: Array.from({ length: MAX_PLAYER_LIST_PLAYERS }, (_, i) => ({ name: `Player ${i + 1}` })),
+    };
+    const trackedState = tracked({ l1: { version: 1, data: serverList } });
+    const invalidIds = new Set(['l1']);
+    expect(
+      planSync({
+        local: [],
+        state: trackedState,
+        remote: [summary('l1', 1)],
+        shouldUpload: () => true,
+        invalidLocalIds: invalidIds,
+      })
+    ).toEqual([]);
+    expect(
+      planSync({
+        local: [],
+        state: trackedState,
+        remote: [summary('l1', 2, T0 + 1000)],
+        shouldUpload: () => true,
+        invalidLocalIds: invalidIds,
+      })
+    ).toEqual([]);
+    expect(
+      planSync({
+        local: [],
+        state: emptyCollectionState(),
+        remote: [summary('l1', 1)],
+        shouldUpload: () => true,
+        invalidLocalIds: invalidIds,
+      })
+    ).toEqual([]);
+    expect(
+      noteLocalChanges(
+        { ...emptyCollectionState(), pending: ['p-bad'] },
+        [],
+        T0 + 1000,
+        undefined,
+        { invalidLocalIds: new Set(['p-bad']) }
+      ).pending
+    ).toEqual(['p-bad']);
+
+    // Real localStorage adapter end-to-end through syncCollection
+    const globals = globalThis as unknown as Record<string, unknown>;
+    const savedWindow = Object.getOwnPropertyDescriptor(globals, 'window');
+    const savedLocalStorage = Object.getOwnPropertyDescriptor(globals, 'localStorage');
+    const map = new Map<string, string>();
+    const fakeStorage = {
+      getItem: (key: string) => map.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        map.set(key, String(value));
+      },
+      removeItem: (key: string) => {
+        map.delete(key);
+      },
+      clear: () => {
+        map.clear();
+      },
+      get length() {
+        return map.size;
+      },
+      key: (index: number) => [...map.keys()][index] ?? null,
+    };
+    const winTarget = new EventTarget();
+    globals.localStorage = fakeStorage;
+    globals.window = {
+      localStorage: fakeStorage,
+      addEventListener: winTarget.addEventListener.bind(winTarget),
+      removeEventListener: winTarget.removeEventListener.bind(winTarget),
+      dispatchEvent: winTarget.dispatchEvent.bind(winTarget),
+    };
+
+    try {
+      const store = createMemorySyncStore(() => new Date(T0));
+      const row = await store.insert('player-lists', 'alice', {
+        id: 'l1',
+        name: serverList.name,
+        data: serverList,
+      });
+      const validOther = playerListData('l2', 'Small League');
+      const oversizedLocal = {
+        ...serverList,
+        name: 'League Edited Locally',
+        players: [...serverList.players, { name: 'Player 1025' }],
+      };
+      const accountKey = storageKeyFor('player-lists', 'alice');
+      fakeStorage.setItem(accountKey, JSON.stringify([oversizedLocal, validOther]));
+
+      const initialState = tracked({
+        l1: { version: row!.version, createdAt: row!.createdAt, data: serverList },
+      });
+      const local = localPlayerListsFor('alice');
+      const api = inProcessApi({ getUserId: async () => 'alice', getStore: () => store }, 'alice');
+
+      const pass1 = await syncCollection({
+        collection: 'player-lists',
+        api,
+        local,
+        state: initialState,
+        now: () => T0 + 1000,
+        shouldUpload: () => true,
+      });
+
+      // Surfaces error for the skipped oversized list while syncing valid sibling lists
+      expect(pass1.outcome).toBe('error');
+      expect((await store.get('player-lists', 'alice', 'l2'))?.name).toBe('Small League');
+
+      // Oversized local list is kept untouched in localStorage, server stays at v1, tracking preserved
+      const storedAfterPass1 = JSON.parse(fakeStorage.getItem(accountKey) ?? '[]') as {
+        id: string;
+        name: string;
+        players: { name: string }[];
+      }[];
+      const localL1 = storedAfterPass1.find((entry) => entry.id === 'l1');
+      expect(localL1?.name).toBe('League Edited Locally');
+      expect(localL1?.players).toHaveLength(MAX_PLAYER_LIST_PLAYERS + 1);
+      expect((await store.get('player-lists', 'alice', 'l1'))?.version).toBe(1);
+      expect(pass1.state.tracked.l1?.version).toBe(1);
+
+      // Once trimmed back within MAX_PLAYER_LIST_PLAYERS, the edit syncs cleanly
+      const trimmedLocal = {
+        ...oversizedLocal,
+        players: oversizedLocal.players.slice(0, MAX_PLAYER_LIST_PLAYERS),
+      };
+      fakeStorage.setItem(accountKey, JSON.stringify([trimmedLocal, validOther]));
+
+      const pass2 = await syncCollection({
+        collection: 'player-lists',
+        api,
+        local,
+        state: pass1.state,
+        now: () => T0 + 2000,
+        shouldUpload: () => true,
+      });
+      expect(pass2.outcome).toBe('synced');
+      const serverAfterTrim = await store.get('player-lists', 'alice', 'l1');
+      expect(serverAfterTrim?.version).toBe(2);
+      expect(serverAfterTrim?.name).toBe('League Edited Locally');
+    } finally {
+      if (savedWindow) Object.defineProperty(globals, 'window', savedWindow);
+      else delete globals.window;
+      if (savedLocalStorage) Object.defineProperty(globals, 'localStorage', savedLocalStorage);
+      else delete globals.localStorage;
+    }
   });
 });

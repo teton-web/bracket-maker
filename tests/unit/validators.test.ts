@@ -27,13 +27,17 @@ import {
   PlayerSchema,
   TournamentSchema,
   checkPlayerListCollectionCounts,
+  checkProjectedScheduleSize,
   checkTournamentCollectionCounts,
   getEliminationMaxRounds,
+  getMaxPlayersForFormat,
   getMaxRoundForMatch,
+  getProjectedScheduleSize,
   getSwissFixedMaxRounds,
   getSwissQualificationMaxRounds,
   isValidRoundRobinPlayerCount,
   isValidSwissConfiguredRounds,
+  partitionPlayerLists,
   partitionTournaments,
   sanitizeTournamentFormatConfig,
   validateTournament,
@@ -772,11 +776,257 @@ describe('match round bounds', () => {
       })
     ).toBeNull();
 
-    // Form and context wire the round-robin player cap
+    // Form and context wire projected schedule and round-robin limits
     const newPage = readFileSync('app/tournament/new/page.tsx', 'utf8');
     expect(newPage).toContain('MAX_ROUND_ROBIN_PLAYERS');
+    expect(newPage).toContain('checkProjectedScheduleSize');
     const contextSource = readFileSync('contexts/TournamentContext.tsx', 'utf8');
-    expect(contextSource).toContain('MAX_ROUND_ROBIN_PLAYERS');
+    expect(contextSource).toContain('checkProjectedScheduleSize');
+  });
+
+  test('validates projected schedule sizes across every format including group-knockout and Swiss qualification', () => {
+    // Single & double elimination fit up to MAX_TOURNAMENT_PLAYERS
+    expect(getMaxPlayersForFormat('single-elimination')).toBe(MAX_TOURNAMENT_PLAYERS);
+    expect(getMaxPlayersForFormat('double-elimination')).toBe(MAX_TOURNAMENT_PLAYERS);
+    expect(getProjectedScheduleSize('single-elimination', 1024)).toEqual({
+      players: 1024,
+      matches: 1023,
+      totalItems: 2047,
+    });
+    expect(getProjectedScheduleSize('double-elimination', 1024)).toEqual({
+      players: 1024,
+      matches: 2047,
+      totalItems: 3071,
+    });
+    expect(checkProjectedScheduleSize('single-elimination', MAX_TOURNAMENT_PLAYERS)).toBeNull();
+    expect(checkProjectedScheduleSize('single-elimination', MAX_TOURNAMENT_PLAYERS + 1)?.reason).toBe('players');
+    expect(checkProjectedScheduleSize('double-elimination', MAX_TOURNAMENT_PLAYERS)).toBeNull();
+    expect(checkProjectedScheduleSize('double-elimination', MAX_TOURNAMENT_PLAYERS + 1)?.reason).toBe('players');
+
+    // Round robin caps at MAX_ROUND_ROBIN_PLAYERS
+    expect(getMaxPlayersForFormat('round-robin')).toBe(MAX_ROUND_ROBIN_PLAYERS);
+    expect(checkProjectedScheduleSize('round-robin', MAX_ROUND_ROBIN_PLAYERS)).toBeNull();
+    expect(checkProjectedScheduleSize('round-robin', MAX_ROUND_ROBIN_PLAYERS + 1)?.reason).toBe('players');
+
+    // Fixed-round Swiss at max cap (1,024 players, 10 rounds = 5,120 matches, 6,144 total items) fits
+    expect(getMaxPlayersForFormat('swiss', { numberOfRounds: MAX_SWISS_CONFIGURED_ROUNDS })).toBe(
+      MAX_TOURNAMENT_PLAYERS
+    );
+    expect(
+      getProjectedScheduleSize('swiss', MAX_TOURNAMENT_PLAYERS, {
+        numberOfRounds: MAX_SWISS_CONFIGURED_ROUNDS,
+      })
+    ).toEqual({
+      players: 1024,
+      matches: 5120,
+      totalItems: 6144,
+    });
+    expect(
+      checkProjectedScheduleSize('swiss', MAX_TOURNAMENT_PLAYERS, {
+        numberOfRounds: MAX_SWISS_CONFIGURED_ROUNDS,
+      })
+    ).toBeNull();
+
+    // Swiss qualification: default settings fit 1,024 players, while higher winsToQualify hits total/match limits
+    expect(
+      checkProjectedScheduleSize('swiss', MAX_TOURNAMENT_PLAYERS, {
+        winsToQualify: 3,
+        qualifyingPlayers: 8,
+      })
+    ).toBeNull();
+    const swissTotalOver = checkProjectedScheduleSize('swiss', MAX_TOURNAMENT_PLAYERS, {
+      winsToQualify: 5,
+      qualifyingPlayers: 8,
+    });
+    expect(swissTotalOver?.reason).toBe('total');
+    expect(swissTotalOver?.projected.matches).toBeLessThanOrEqual(MAX_TOURNAMENT_MATCHES);
+    expect(swissTotalOver?.projected.totalItems).toBeGreaterThan(MAX_TOURNAMENT_TOTAL_ITEMS);
+    const swissMatchesOver = checkProjectedScheduleSize('swiss', MAX_TOURNAMENT_PLAYERS, {
+      winsToQualify: 10,
+      qualifyingPlayers: 16,
+    });
+    expect(swissMatchesOver?.reason).toBe('matches');
+
+    // Group-knockout: 256 players with 4 groups projects 8,064 group + 7 knockout = 8,071 matches (blocked)
+    const gk4Config = {
+      groupCount: 4,
+      advancePerGroup: 2,
+      knockoutFormat: 'single-elimination' as const,
+    };
+    const gk256 = checkProjectedScheduleSize('group-knockout', 256, gk4Config);
+    expect(gk256?.reason).toBe('matches');
+    expect(gk256?.projected.matches).toBe(8071);
+
+    // Exact max allowed group-knockout works for 2, 4, and 8 groups, and one over is blocked
+    for (const cfg of [
+      { groupCount: 2, advancePerGroup: 2, knockoutFormat: 'single-elimination' as const },
+      gk4Config,
+      { groupCount: 4, advancePerGroup: 4, knockoutFormat: 'double-elimination' as const },
+      { groupCount: 8, advancePerGroup: 2, knockoutFormat: 'single-elimination' as const },
+    ]) {
+      const maxAllowed = getMaxPlayersForFormat('group-knockout', cfg);
+      expect(maxAllowed).toBeGreaterThan(0);
+      expect(maxAllowed).toBeLessThan(MAX_TOURNAMENT_PLAYERS);
+      expect(checkProjectedScheduleSize('group-knockout', maxAllowed, cfg)).toBeNull();
+      expect(checkProjectedScheduleSize('group-knockout', maxAllowed + 1, cfg)).not.toBeNull();
+    }
+
+    // Max allowed 4-group group-knockout (220 players) generates and validates through knockout completion
+    const maxGk4 = getMaxPlayersForFormat('group-knockout', gk4Config);
+    expect(maxGk4).toBe(220);
+    const gkPlayers = makePlayers(maxGk4);
+    const groupMatches = generateBracket(gkPlayers, 'group-knockout', gk4Config);
+    expect(groupMatches).toHaveLength(5940);
+    const scoredGroupMatches = groupMatches.map((m) => ({
+      ...m,
+      player1Score: 2,
+      player2Score: 1,
+      winnerId: m.player1Id,
+    }));
+    const knockoutMatches = generateKnockoutFromGroups(gkPlayers, scoredGroupMatches, gk4Config);
+    expect(knockoutMatches).toHaveLength(7);
+    const fullGk = {
+      ...validTournament,
+      id: 'gk-max-4',
+      format: 'group-knockout' as const,
+      formatConfig: gk4Config,
+      status: 'active' as const,
+      groupStageComplete: true,
+      players: gkPlayers,
+      matches: [...scoredGroupMatches, ...knockoutMatches],
+    };
+    expect(fullGk.matches).toHaveLength(getProjectedScheduleSize('group-knockout', maxGk4, gk4Config).matches);
+    expect(TournamentSchema.safeParse(fullGk).success).toBe(true);
+    expect(validateTournament(fullGk)).not.toBeNull();
+    expect(partitionTournaments([fullGk]).invalid).toEqual([]);
+  });
+
+  test('reads legacy no-format round-robin schedules up to MAX_LEGACY_ROUND_ROBIN_PLAYERS while rejecting over-limit payloads cheaply', () => {
+    const makeRRMatches = (playerCount: number, count: number) => {
+      const maxRound = playerCount % 2 === 1 ? playerCount : playerCount - 1;
+      return Array.from({ length: count }, (_, idx) => ({
+        id: `legacy-rr-${idx}`,
+        bracket: 'round-robin',
+        round: (idx % maxRound) + 1,
+        position: 1,
+        player1Id: 'p1',
+        player2Id: 'p2',
+        player1Score: null,
+        player2Score: null,
+        winnerId: null,
+        isBye: false,
+        nextMatchId: null,
+        nextMatchPosition: null,
+        loserNextMatchId: null,
+        loserNextMatchPosition: null,
+      }));
+    };
+
+    // 112-player legacy no-format round-robin (6,216 matches > MAX_TOURNAMENT_MATCHES)
+    const legacy112: Record<string, unknown> = {
+      ...validTournament,
+      id: 'legacy-rr-no-format-112',
+      status: 'active',
+      players: makePlayers(112),
+      matches: makeRRMatches(112, (112 * 111) / 2),
+    };
+    delete legacy112.format;
+
+    const validated112 = validateTournament(legacy112);
+    expect(validated112).not.toBeNull();
+    expect(validated112?.format).toBe('round-robin');
+    expect(validated112?.matches).toHaveLength(6216);
+    const partitioned112 = partitionTournaments([legacy112]);
+    expect(partitioned112.invalid).toEqual([]);
+    expect(partitioned112.valid).toHaveLength(1);
+    expect(partitioned112.valid[0].format).toBe('round-robin');
+
+    // Max legacy no-format round-robin (512 players, 130,816 matches, round 511)
+    const maxLegacyMatches = (MAX_LEGACY_ROUND_ROBIN_PLAYERS * (MAX_LEGACY_ROUND_ROBIN_PLAYERS - 1)) / 2;
+    const legacy512: Record<string, unknown> = {
+      ...validTournament,
+      id: 'legacy-rr-no-format-512',
+      status: 'active',
+      players: makePlayers(MAX_LEGACY_ROUND_ROBIN_PLAYERS),
+      matches: makeRRMatches(MAX_LEGACY_ROUND_ROBIN_PLAYERS, maxLegacyMatches),
+    };
+    delete legacy512.format;
+
+    const validated512 = validateTournament(legacy512);
+    expect(validated512).not.toBeNull();
+    expect(validated512?.format).toBe('round-robin');
+    expect(validated512?.matches).toHaveLength(maxLegacyMatches);
+    expect(partitionTournaments([legacy512]).invalid).toEqual([]);
+
+    // Cheap O(1) pre-check rejections without element parsing
+    const playerSpy = spyOn(PlayerSchema, 'safeParse');
+    const matchSpy = spyOn(MatchSchema, 'safeParse');
+    try {
+      // Strict TournamentSchema still rejects legacy oversized no-format schedules before element parsing
+      expect(TournamentSchema.safeParse(legacy112).success).toBe(false);
+      expect(playerSpy).toHaveBeenCalledTimes(0);
+      expect(matchSpy).toHaveBeenCalledTimes(0);
+
+      // One match above 112-player round-robin schedule (6,217 > 6,216) rejected before element parsing
+      const over112Matches = {
+        ...legacy112,
+        matches: [...(legacy112.matches as unknown[]), makeMatch('round-robin', 1)],
+      };
+      expect(validateTournament(over112Matches)).toBeNull();
+      expect(partitionTournaments([over112Matches]).valid).toEqual([]);
+      expect(playerSpy).toHaveBeenCalledTimes(0);
+      expect(matchSpy).toHaveBeenCalledTimes(0);
+
+      // Above MAX_LEGACY_ROUND_ROBIN_PLAYERS (513 players) rejected before element parsing
+      const overLegacyPlayers: Record<string, unknown> = {
+        ...validTournament,
+        id: 'legacy-rr-513',
+        status: 'active',
+        players: makePlayers(MAX_LEGACY_ROUND_ROBIN_PLAYERS + 1),
+        matches: Array(MAX_TOURNAMENT_MATCHES + 1).fill(makeMatch('round-robin', 1)),
+      };
+      delete overLegacyPlayers.format;
+      expect(validateTournament(overLegacyPlayers)).toBeNull();
+      expect(playerSpy).toHaveBeenCalledTimes(0);
+      expect(matchSpy).toHaveBeenCalledTimes(0);
+
+      // No-format non-round-robin payload over MAX_TOURNAMENT_MATCHES rejected before element parsing
+      const overNonRR: Record<string, unknown> = {
+        ...validTournament,
+        id: 'legacy-winners-over',
+        status: 'active',
+        players: makePlayers(112),
+        matches: Array(6216).fill(makeMatch('winners', 1)),
+      };
+      delete overNonRR.format;
+      expect(validateTournament(overNonRR)).toBeNull();
+      expect(playerSpy).toHaveBeenCalledTimes(0);
+      expect(matchSpy).toHaveBeenCalledTimes(0);
+    } finally {
+      playerSpy.mockRestore();
+      matchSpy.mockRestore();
+    }
+  });
+
+  test('partitionPlayerLists preserves oversized and invalid player lists untouched', () => {
+    const validList = {
+      id: 'l-valid',
+      name: 'Valid',
+      players: [{ name: 'Alice' }, { name: 'Bob' }],
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    };
+    const oversizedList = {
+      ...validList,
+      id: 'l-oversized',
+      name: 'Too Large',
+      players: Array.from({ length: MAX_PLAYER_LIST_PLAYERS + 1 }, (_, i) => ({ name: `P${i + 1}` })),
+    };
+
+    const { valid, invalid } = partitionPlayerLists([validList, oversizedList]);
+    expect(valid.map((l) => l.id)).toEqual(['l-valid']);
+    expect(invalid).toEqual([oversizedList]);
+    expect(invalid[0]).toBe(oversizedList);
   });
 
   test('enforces collection-count limits before element parsing and bounds error collection', () => {

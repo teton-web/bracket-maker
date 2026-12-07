@@ -38,6 +38,12 @@ export interface SyncApi {
 export interface LocalCollection {
   read(): LocalItem[];
   /**
+   * Ids of entries present in local storage that failed validation (e.g. oversized or
+   * unreadable format). Sync leaves their local copies untouched instead of treating
+   * them as missing.
+   */
+  readInvalidIds?(): ReadonlySet<string>;
+  /**
    * Store server copies and drop deleted records. `rejected`: the ids whose data it couldn't
    * use. `saved`: false when the write failed (storage full) and nothing changed.
    */
@@ -80,12 +86,16 @@ export interface SyncCollectionInput {
   isActive?(): boolean;
 }
 
+const EMPTY_INVALID_IDS: ReadonlySet<string> = new Set();
+
 /** One sync pass for a collection: list, plan, then push / pull / delete record by record. */
 export async function syncCollection(input: SyncCollectionInput): Promise<{ state: CollectionSyncState; outcome: SyncOutcome }> {
   const { collection, api, local, now, foreign, requireNotedChanges } = input;
   const active = () => input.isActive?.() ?? true;
+  const readInvalidIds = () => local.readInvalidIds?.() ?? EMPTY_INVALID_IDS;
   let state = noteLocalChanges(input.state, local.read(), now(), foreign, {
     preserveExistingOnly: requireNotedChanges,
+    invalidLocalIds: readInvalidIds(),
   });
 
   /**
@@ -93,11 +103,12 @@ export async function syncCollection(input: SyncCollectionInput): Promise<{ stat
    * would otherwise compete with no time (or an older edit's), lose to a newer server
    * copy, and be overwritten by its download. Edits nobody noted yet get the time now.
    */
-  const refreshNotes = (items: LocalItem[]) => {
+  const refreshNotes = (items: LocalItem[], invalidLocalIds: ReadonlySet<string>) => {
     const noted = input.readNotes?.();
     if (noted) state = mergeConcurrentNotes(state, input.state, noted);
     state = noteLocalChanges(state, items, now(), foreign, {
       preserveExistingOnly: requireNotedChanges,
+      invalidLocalIds,
     });
   };
 
@@ -107,7 +118,8 @@ export async function syncCollection(input: SyncCollectionInput): Promise<{ stat
   if (!listed.ok) return { state, outcome: outcomeForStatus(listed.status) };
 
   const planned = local.read();
-  refreshNotes(planned);
+  const plannedInvalidIds = readInvalidIds();
+  refreshNotes(planned, plannedInvalidIds);
   const actions = planSync({
     local: planned,
     state,
@@ -115,7 +127,16 @@ export async function syncCollection(input: SyncCollectionInput): Promise<{ stat
     shouldUpload: input.shouldUpload,
     foreign,
     requireNotedChanges,
+    invalidLocalIds: plannedInvalidIds,
   });
+  const remoteIds = new Set(listed.value.map((record) => record.id));
+  const hasSkippedInvalid = [...plannedInvalidIds].some(
+    (id) =>
+      Boolean(state.tracked[id]) ||
+      remoteIds.has(id) ||
+      state.pending.includes(id) ||
+      input.shouldUpload(id)
+  );
   /** Each local copy as planned. A download replaces only that copy, never an edit made since. */
   const plannedHashes = new Map(planned.map((item) => [item.id, hashRecord(item.data)]));
 
@@ -146,6 +167,7 @@ export async function syncCollection(input: SyncCollectionInput): Promise<{ stat
    * record stays tracked so a later pass drops it, rather than uploading it again.
    */
   const dropLocal = (id: string): SyncOutcome => {
+    if (readInvalidIds().has(id)) return 'error';
     if (!local.apply({ upsert: [], remove: [id] }).saved) return 'error';
     forget(id);
     return 'synced';
@@ -158,6 +180,7 @@ export async function syncCollection(input: SyncCollectionInput): Promise<{ stat
    */
   const takeServerCopy = (record: SyncRecord, expectedHash: string | null): SyncOutcome => {
     if (!active()) return 'cancelled';
+    if (readInvalidIds().has(record.id)) return 'error';
     if (localHash(record.id) !== expectedHash) return 'synced';
     const { rejected, saved } = local.apply({ upsert: [record], remove: [] });
     // Not stored (storage full): keep the revision this browser has, so a later pass
@@ -249,11 +272,14 @@ export async function syncCollection(input: SyncCollectionInput): Promise<{ stat
   let outcome: SyncOutcome = 'synced';
   for (const action of actions) {
     if (!active()) return { state, outcome: 'cancelled' };
-    refreshNotes(local.read());
+    refreshNotes(local.read(), readInvalidIds());
     const result = await run(action);
     if (result === 'synced') continue;
     outcome = result;
     if (FATAL.has(result)) break;
+  }
+  if (outcome === 'synced' && hasSkippedInvalid) {
+    outcome = 'error';
   }
   if (active()) {
     const noted = input.readNotes?.();

@@ -13,10 +13,19 @@ import { cn } from '@/lib/utils';
 import { loadVisiblePlayerLists, onSavedDataChange, savePlayerList } from '@/lib/storage';
 import { useSync } from '@/components/sync/SyncProvider';
 import {
+  MAX_ADVANCE_PER_GROUP,
+  MAX_GROUP_COUNT,
+  MAX_PLAYER_LIST_PLAYERS,
   MAX_ROUND_ROBIN_PLAYERS,
   MAX_SWISS_CONFIGURED_ROUNDS,
-  MAX_TOURNAMENT_PLAYERS,
+  MAX_SWISS_WINS_TO_QUALIFY,
+  MIN_ADVANCE_PER_GROUP,
+  MIN_GROUP_COUNT,
   MIN_SWISS_CONFIGURED_ROUNDS,
+  MIN_SWISS_WINS_TO_QUALIFY,
+  checkProjectedScheduleSize,
+  formatProjectedScheduleError,
+  getMaxPlayersForFormat,
   isValidSwissConfiguredRounds,
   sanitizeTournamentFormatConfig,
 } from '@/lib/validators';
@@ -122,14 +131,36 @@ export default function NewTournamentPage() {
     }
   };
 
-  const getMaxPlayers = (): number => {
+  const buildFormatConfig = (): TournamentFormatConfig | undefined => {
     switch (format) {
-      case 'round-robin':
-        return MAX_ROUND_ROBIN_PLAYERS;
+      case 'swiss':
+        if (swissMode === 'qualification') {
+          return {
+            winsToQualify: formatConfig.winsToQualify ?? 3,
+            qualifyingPlayers: formatConfig.qualifyingPlayers ?? 8,
+          };
+        } else {
+          return sanitizeTournamentFormatConfig('swiss', {
+            numberOfRounds: formatConfig.numberOfRounds ?? defaultSwissRounds,
+          });
+        }
+      case 'group-knockout':
+        return {
+          groupCount: formatConfig.groupCount ?? defaultGroupCount,
+          advancePerGroup: formatConfig.advancePerGroup ?? 2,
+          knockoutFormat: formatConfig.knockoutFormat || 'single-elimination',
+        };
       default:
-        return MAX_TOURNAMENT_PLAYERS;
+        return undefined;
     }
   };
+
+  const activeConfig = buildFormatConfig();
+  const maxPlayersForFormat = getMaxPlayersForFormat(format, activeConfig);
+  const projectedScheduleError =
+    players.length >= getMinPlayers()
+      ? checkProjectedScheduleSize(format, players.length, activeConfig)
+      : null;
 
   const validateBeforeCreate = (): boolean => {
     if (!name.trim()) {
@@ -139,15 +170,6 @@ export default function NewTournamentPage() {
     const minPlayers = getMinPlayers();
     if (players.length < minPlayers) {
       toast.error(`Please add at least ${minPlayers} players for this format`);
-      return false;
-    }
-    const maxPlayers = getMaxPlayers();
-    if (players.length > maxPlayers) {
-      toast.error(
-        format === 'round-robin'
-          ? `Round robin supports at most ${MAX_ROUND_ROBIN_PLAYERS} players`
-          : `Tournaments support at most ${MAX_TOURNAMENT_PLAYERS} players`
-      );
       return false;
     }
 
@@ -163,11 +185,54 @@ export default function NewTournamentPage() {
 
     // Validate Swiss qualification mode
     if (format === 'swiss' && swissMode === 'qualification') {
-      const qualifyingPlayers = formatConfig.qualifyingPlayers || 8;
+      const winsToQualify = formatConfig.winsToQualify ?? 3;
+      if (
+        !Number.isInteger(winsToQualify) ||
+        winsToQualify < MIN_SWISS_WINS_TO_QUALIFY ||
+        winsToQualify > MAX_SWISS_WINS_TO_QUALIFY
+      ) {
+        toast.error(
+          `Wins to qualify must be between ${MIN_SWISS_WINS_TO_QUALIFY} and ${MAX_SWISS_WINS_TO_QUALIFY}`
+        );
+        return false;
+      }
+      const qualifyingPlayers = formatConfig.qualifyingPlayers ?? 8;
       if (qualifyingPlayers > players.length) {
         toast.error(`Cannot have ${qualifyingPlayers} qualifiers with only ${players.length} players`);
         return false;
       }
+    }
+
+    if (format === 'group-knockout') {
+      const groupCount = formatConfig.groupCount ?? defaultGroupCount;
+      if (!Number.isInteger(groupCount) || groupCount < MIN_GROUP_COUNT || groupCount > MAX_GROUP_COUNT) {
+        toast.error(`Number of groups must be between ${MIN_GROUP_COUNT} and ${MAX_GROUP_COUNT}`);
+        return false;
+      }
+      const advancePerGroup = formatConfig.advancePerGroup ?? 2;
+      if (
+        !Number.isInteger(advancePerGroup) ||
+        advancePerGroup < MIN_ADVANCE_PER_GROUP ||
+        advancePerGroup > MAX_ADVANCE_PER_GROUP
+      ) {
+        toast.error(
+          `Players advancing per group must be between ${MIN_ADVANCE_PER_GROUP} and ${MAX_ADVANCE_PER_GROUP}`
+        );
+        return false;
+      }
+    }
+
+    const config = buildFormatConfig();
+    const scheduleError = checkProjectedScheduleSize(format, players.length, config);
+    if (scheduleError) {
+      toast.error(
+        formatProjectedScheduleError(
+          format,
+          scheduleError,
+          getMaxPlayersForFormat(format, config)
+        )
+      );
+      return false;
     }
 
     return true;
@@ -188,30 +253,6 @@ export default function NewTournamentPage() {
     const tournament = createTournament(name.trim(), players, format, config);
     startTournament(tournament.id);
     router.push(`/tournament/${tournament.id}`);
-  };
-
-  const buildFormatConfig = (): TournamentFormatConfig | undefined => {
-    switch (format) {
-      case 'swiss':
-        if (swissMode === 'qualification') {
-          return {
-            winsToQualify: formatConfig.winsToQualify || 3,
-            qualifyingPlayers: formatConfig.qualifyingPlayers || 8,
-          };
-        } else {
-          return sanitizeTournamentFormatConfig('swiss', {
-            numberOfRounds: formatConfig.numberOfRounds ?? defaultSwissRounds,
-          });
-        }
-      case 'group-knockout':
-        return {
-          groupCount: formatConfig.groupCount || defaultGroupCount,
-          advancePerGroup: formatConfig.advancePerGroup || 2,
-          knockoutFormat: formatConfig.knockoutFormat || 'single-elimination',
-        };
-      default:
-        return undefined;
-    }
   };
 
   // Clear the other Swiss mode's settings when Swiss is picked or its mode changes
@@ -259,6 +300,10 @@ export default function NewTournamentPage() {
       toast.error('Please add at least one player before saving');
       return;
     }
+    if (players.length > MAX_PLAYER_LIST_PLAYERS) {
+      toast.error(`Player lists support at most ${MAX_PLAYER_LIST_PLAYERS} players`);
+      return;
+    }
     setShowSaveListModal(true);
     setListNameToSave('');
   };
@@ -266,6 +311,10 @@ export default function NewTournamentPage() {
   const handleConfirmSaveList = () => {
     if (!listNameToSave.trim()) {
       toast.error('Please enter a list name');
+      return;
+    }
+    if (players.length > MAX_PLAYER_LIST_PLAYERS) {
+      toast.error(`Player lists support at most ${MAX_PLAYER_LIST_PLAYERS} players`);
       return;
     }
 
@@ -278,7 +327,10 @@ export default function NewTournamentPage() {
       updatedAt: now,
     };
 
-    savePlayerList(playerList, userId);
+    if (!savePlayerList(playerList, userId)) {
+      toast.error('Could not save player list');
+      return;
+    }
     setSavedPlayerLists(loadVisiblePlayerLists(userId));
     setShowSaveListModal(false);
     setListNameToSave('');
@@ -420,15 +472,17 @@ export default function NewTournamentPage() {
                     <input
                       id="swiss-wins-to-qualify"
                       type="number"
-                      min={2}
-                      max={10}
-                      value={formatConfig.winsToQualify || 3}
-                      onChange={(e) =>
+                      min={MIN_SWISS_WINS_TO_QUALIFY}
+                      max={MAX_SWISS_WINS_TO_QUALIFY}
+                      value={formatConfig.winsToQualify ?? 3}
+                      onChange={(e) => {
+                        const raw = e.target.value.trim();
+                        const parsed = raw === '' ? Number.NaN : Number(raw);
                         setFormatConfig({
                           ...formatConfig,
-                          winsToQualify: parseInt(e.target.value) || 3,
-                        })
-                      }
+                          winsToQualify: Number.isNaN(parsed) ? undefined : parsed,
+                        });
+                      }}
                       className={cn(
                         'w-32 rounded border border-gray-300 px-3 py-2',
                         'dark:border-gray-600 dark:bg-gray-700'
@@ -492,15 +546,17 @@ export default function NewTournamentPage() {
                 <input
                   id="group-count"
                   type="number"
-                  min={2}
-                  max={8}
-                  value={formatConfig.groupCount || defaultGroupCount}
-                  onChange={(e) =>
+                  min={MIN_GROUP_COUNT}
+                  max={MAX_GROUP_COUNT}
+                  value={formatConfig.groupCount ?? defaultGroupCount}
+                  onChange={(e) => {
+                    const raw = e.target.value.trim();
+                    const parsed = raw === '' ? Number.NaN : Number(raw);
                     setFormatConfig({
                       ...formatConfig,
-                      groupCount: parseInt(e.target.value) || defaultGroupCount,
-                    })
-                  }
+                      groupCount: Number.isNaN(parsed) ? undefined : parsed,
+                    });
+                  }}
                   className={cn(
                     'w-32 rounded border border-gray-300 px-3 py-2',
                     'dark:border-gray-600 dark:bg-gray-700'
@@ -514,15 +570,17 @@ export default function NewTournamentPage() {
                 <input
                   id="advance-per-group"
                   type="number"
-                  min={1}
-                  max={4}
-                  value={formatConfig.advancePerGroup || 2}
-                  onChange={(e) =>
+                  min={MIN_ADVANCE_PER_GROUP}
+                  max={MAX_ADVANCE_PER_GROUP}
+                  value={formatConfig.advancePerGroup ?? 2}
+                  onChange={(e) => {
+                    const raw = e.target.value.trim();
+                    const parsed = raw === '' ? Number.NaN : Number(raw);
                     setFormatConfig({
                       ...formatConfig,
-                      advancePerGroup: parseInt(e.target.value) || 2,
-                    })
-                  }
+                      advancePerGroup: Number.isNaN(parsed) ? undefined : parsed,
+                    });
+                  }}
                   className={cn(
                     'w-32 rounded border border-gray-300 px-3 py-2',
                     'dark:border-gray-600 dark:bg-gray-700'
@@ -551,7 +609,23 @@ export default function NewTournamentPage() {
                   <option value="double-elimination">Double Elimination</option>
                 </select>
               </div>
+              <p className="text-sm text-gray-700 dark:text-gray-300">
+                Supports up to {maxPlayersForFormat} players with {activeConfig?.groupCount ?? defaultGroupCount} groups.
+                {projectedScheduleError && (
+                  <span className="text-red-600 dark:text-red-400">
+                    {' '}• Too many players ({players.length}/{maxPlayersForFormat})
+                  </span>
+                )}
+              </p>
             </div>
+          )}
+
+          {projectedScheduleError && format !== 'round-robin' && (
+            <p role="alert" className="mt-4 text-sm text-red-600 dark:text-red-400">
+              {projectedScheduleError.reason === 'players'
+                ? `Roster exceeds the ${projectedScheduleError.maxPlayers.toLocaleString()}-player limit (${players.length.toLocaleString()} players selected).`
+                : `Projected schedule (${projectedScheduleError.projected.matches.toLocaleString()} matches, ${projectedScheduleError.projected.totalItems.toLocaleString()} total items) exceeds the ${projectedScheduleError.maxMatches.toLocaleString()}-match / ${projectedScheduleError.maxTotalItems.toLocaleString()}-item limit.`}
+            </p>
           )}
         </div>
 

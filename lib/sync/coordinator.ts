@@ -156,6 +156,7 @@ export function recordLocalChange(deps: SyncSessionDeps, collection: SyncCollect
   update(deps, (meta) => {
     const now = deps.now();
     const items = deps.locals[collection].read();
+    const invalidLocalIds = deps.locals[collection].readInvalidIds?.();
     const hasDedicatedWorkingCopy = Boolean(deps.guestLocals);
     const ownedByOthers = hasDedicatedWorkingCopy
       ? null
@@ -178,7 +179,10 @@ export function recordLocalChange(deps: SyncSessionDeps, collection: SyncCollect
           !ownedByOthers?.has(id)
       );
     state = notePendingCreates(state, created);
-    state = noteLocalChanges(state, items, now, foreign, { preserveReverts: true });
+    state = noteLocalChanges(state, items, now, foreign, {
+      preserveReverts: true,
+      invalidLocalIds,
+    });
     return { ...meta, collections: { ...meta.collections, [collection]: state } };
   });
 }

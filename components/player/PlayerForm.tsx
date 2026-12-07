@@ -6,7 +6,7 @@ import type { Player } from '@/types/tournament';
 import { cn } from '@/lib/utils';
 
 interface PlayerFormProps {
-  onAdd: (player: Player) => void;
+  onAdd: (player: Player) => boolean | void;
 }
 
 export function PlayerForm({ onAdd }: PlayerFormProps) {
@@ -22,7 +22,7 @@ export function PlayerForm({ onAdd }: PlayerFormProps) {
       seed: 0, // Will be set by PlayerList
     };
 
-    onAdd(player);
+    if (onAdd(player) === false) return;
     setName('');
   };
 

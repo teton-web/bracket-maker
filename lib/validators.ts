@@ -13,6 +13,18 @@ export const MAX_GRAND_FINALS_ROUNDS = 2;
 export const MIN_SWISS_CONFIGURED_ROUNDS = 2;
 /** Maximum configured Swiss fixed-round count shared between creation UI and validation. */
 export const MAX_SWISS_CONFIGURED_ROUNDS = 10;
+/** Minimum configured Swiss wins-to-qualify in the creation UI. */
+export const MIN_SWISS_WINS_TO_QUALIFY = 2;
+/** Maximum configured Swiss wins-to-qualify in the creation UI. */
+export const MAX_SWISS_WINS_TO_QUALIFY = 10;
+/** Minimum configured group count for group-knockout in the creation UI. */
+export const MIN_GROUP_COUNT = 2;
+/** Maximum configured group count for group-knockout in the creation UI. */
+export const MAX_GROUP_COUNT = 8;
+/** Minimum advancing players per group for group-knockout in the creation UI. */
+export const MIN_ADVANCE_PER_GROUP = 1;
+/** Maximum advancing players per group for group-knockout in the creation UI. */
+export const MAX_ADVANCE_PER_GROUP = 4;
 
 /**
  * Maximum players allowed when creating or generating a new round-robin schedule.
@@ -52,6 +64,221 @@ export interface CollectionCountError {
   field: 'players' | 'matches' | 'total';
   count: number;
   max: number;
+}
+
+export interface ProjectedScheduleSize {
+  players: number;
+  matches: number;
+  totalItems: number;
+}
+
+export interface ProjectedScheduleError {
+  reason: 'players' | 'matches' | 'total';
+  projected: ProjectedScheduleSize;
+  maxPlayers: number;
+  maxMatches: number;
+  maxTotalItems: number;
+}
+
+function nextPowerOf2(n: number): number {
+  if (n <= 1) return 2;
+  return 2 ** Math.ceil(Math.log2(n));
+}
+
+/**
+ * Project the worst-case schedule size (players, matches, and combined items)
+ * that a tournament with `format`, `playerCount`, and `formatConfig` will
+ * generate through completion (including later knockout or Swiss rounds).
+ */
+export function getProjectedScheduleSize(
+  format: TournamentFormat,
+  playerCount: number,
+  formatConfig?: TournamentFormatConfig
+): ProjectedScheduleSize {
+  const players = Number.isFinite(playerCount) ? Math.max(0, Math.trunc(playerCount)) : 0;
+  if (players < 2) {
+    return { players, matches: 0, totalItems: players };
+  }
+
+  let matches = 0;
+  switch (format) {
+    case 'single-elimination':
+      matches = nextPowerOf2(players) - 1;
+      break;
+
+    case 'double-elimination':
+      matches = 2 * nextPowerOf2(players) - 1;
+      break;
+
+    case 'round-robin':
+      matches = Math.floor((players * (players - 1)) / 2);
+      break;
+
+    case 'swiss': {
+      if (formatConfig?.winsToQualify !== undefined) {
+        const winsToQualify =
+          Number.isFinite(formatConfig.winsToQualify) && formatConfig.winsToQualify >= 1
+            ? Math.trunc(formatConfig.winsToQualify)
+            : 3;
+        const configuredQualifiers = formatConfig.qualifyingPlayers;
+        const targetQualifiers = Math.min(
+          players,
+          configuredQualifiers !== undefined &&
+            Number.isFinite(configuredQualifiers) &&
+            configuredQualifiers >= 1
+            ? Math.trunc(configuredQualifiers)
+            : 8
+        );
+        const remaining = Math.max(0, players - (targetQualifiers - 1));
+        // Every Swiss match (played or bye) awards one win to a non-qualified player.
+        // Before the final qualification round, at most (targetQualifiers - 1) players
+        // have winsToQualify wins and the rest have at most (winsToQualify - 1).
+        const swissMatches =
+          players * (winsToQualify - 1) +
+          (targetQualifiers - 1) +
+          Math.ceil(remaining / 2);
+        const maxQualified = Math.min(players, targetQualifiers - 1 + Math.ceil(remaining / 2));
+        const knockoutMatches = maxQualified >= 2 ? nextPowerOf2(maxQualified) - 1 : 0;
+        matches = swissMatches + knockoutMatches;
+      } else {
+        const totalRounds = getSwissFixedMaxRounds(players, formatConfig);
+        matches = totalRounds * Math.ceil(players / 2);
+      }
+      break;
+    }
+
+    case 'group-knockout': {
+      const configuredGroups = formatConfig?.groupCount;
+      const groupCount =
+        configuredGroups !== undefined &&
+        Number.isFinite(configuredGroups) &&
+        configuredGroups >= 1
+          ? Math.trunc(configuredGroups)
+          : Math.min(4, Math.max(1, Math.floor(players / 2)));
+      const configuredAdvance = formatConfig?.advancePerGroup;
+      const advancePerGroup =
+        configuredAdvance !== undefined &&
+        Number.isFinite(configuredAdvance) &&
+        configuredAdvance >= 1
+          ? Math.trunc(configuredAdvance)
+          : 2;
+      const knockoutFormat = formatConfig?.knockoutFormat ?? 'single-elimination';
+
+      const baseSize = Math.floor(players / groupCount);
+      const remainder = players % groupCount;
+      const bigSize = baseSize + 1;
+      const groupMatches =
+        remainder * Math.floor((bigSize * (bigSize - 1)) / 2) +
+        (groupCount - remainder) * Math.floor((baseSize * (baseSize - 1)) / 2);
+
+      const advancingPlayers =
+        remainder * (bigSize >= 2 ? Math.min(bigSize, advancePerGroup) : 0) +
+        (groupCount - remainder) * (baseSize >= 2 ? Math.min(baseSize, advancePerGroup) : 0);
+
+      let knockoutMatches = 0;
+      if (advancingPlayers >= 1) {
+        const bracketSize = nextPowerOf2(advancingPlayers);
+        knockoutMatches =
+          knockoutFormat === 'double-elimination' ? 2 * bracketSize - 1 : bracketSize - 1;
+      }
+      matches = groupMatches + knockoutMatches;
+      break;
+    }
+  }
+
+  return { players, matches, totalItems: players + matches };
+}
+
+/**
+ * Validate whether the projected schedule for `format`, `playerCount`, and
+ * `formatConfig` fits within the tournament player, match, and total item limits.
+ */
+export function checkProjectedScheduleSize(
+  format: TournamentFormat,
+  playerCount: number,
+  formatConfig?: TournamentFormatConfig,
+  limits: CollectionCountLimits = DEFAULT_TOURNAMENT_COLLECTION_LIMITS
+): ProjectedScheduleError | null {
+  const maxPlayers =
+    format === 'round-robin'
+      ? Math.min(limits.maxPlayers, MAX_ROUND_ROBIN_PLAYERS)
+      : limits.maxPlayers;
+  const projected = getProjectedScheduleSize(format, playerCount, formatConfig);
+
+  if (projected.players > maxPlayers) {
+    return {
+      reason: 'players',
+      projected,
+      maxPlayers,
+      maxMatches: limits.maxMatches,
+      maxTotalItems: limits.maxTotalItems,
+    };
+  }
+  if (projected.matches > limits.maxMatches) {
+    return {
+      reason: 'matches',
+      projected,
+      maxPlayers,
+      maxMatches: limits.maxMatches,
+      maxTotalItems: limits.maxTotalItems,
+    };
+  }
+  if (projected.totalItems > limits.maxTotalItems) {
+    return {
+      reason: 'total',
+      projected,
+      maxPlayers,
+      maxMatches: limits.maxMatches,
+      maxTotalItems: limits.maxTotalItems,
+    };
+  }
+  return null;
+}
+
+/**
+ * Largest player count whose projected schedule for `format` and `formatConfig`
+ * fits within the tournament collection limits.
+ */
+export function getMaxPlayersForFormat(
+  format: TournamentFormat,
+  formatConfig?: TournamentFormatConfig,
+  limits: CollectionCountLimits = DEFAULT_TOURNAMENT_COLLECTION_LIMITS
+): number {
+  const upperBound =
+    format === 'round-robin'
+      ? Math.min(limits.maxPlayers, MAX_ROUND_ROBIN_PLAYERS)
+      : limits.maxPlayers;
+  let maxAllowed = 0;
+  for (let count = 2; count <= upperBound; count++) {
+    if (!checkProjectedScheduleSize(format, count, formatConfig, limits)) {
+      maxAllowed = count;
+    } else if (format !== 'group-knockout' || formatConfig?.groupCount !== undefined) {
+      break;
+    }
+  }
+  return maxAllowed;
+}
+
+export function formatProjectedScheduleError(
+  format: TournamentFormat,
+  error: ProjectedScheduleError,
+  maxAllowedPlayers?: number
+): string {
+  if (error.reason === 'players') {
+    return format === 'round-robin'
+      ? `Round robin supports at most ${error.maxPlayers} players`
+      : `Tournaments support at most ${error.maxPlayers} players`;
+  }
+  const suffix =
+    maxAllowedPlayers !== undefined && maxAllowedPlayers > 0
+      ? ` Use at most ${maxAllowedPlayers} players or adjust format settings.`
+      : ' Reduce the number of players or adjust format settings.';
+  return (
+    `This schedule projects ${error.projected.matches.toLocaleString()} matches ` +
+    `(${error.projected.totalItems.toLocaleString()} total items), exceeding the limit of ` +
+    `${error.maxMatches.toLocaleString()} matches and ${error.maxTotalItems.toLocaleString()} combined items.` +
+    suffix
+  );
 }
 
 /** Whether a player count is within the allowed range for a new round-robin tournament. */
@@ -316,16 +543,32 @@ export function checkSyncCollectionCounts(
     : checkPlayerListCollectionCounts(data);
 }
 
+function isLegacyRoundRobinRecord(record: { format?: unknown; matches?: unknown }): boolean {
+  if (record.format === 'round-robin') return true;
+  if (record.format) return false;
+  if (!Array.isArray(record.matches) || record.matches.length === 0) return false;
+  // Every match in a valid round-robin tournament has bracket === 'round-robin', so
+  // checking matches[0] stays O(1) while matching migrateTournament's format inference
+  // for all valid legacy no-format round-robin schedules.
+  const first = record.matches[0];
+  return (
+    Boolean(first) &&
+    typeof first === 'object' &&
+    !Array.isArray(first) &&
+    (first as { bracket?: unknown }).bracket === 'round-robin'
+  );
+}
+
 function storedTournamentLimitsFor(data: unknown): CollectionCountLimits {
   if (!data || typeof data !== 'object' || Array.isArray(data)) {
     return DEFAULT_TOURNAMENT_COLLECTION_LIMITS;
   }
-  const record = data as { format?: unknown; players?: unknown };
+  const record = data as { format?: unknown; players?: unknown; matches?: unknown };
   const playerCount = Array.isArray(record.players) ? record.players.length : 0;
   if (
-    record.format === 'round-robin' &&
     playerCount > MAX_ROUND_ROBIN_PLAYERS &&
-    playerCount <= MAX_LEGACY_ROUND_ROBIN_PLAYERS
+    playerCount <= MAX_LEGACY_ROUND_ROBIN_PLAYERS &&
+    isLegacyRoundRobinRecord(record)
   ) {
     const maxMatches = Math.max(
       MAX_TOURNAMENT_MATCHES,
@@ -685,6 +928,30 @@ export function validatePlayerList(data: unknown): PlayerList | null {
   }
   console.warn('Invalid player list data:', result.error);
   return null;
+}
+
+/**
+ * Split stored player-list data into lists that pass validation and the raw
+ * entries that don't. Invalid entries are returned untouched so callers can keep
+ * them in storage instead of erasing data the app can't sync or read.
+ */
+export function partitionPlayerLists(data: unknown): { valid: PlayerList[]; invalid: unknown[] } {
+  if (data === null || data === undefined) return { valid: [], invalid: [] };
+  if (!Array.isArray(data)) return { valid: [], invalid: [data] };
+
+  const valid: PlayerList[] = [];
+  const invalid: unknown[] = [];
+  for (const item of data) {
+    const countError = checkPlayerListCollectionCounts(item);
+    if (countError) {
+      invalid.push(item);
+      continue;
+    }
+    const result = PlayerListSchema.safeParse(item);
+    if (result.success) valid.push(result.data);
+    else invalid.push(item);
+  }
+  return { valid, invalid };
 }
 
 export function validatePlayerLists(data: unknown): PlayerList[] {

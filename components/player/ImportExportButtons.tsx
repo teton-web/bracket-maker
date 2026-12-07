@@ -13,6 +13,7 @@ import {
   type ImportedPlayerList,
 } from '@/lib/playerListIO';
 import { cn } from '@/lib/utils';
+import { MAX_PLAYER_LIST_PLAYERS } from '@/lib/validators';
 
 interface ImportExportButtonsProps {
   playerList: PlayerList;
@@ -57,6 +58,13 @@ export function ImportExportButtons({
         imported = parseJSON(content);
       } else {
         toast.error('Unsupported file format. Please use CSV or JSON.');
+        return;
+      }
+
+      if (imported.players.length > MAX_PLAYER_LIST_PLAYERS) {
+        toast.error(
+          `Player lists support at most ${MAX_PLAYER_LIST_PLAYERS} players (file has ${imported.players.length})`
+        );
         return;
       }
 

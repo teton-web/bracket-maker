@@ -1,6 +1,11 @@
 import type { Tournament, PlayerList } from '@/types/tournament';
 import { noteLocalChanges, notePendingCreates, type LocalItem } from '@/lib/sync/engine';
-import { readLocalPlayerLists, readLocalTournaments } from '@/lib/sync/local-data';
+import {
+  readInvalidLocalPlayerListIds,
+  readInvalidLocalTournamentIds,
+  readLocalPlayerLists,
+  readLocalTournaments,
+} from '@/lib/sync/local-data';
 import { loadSyncMeta, saveSyncMeta, type MetaStorage } from '@/lib/sync/meta';
 import type { SyncCollection } from '@/lib/sync/types';
 import {
@@ -154,7 +159,11 @@ function recordRestoredChanges(
 ): void {
   try {
     let meta = loadSyncMeta(storage, userId);
-    const recordCollection = (collection: SyncCollection, items: LocalItem[]) => {
+    const recordCollection = (
+      collection: SyncCollection,
+      items: LocalItem[],
+      invalidLocalIds: ReadonlySet<string>
+    ) => {
       let state = meta.collections[collection];
       const restoredIds = new Set(items.map((item) => item.id));
       if (state.localOnly.some((id) => restoredIds.has(id))) {
@@ -165,15 +174,18 @@ function recordRestoredChanges(
       }
       const created = items.map((item) => item.id).filter((id) => !state.tracked[id]);
       state = notePendingCreates(state, created);
-      state = noteLocalChanges(state, items, timestamp, undefined, { preserveReverts: true });
+      state = noteLocalChanges(state, items, timestamp, undefined, {
+        preserveReverts: true,
+        invalidLocalIds,
+      });
       meta = { ...meta, collections: { ...meta.collections, [collection]: state } };
     };
 
     if (saved.tournaments) {
-      recordCollection('tournaments', readLocalTournaments(userId));
+      recordCollection('tournaments', readLocalTournaments(userId), readInvalidLocalTournamentIds(userId));
     }
     if (saved.playerLists) {
-      recordCollection('player-lists', readLocalPlayerLists(userId));
+      recordCollection('player-lists', readLocalPlayerLists(userId), readInvalidLocalPlayerListIds(userId));
     }
 
     saveSyncMeta(storage, userId, meta);

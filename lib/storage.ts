@@ -1,5 +1,6 @@
 import type { Tournament, PlayerList } from '@/types/tournament';
 import { bindPendingRecord, hiddenGuestIdsForUser, syncMetaKey } from '@/lib/sync/meta';
+import { MAX_PLAYER_LIST_PLAYERS } from '@/lib/validators';
 
 export const STORAGE_KEY = 'bracket-maker-tournaments';
 export const PLAYER_LISTS_STORAGE_KEY = 'bracket-maker-player-lists';
@@ -192,15 +193,19 @@ export function loadVisiblePlayerLists(userId?: string | null): PlayerList[] {
   return [...account, ...guest];
 }
 
-export function savePlayerList(playerList: PlayerList, userId?: string | null): void {
+export function savePlayerList(playerList: PlayerList, userId?: string | null): boolean {
+  if (playerList.players.length > MAX_PLAYER_LIST_PLAYERS) {
+    return false;
+  }
+
   if (!userId) {
     const playerLists = loadPlayerLists(null);
     const index = playerLists.findIndex((l) => l.id === playerList.id);
     if (index >= 0) playerLists[index] = playerList;
     else playerLists.push(playerList);
-    savePlayerLists(playerLists, null);
-    announceDataChange(LOCAL_DATA_CHANGED_EVENT, 'player-lists', undefined, null);
-    return;
+    const saved = savePlayerLists(playerLists, null);
+    if (saved) announceDataChange(LOCAL_DATA_CHANGED_EVENT, 'player-lists', undefined, null);
+    return saved;
   }
 
   const accountLists = loadPlayerLists(userId);
@@ -212,18 +217,22 @@ export function savePlayerList(playerList: PlayerList, userId?: string | null): 
   // Editing a guest list that was kept local on this device updates guest storage only
   if (accountIndex < 0 && guestIndex >= 0 && !hidden.has(playerList.id)) {
     guestLists[guestIndex] = playerList;
-    savePlayerLists(guestLists, null);
-    return;
+    return savePlayerLists(guestLists, null);
   }
 
+  const isNewAccountList = accountIndex < 0;
   if (accountIndex >= 0) {
     accountLists[accountIndex] = playerList;
   } else {
     accountLists.push(playerList);
+  }
+  const saved = savePlayerLists(accountLists, userId);
+  if (!saved) return false;
+  if (isNewAccountList) {
     bindPendingRecord(localStorage, userId, 'player-lists', playerList.id);
   }
-  savePlayerLists(accountLists, userId);
   announceDataChange(LOCAL_DATA_CHANGED_EVENT, 'player-lists', undefined, userId);
+  return true;
 }
 
 export function getPlayerList(id: string, userId?: string | null): PlayerList | null {

@@ -1,6 +1,12 @@
 import type { Player, Match, Tournament, TournamentFormat, TournamentFormatConfig } from '@/types/tournament';
 import { isRoundComplete } from '@/lib/standings';
-import { MAX_ROUND_ROBIN_PLAYERS, getSwissFixedMaxRounds } from '@/lib/validators';
+import {
+  MAX_ROUND_ROBIN_PLAYERS,
+  checkProjectedScheduleSize,
+  formatProjectedScheduleError,
+  getMaxPlayersForFormat,
+  getSwissFixedMaxRounds,
+} from '@/lib/validators';
 
 // ============================================================================
 // UTILITY FUNCTIONS
@@ -62,6 +68,13 @@ export function generateBracket(
   format: TournamentFormat,
   config?: TournamentFormatConfig
 ): Match[] {
+  const scheduleError = checkProjectedScheduleSize(format, players.length, config);
+  if (scheduleError) {
+    throw new RangeError(
+      formatProjectedScheduleError(format, scheduleError, getMaxPlayersForFormat(format, config))
+    );
+  }
+
   switch (format) {
     case 'single-elimination':
       return generateSingleEliminationBracket(players);
@@ -749,6 +762,17 @@ export function generateGroupKnockoutBracket(
   players: Player[],
   config?: TournamentFormatConfig
 ): Match[] {
+  const scheduleError = checkProjectedScheduleSize('group-knockout', players.length, config);
+  if (scheduleError) {
+    throw new RangeError(
+      formatProjectedScheduleError(
+        'group-knockout',
+        scheduleError,
+        getMaxPlayersForFormat('group-knockout', config)
+      )
+    );
+  }
+
   const seededPlayers = seedPlayers(players);
   const groupCount = config?.groupCount || Math.min(4, Math.floor(seededPlayers.length / 2));
 

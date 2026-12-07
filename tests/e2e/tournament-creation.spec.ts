@@ -1,7 +1,11 @@
 import { expect, test } from '@playwright/test';
 import { addPlayers, createTournament, matchCards, resetApp, statusBadge } from '../fixtures/test-utils';
 import { PLAYERS_4 } from '../fixtures/players';
-import { MAX_ROUND_ROBIN_PLAYERS, MAX_ROUND_ROBIN_ROUNDS } from '../../lib/validators';
+import {
+  MAX_ROUND_ROBIN_PLAYERS,
+  MAX_ROUND_ROBIN_ROUNDS,
+  getMaxPlayersForFormat,
+} from '../../lib/validators';
 
 const FOUR = PLAYERS_4.players.map((p) => p.name);
 
@@ -143,5 +147,81 @@ test.describe('Creating a tournament', () => {
       0
     );
     expect(highestRound).toBe(MAX_ROUND_ROBIN_ROUNDS);
+  });
+
+  test('enforces the projected schedule limit for group-knockout and keeps the max allowed schedule after reload', async ({
+    page,
+  }) => {
+    test.slow();
+    const gkConfig = {
+      groupCount: 4,
+      advancePerGroup: 2,
+      knockoutFormat: 'single-elimination' as const,
+    };
+    const maxPlayers = getMaxPlayersForFormat('group-knockout', gkConfig);
+
+    await page.evaluate((limit) => {
+      const now = new Date().toISOString();
+      const makeList = (id: string, name: string, count: number) => ({
+        id,
+        name,
+        players: Array.from({ length: count }, (_, i) => ({ name: `Player ${i + 1}` })),
+        createdAt: now,
+        updatedAt: now,
+      });
+      window.localStorage.setItem(
+        'bracket-maker-player-lists',
+        JSON.stringify([
+          makeList('gk-over', 'GK Over Limit', limit + 1),
+          makeList('gk-max', 'GK At Limit', limit),
+        ])
+      );
+    }, maxPlayers);
+
+    await page.reload();
+    await page.getByLabel('Tournament Name').fill('Big Group Knockout');
+    await page.getByRole('button', { name: 'Group Stage + Knockout' }).click();
+
+    // One over max allowed is blocked for both draft and start
+    await page
+      .getByRole('combobox')
+      .filter({ hasText: 'Load saved list...' })
+      .selectOption({ label: `GK Over Limit (${maxPlayers + 1} players)` });
+    await expect(page.getByLabel('Number of Groups')).toHaveValue('4');
+    await expect(page.locator('main').getByRole('alert')).toBeVisible();
+
+    await page.getByRole('button', { name: 'Save Draft' }).click();
+    await expect(page.getByText(/This schedule projects .* exceeding the limit/)).toBeVisible();
+    await expect(page).toHaveURL(/\/tournament\/new$/);
+
+    await page.getByRole('button', { name: 'Create & Start Tournament' }).click();
+    await expect(page).toHaveURL(/\/tournament\/new$/);
+    const storedWhenBlocked = await page.evaluate(() =>
+      JSON.parse(window.localStorage.getItem('bracket-maker-tournaments') ?? '[]')
+    );
+    expect(storedWhenBlocked).toHaveLength(0);
+
+    // Exact max allowed creates, starts, persists, and survives a reload without being dropped
+    await page
+      .getByRole('combobox')
+      .filter({ hasText: 'Load saved list...' })
+      .selectOption({ label: `GK At Limit (${maxPlayers} players)` });
+    await expect(page.locator('main').getByRole('alert')).toHaveCount(0);
+    await page.getByRole('button', { name: 'Create & Start Tournament' }).click();
+    await expect(page).toHaveURL(/\/tournament\/[^/]+$/, { timeout: 30_000 });
+    await expect(statusBadge(page)).toHaveText('Status: active', { timeout: 45_000 });
+
+    const stored = await page.evaluate(() => {
+      const raw = window.localStorage.getItem('bracket-maker-tournaments');
+      return raw ? JSON.parse(raw) : [];
+    });
+    expect(stored).toHaveLength(1);
+    expect(stored[0].players).toHaveLength(maxPlayers);
+    expect(stored[0].matches).toHaveLength(5940);
+
+    // Reload verifies partitionTournaments keeps the started schedule readable
+    await page.reload();
+    await expect(statusBadge(page)).toHaveText('Status: active', { timeout: 30_000 });
+    await expect(page.getByRole('heading', { level: 1, name: 'Big Group Knockout' })).toBeVisible();
   });
 });
