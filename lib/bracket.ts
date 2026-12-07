@@ -1,5 +1,12 @@
 import type { Player, Match, Tournament, TournamentFormat, TournamentFormatConfig } from '@/types/tournament';
 import { isRoundComplete } from '@/lib/standings';
+import {
+  MAX_ROUND_ROBIN_PLAYERS,
+  checkProjectedScheduleSize,
+  formatProjectedScheduleError,
+  getMaxPlayersForFormat,
+  getSwissFixedMaxRounds,
+} from '@/lib/validators';
 
 // ============================================================================
 // UTILITY FUNCTIONS
@@ -61,6 +68,13 @@ export function generateBracket(
   format: TournamentFormat,
   config?: TournamentFormatConfig
 ): Match[] {
+  const scheduleError = checkProjectedScheduleSize(format, players.length, config);
+  if (scheduleError) {
+    throw new RangeError(
+      formatProjectedScheduleError(format, scheduleError, getMaxPlayersForFormat(format, config))
+    );
+  }
+
   switch (format) {
     case 'single-elimination':
       return generateSingleEliminationBracket(players);
@@ -449,8 +463,7 @@ export function isTournamentComplete(tournament: Tournament, matches: Match[]): 
         // Qualification mode ends with a single-elimination knockout
         return !!tournament.swissQualificationComplete && isSingleEliminationComplete(matches);
       }
-      const totalRounds =
-        tournament.formatConfig?.numberOfRounds || Math.ceil(Math.log2(tournament.players.length));
+      const totalRounds = getSwissFixedMaxRounds(tournament.players.length, tournament.formatConfig);
       const currentRound = tournament.currentSwissRound || 1;
       return currentRound >= totalRounds && isRoundComplete(matches, currentRound);
     }
@@ -473,6 +486,12 @@ export function isTournamentComplete(tournament: Tournament, matches: Match[]): 
 // ============================================================================
 
 export function generateRoundRobinBracket(players: Player[]): Match[] {
+  if (players.length > MAX_ROUND_ROBIN_PLAYERS) {
+    throw new RangeError(
+      `Round robin supports at most ${MAX_ROUND_ROBIN_PLAYERS} players (received ${players.length})`
+    );
+  }
+
   const seededPlayers = seedPlayers(players);
   const matches: Match[] = [];
   const n = seededPlayers.length;
@@ -743,6 +762,17 @@ export function generateGroupKnockoutBracket(
   players: Player[],
   config?: TournamentFormatConfig
 ): Match[] {
+  const scheduleError = checkProjectedScheduleSize('group-knockout', players.length, config);
+  if (scheduleError) {
+    throw new RangeError(
+      formatProjectedScheduleError(
+        'group-knockout',
+        scheduleError,
+        getMaxPlayersForFormat('group-knockout', config)
+      )
+    );
+  }
+
   const seededPlayers = seedPlayers(players);
   const groupCount = config?.groupCount || Math.min(4, Math.floor(seededPlayers.length / 2));
 

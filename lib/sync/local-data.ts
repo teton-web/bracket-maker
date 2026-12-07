@@ -1,10 +1,13 @@
 import type { PlayerList, Tournament } from '@/types/tournament';
-import { PlayerListSchema, partitionTournaments, validateTournament } from '@/lib/validators';
+import {
+  PlayerListSchema,
+  partitionPlayerLists,
+  partitionTournaments,
+  validateTournament,
+} from '@/lib/validators';
 import {
   SYNCED_DATA_APPLIED_EVENT,
   announceDataChange,
-  loadPlayerLists,
-  savePlayerLists,
   storageKeyFor,
 } from '@/lib/storage';
 import type { CollectionSyncState, LocalItem } from '@/lib/sync/engine';
@@ -50,12 +53,33 @@ function readJsonFrom(storage: MetaStorage, key: string): unknown {
   }
 }
 
+function extractRawIds(entries: readonly unknown[]): Set<string> {
+  const ids = new Set<string>();
+  for (const entry of entries) {
+    if (
+      entry &&
+      typeof entry === 'object' &&
+      !Array.isArray(entry) &&
+      typeof (entry as { id?: unknown }).id === 'string' &&
+      (entry as { id: string }).id.length > 0
+    ) {
+      ids.add((entry as { id: string }).id);
+    }
+  }
+  return ids;
+}
+
 /** Valid saved tournaments, serialized. Entries that fail validation are never synced. */
 export function readLocalTournaments(userId?: string | null): LocalItem[] {
   return partitionTournaments(readJson(storageKeyFor('tournaments', userId))).valid.map((t) => ({
     id: t.id,
     data: serializeTournament(t),
   }));
+}
+
+/** Ids of saved tournaments that failed validation and must be left untouched by sync. */
+export function readInvalidLocalTournamentIds(userId?: string | null): Set<string> {
+  return extractRawIds(partitionTournaments(readJson(storageKeyFor('tournaments', userId))).invalid);
 }
 
 /** The server copies this app can read, as tournaments, and the ids of the ones it can't. */
@@ -75,31 +99,51 @@ function parsePlayerList(data: unknown): PlayerList | null {
   return result.success ? result.data : null;
 }
 
-export function readLocalPlayerLists(userId?: string | null): LocalItem[] {
-  const raw = readJson(storageKeyFor('player-lists', userId));
-  if (!Array.isArray(raw)) return [];
-  const items: LocalItem[] = [];
-  for (const entry of raw) {
-    const list = parsePlayerList(entry);
-    if (list) items.push({ id: list.id, data: serializePlayerList(list) });
+function saveRawPlayerLists(entries: unknown[], userId?: string | null): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    window.localStorage.setItem(storageKeyFor('player-lists', userId), JSON.stringify(entries));
+    return true;
+  } catch (error) {
+    console.error('Failed to save player lists:', error);
+    return false;
   }
-  return items;
+}
+
+export function readLocalPlayerLists(userId?: string | null): LocalItem[] {
+  return partitionPlayerLists(readJson(storageKeyFor('player-lists', userId))).valid.map((list) => ({
+    id: list.id,
+    data: serializePlayerList(list),
+  }));
+}
+
+/** Ids of saved player lists that failed validation and must be left untouched by sync. */
+export function readInvalidLocalPlayerListIds(userId?: string | null): Set<string> {
+  return extractRawIds(partitionPlayerLists(readJson(storageKeyFor('player-lists', userId))).invalid);
 }
 
 /** Player lists for one storage scope (account or guest). */
 export function localPlayerListsFor(userId?: string | null): LocalCollection {
   return {
     read: () => readLocalPlayerLists(userId),
+    readInvalidIds: () => readInvalidLocalPlayerListIds(userId),
     apply({ upsert, remove }) {
       const rejected: string[] = [];
-      const byId = new Map(loadPlayerLists(userId).map((list) => [list.id, list]));
+      const { valid, invalid } = partitionPlayerLists(readJson(storageKeyFor('player-lists', userId)));
+      const invalidIds = extractRawIds(invalid);
+      const byId = new Map(valid.map((list) => [list.id, list]));
       for (const record of upsert) {
+        if (invalidIds.has(record.id)) continue;
         const list = parsePlayerList(record.data);
         if (list && list.id === record.id) byId.set(list.id, list);
         else rejected.push(record.id);
       }
-      for (const id of remove) byId.delete(id);
-      if (!savePlayerLists([...byId.values()], userId)) return { rejected, saved: false };
+      for (const id of remove) {
+        if (invalidIds.has(id)) continue;
+        byId.delete(id);
+      }
+      const nextEntries = [...[...byId.values()].map(serializePlayerList), ...invalid];
+      if (!saveRawPlayerLists(nextEntries, userId)) return { rejected, saved: false };
       announceDataChange(SYNCED_DATA_APPLIED_EVENT, 'player-lists', undefined, userId);
       return { rejected, saved: true };
     },

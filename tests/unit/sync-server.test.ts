@@ -1,10 +1,23 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, spyOn, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
+import { generateBracket } from '@/lib/bracket';
 import { deleteRecord, getRecord, listRecords, parseRevision, putRecord, validateSyncData } from '@/lib/sync/handlers';
 import { createMemorySyncStore } from '@/lib/sync/memory-store';
+import type { SyncStore } from '@/lib/sync/store';
 import { MAX_SYNC_BODY_BYTES, SYNC_USER_HEADER } from '@/lib/sync/types';
 import type { Revision } from '@/lib/sync/engine';
 import { sessionUserId } from '@/lib/auth/session-user';
+import {
+  MAX_PLAYER_LIST_PLAYERS,
+  MAX_ROUND_ROBIN_PLAYERS,
+  MAX_SWISS_CONFIGURED_ROUNDS,
+  MAX_TOURNAMENT_MATCHES,
+  MAX_TOURNAMENT_PLAYERS,
+  MAX_TOURNAMENT_TOTAL_ITEMS,
+  MatchSchema,
+  PlayerListEntrySchema,
+  PlayerSchema,
+} from '@/lib/validators';
 import { depsFor, playerListData, request, tournamentData } from './helpers/sync';
 
 // WCP bm-8: the sync API checks the session first (401), only accepts requests named for
@@ -260,6 +273,227 @@ describe('records', () => {
     expect(validateSyncData('player-lists', 'l1', playerListData('l2'))).toBeNull();
     expect(parseRevision('3', '2026-11-29T10:00:00Z')).toEqual({ version: 3, createdAt: '2026-11-29T10:00:00.000Z' });
     expect(parseRevision(null, '2026-11-29T10:00:00Z')).toBeNull();
+  });
+});
+
+describe('sync validation limits', () => {
+  function spyStoreDeps() {
+    let getStoreCalls = 0;
+    let dbCalls = 0;
+    const spyStore: SyncStore = {
+      list: async () => ((dbCalls++), []),
+      get: async () => ((dbCalls++), null),
+      insert: async () => ((dbCalls++), null),
+      update: async () => ((dbCalls++), null),
+      remove: async () => ((dbCalls++), false),
+    };
+    return {
+      deps: {
+        getUserId: async () => ALICE,
+        getStore: () => {
+          getStoreCalls++;
+          return spyStore;
+        },
+      },
+      getStoreCalls: () => getStoreCalls,
+      dbCalls: () => dbCalls,
+    };
+  }
+
+  test('rejects over-count payloads under 2 MB with 413 before element validation or store access', async () => {
+    const playerSpy = spyOn(PlayerSchema, 'safeParse');
+    const matchSpy = spyOn(MatchSchema, 'safeParse');
+    const entrySpy = spyOn(PlayerListEntrySchema, 'safeParse');
+    try {
+      const cases: Array<{ collection: 'tournaments' | 'player-lists'; id: string; data: unknown }> = [
+        {
+          collection: 'tournaments',
+          id: 't-over-players',
+          data: tournamentData('t-over-players', 'Over Players', {
+            players: Array(MAX_TOURNAMENT_PLAYERS + 1).fill(0),
+            matches: [],
+          }),
+        },
+        {
+          collection: 'tournaments',
+          id: 't-over-matches',
+          data: tournamentData('t-over-matches', 'Over Matches', {
+            matches: Array(50_000).fill(0),
+          }),
+        },
+        {
+          collection: 'tournaments',
+          id: 't-over-total',
+          data: tournamentData('t-over-total', 'Over Total', {
+            players: Array(MAX_TOURNAMENT_PLAYERS).fill(0),
+            matches: Array(MAX_TOURNAMENT_TOTAL_ITEMS - MAX_TOURNAMENT_PLAYERS + 1).fill(0),
+          }),
+        },
+        {
+          collection: 'player-lists',
+          id: 'l-over-players',
+          data: {
+            ...playerListData('l-over-players', 'Over List'),
+            players: Array(50_000).fill(0),
+          },
+        },
+      ];
+
+      for (const c of cases) {
+        const serialized = JSON.stringify({ data: c.data, base: null });
+        expect(Buffer.byteLength(serialized, 'utf8')).toBeLessThan(MAX_SYNC_BODY_BYTES);
+
+        const spy = spyStoreDeps();
+        const res = await putRecord(
+          spy.deps,
+          c.collection,
+          c.id,
+          new Request(`http://localhost${path(c.collection, c.id)}`, {
+            method: 'PUT',
+            body: serialized,
+            headers: { 'Content-Type': 'application/json', [SYNC_USER_HEADER]: ALICE },
+          })
+        );
+
+        expect(res.status).toBe(413);
+        expect(await res.json()).toEqual({ error: 'too-large' });
+        expect(spy.getStoreCalls()).toBe(0);
+        expect(spy.dbCalls()).toBe(0);
+      }
+
+      expect(playerSpy).toHaveBeenCalledTimes(0);
+      expect(matchSpy).toHaveBeenCalledTimes(0);
+      expect(entrySpy).toHaveBeenCalledTimes(0);
+    } finally {
+      playerSpy.mockRestore();
+      matchSpy.mockRestore();
+      entrySpy.mockRestore();
+    }
+  });
+
+  test('stops on the first invalid element for under-cap collections without accessing the store', async () => {
+    const matchSpy = spyOn(MatchSchema, 'safeParse');
+    const entrySpy = spyOn(PlayerListEntrySchema, 'safeParse');
+    try {
+      const spy = spyStoreDeps();
+      const badTournament = tournamentData('t-many-invalid', 'Invalid Matches', {
+        matches: Array(Math.min(5000, MAX_TOURNAMENT_MATCHES)).fill({}),
+      });
+      const tRes = await putRecord(
+        spy.deps,
+        'tournaments',
+        't-many-invalid',
+        request('PUT', path('tournaments', 't-many-invalid'), { data: badTournament, base: null }, ALICE)
+      );
+      expect(tRes.status).toBe(400);
+      expect(await tRes.json()).toEqual({ error: 'invalid-data' });
+      expect(matchSpy).toHaveBeenCalledTimes(1);
+      expect(spy.getStoreCalls()).toBe(0);
+      expect(spy.dbCalls()).toBe(0);
+
+      const badList = {
+        ...playerListData('l-many-invalid', 'Invalid List'),
+        players: Array(MAX_PLAYER_LIST_PLAYERS).fill({}),
+      };
+      const lRes = await putRecord(
+        spy.deps,
+        'player-lists',
+        'l-many-invalid',
+        request('PUT', path('player-lists', 'l-many-invalid'), { data: badList, base: null }, ALICE)
+      );
+      expect(lRes.status).toBe(400);
+      expect(await lRes.json()).toEqual({ error: 'invalid-data' });
+      expect(entrySpy).toHaveBeenCalledTimes(1);
+      expect(spy.getStoreCalls()).toBe(0);
+      expect(spy.dbCalls()).toBe(0);
+    } finally {
+      matchSpy.mockRestore();
+      entrySpy.mockRestore();
+    }
+  });
+
+  test('syncs the largest supported tournaments and player lists within body and collection limits', async () => {
+    const store = createMemorySyncStore();
+    const alice = client(depsFor(ALICE, store), ALICE);
+
+    // Max-size Round Robin (64 players, 63 rounds, 2,016 completed matches)
+    const rrPlayers = Array.from({ length: MAX_ROUND_ROBIN_PLAYERS }, (_, i) => ({
+      id: `rr-p${i + 1}`,
+      name: `Player ${i + 1}`,
+      seed: i + 1,
+    }));
+    const rrMatches = generateBracket(rrPlayers, 'round-robin').map((match) => ({
+      ...match,
+      player1Score: 2,
+      player2Score: 1,
+      winnerId: match.player1Id,
+    }));
+    const rrPayload = tournamentData('rr-max', 'Max Round Robin', {
+      format: 'round-robin',
+      status: 'completed',
+      completedAt: '2026-01-02T00:00:00.000Z',
+      players: rrPlayers,
+      matches: rrMatches,
+    });
+    expect(Buffer.byteLength(JSON.stringify({ data: rrPayload, base: null }), 'utf8')).toBeLessThan(MAX_SYNC_BODY_BYTES);
+    expect((await alice.put('tournaments', 'rr-max', rrPayload, null)).status).toBe(201);
+
+    // Largest supported Double Elimination (1,024 players, 2,047 matches)
+    const maxPlayers = Array.from({ length: MAX_TOURNAMENT_PLAYERS }, (_, i) => ({
+      id: `de-p${i + 1}`,
+      name: `Player ${i + 1}`,
+      seed: i + 1,
+    }));
+    const deMatches = generateBracket(maxPlayers, 'double-elimination');
+    const dePayload = tournamentData('de-max', 'Max Double Elimination', {
+      format: 'double-elimination',
+      status: 'active',
+      players: maxPlayers,
+      matches: deMatches,
+    });
+    expect(Buffer.byteLength(JSON.stringify({ data: dePayload, base: null }), 'utf8')).toBeLessThan(MAX_SYNC_BODY_BYTES);
+    expect((await alice.put('tournaments', 'de-max', dePayload, null)).status).toBe(201);
+
+    // Largest supported fixed-round Swiss (1,024 players, 10 rounds, 5,120 matches)
+    const swissMatches = [];
+    for (let round = 1; round <= MAX_SWISS_CONFIGURED_ROUNDS; round++) {
+      for (let i = 0; i < MAX_TOURNAMENT_PLAYERS / 2; i++) {
+        swissMatches.push({
+          id: `sw-r${round}-m${i + 1}`,
+          bracket: 'swiss' as const,
+          round,
+          position: i + 1,
+          player1Id: maxPlayers[i * 2].id,
+          player2Id: maxPlayers[i * 2 + 1].id,
+          player1Score: 2,
+          player2Score: 1,
+          winnerId: maxPlayers[i * 2].id,
+          isBye: false,
+          nextMatchId: null,
+          nextMatchPosition: null,
+          loserNextMatchId: null,
+          loserNextMatchPosition: null,
+        });
+      }
+    }
+    const swissPayload = tournamentData('swiss-max', 'Max Swiss', {
+      format: 'swiss',
+      formatConfig: { numberOfRounds: MAX_SWISS_CONFIGURED_ROUNDS },
+      status: 'completed',
+      completedAt: '2026-01-02T00:00:00.000Z',
+      currentSwissRound: MAX_SWISS_CONFIGURED_ROUNDS,
+      players: maxPlayers,
+      matches: swissMatches,
+    });
+    expect(Buffer.byteLength(JSON.stringify({ data: swissPayload, base: null }), 'utf8')).toBeLessThan(MAX_SYNC_BODY_BYTES);
+    expect((await alice.put('tournaments', 'swiss-max', swissPayload, null)).status).toBe(201);
+
+    // Largest supported Player List (1,024 players)
+    const maxList = {
+      ...playerListData('list-max', 'Max List'),
+      players: maxPlayers.map((p) => ({ name: p.name })),
+    };
+    expect((await alice.put('player-lists', 'list-max', maxList, null)).status).toBe(201);
   });
 });
 

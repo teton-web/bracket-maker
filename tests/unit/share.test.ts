@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, spyOn, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { createShare, listShares, revokeShare } from '@/lib/share/handlers';
 import { createMemoryShareStore } from '@/lib/share/memory-store';
@@ -22,8 +22,17 @@ import {
 } from '@/lib/share/leetlytics-guard';
 import { summarizeTournament } from '@/lib/share/summary';
 import { getTournamentWinner } from '@/lib/champion';
+import { putRecord } from '@/lib/sync/handlers';
 import { createMemorySyncStore } from '@/lib/sync/memory-store';
+import { SYNC_USER_HEADER } from '@/lib/sync/types';
 import { generateBracket, updateMatchResult } from '@/lib/bracket';
+import {
+  MAX_LEGACY_ROUND_ROBIN_PLAYERS,
+  MAX_ROUND_ROBIN_PLAYERS,
+  MAX_ROUND_ROBIN_ROUNDS,
+  MAX_TOURNAMENT_MATCHES,
+  PlayerSchema,
+} from '@/lib/validators';
 import type { Player, Tournament } from '@/types/tournament';
 import { tournamentData } from './helpers/sync';
 
@@ -217,6 +226,237 @@ describe('loadSharedTournament (/t/[slug])', () => {
     expect(ogResponse.status).toBe(404);
     expect(ogResponse.headers.get('cache-control')).toBe('no-store');
     expect(await ogResponse.text()).not.toContain('Stored Cup');
+  });
+
+  test('syncs, shares, and loads a max-size round-robin tournament', async () => {
+    const { sync, shares, deps } = setup();
+    const players: Player[] = Array.from({ length: MAX_ROUND_ROBIN_PLAYERS }, (_, i) => ({
+      id: `rr-p${i + 1}`,
+      name: `Player ${i + 1}`,
+      seed: i + 1,
+    }));
+    const matches = generateBracket(players, 'round-robin');
+    const payload = tournamentData('rr-max', 'Max Round Robin', {
+      format: 'round-robin',
+      status: 'active',
+      players,
+      matches,
+    });
+
+    const synced = await putRecord(
+      { getUserId: async () => ALICE, getStore: () => sync },
+      'tournaments',
+      'rr-max',
+      new Request('http://localhost/api/sync/tournaments/rr-max', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', [SYNC_USER_HEADER]: ALICE },
+        body: JSON.stringify({ data: payload, base: null }),
+      })
+    );
+    expect(synced.status).toBe(201);
+
+    const created = await createShare(deps(ALICE), post({ tournamentId: 'rr-max' }));
+    expect(created.status).toBe(201);
+    const { share } = await created.json();
+
+    const loaded = await loadSharedTournament(share.slug, () => shares);
+    expect(loaded).not.toBeNull();
+    expect(loaded?.players).toHaveLength(MAX_ROUND_ROBIN_PLAYERS);
+    expect(loaded?.matches).toHaveLength((MAX_ROUND_ROBIN_PLAYERS * (MAX_ROUND_ROBIN_PLAYERS - 1)) / 2);
+    expect(loaded?.matches.reduce((max, m) => Math.max(max, m.round), 0)).toBe(MAX_ROUND_ROBIN_ROUNDS);
+  });
+
+  test('keeps legacy round-robin and already-progressed Swiss shares readable and rejects over-count or unreachable rounds', async () => {
+    const { sync, shares, deps } = setup();
+
+    // Legacy 257-player round-robin with round 257 remains readable
+    const legacyRRPlayers = Array.from({ length: 257 }, (_, i) => ({
+      id: `p${i + 1}`,
+      name: `Player ${i + 1}`,
+      seed: i + 1,
+    }));
+    const legacyRR = tournamentData('rr-257', 'Legacy RR 257', {
+      format: 'round-robin',
+      status: 'active',
+      players: legacyRRPlayers,
+      matches: [
+        {
+          id: 'rr-r257-m1',
+          bracket: 'round-robin',
+          round: 257,
+          position: 1,
+          player1Id: 'p1',
+          player2Id: 'p2',
+          player1Score: null,
+          player2Score: null,
+          winnerId: null,
+          isBye: false,
+          nextMatchId: null,
+          nextMatchPosition: null,
+          loserNextMatchId: null,
+          loserNextMatchPosition: null,
+        },
+      ],
+    });
+    await sync.insert('tournaments', ALICE, { id: 'rr-257', name: 'Legacy RR 257', data: legacyRR });
+    const { share: rrShare } = await (await createShare(deps(ALICE), post({ tournamentId: 'rr-257' }))).json();
+    const loadedRR = await loadSharedTournament(rrShare.slug, () => shares);
+    expect(loadedRR?.matches[0].round).toBe(257);
+
+    // Legacy already-progressed Swiss above MAX_SWISS_CONFIGURED_ROUNDS stays readable without rewriting numberOfRounds
+    const legacySwiss = tournamentData('sw-12', 'Legacy Swiss 12', {
+      format: 'swiss',
+      formatConfig: { numberOfRounds: 12 },
+      status: 'active',
+      currentSwissRound: 11,
+      players: legacyRRPlayers.slice(0, 16),
+      matches: Array.from({ length: 11 }, (_, idx) => ({
+        id: `sw-r${idx + 1}`,
+        bracket: 'swiss',
+        round: idx + 1,
+        position: 1,
+        player1Id: 'p1',
+        player2Id: 'p2',
+        player1Score: 2,
+        player2Score: 1,
+        winnerId: 'p1',
+        isBye: false,
+        nextMatchId: null,
+        nextMatchPosition: null,
+        loserNextMatchId: null,
+        loserNextMatchPosition: null,
+      })),
+    });
+    await sync.insert('tournaments', ALICE, { id: 'sw-12', name: 'Legacy Swiss 12', data: legacySwiss });
+    const { share: swShare } = await (await createShare(deps(ALICE), post({ tournamentId: 'sw-12' }))).json();
+    const loadedSwiss = await loadSharedTournament(swShare.slug, () => shares);
+    expect(loadedSwiss?.formatConfig?.numberOfRounds).toBe(12);
+    expect(loadedSwiss?.currentSwissRound).toBe(11);
+
+    // Unreachable fixed-round Swiss round fails closed
+    const badSwiss = tournamentData('sw-bad', 'Bad Swiss', {
+      format: 'swiss',
+      formatConfig: { numberOfRounds: 3 },
+      status: 'active',
+      currentSwissRound: 4,
+      players: legacyRRPlayers.slice(0, 16),
+      matches: [
+        {
+          id: 'sw-r4',
+          bracket: 'swiss',
+          round: 4,
+          position: 1,
+          player1Id: 'p1',
+          player2Id: 'p2',
+          player1Score: null,
+          player2Score: null,
+          winnerId: null,
+          isBye: false,
+          nextMatchId: null,
+          nextMatchPosition: null,
+          loserNextMatchId: null,
+          loserNextMatchPosition: null,
+        },
+      ],
+    });
+    await sync.insert('tournaments', ALICE, { id: 'sw-bad', name: 'Bad Swiss', data: badSwiss });
+    const { share: badSwShare } = await (await createShare(deps(ALICE), post({ tournamentId: 'sw-bad' }))).json();
+    expect(await loadSharedTournament(badSwShare.slug, () => shares)).toBeNull();
+
+    // Over-count stored tournament fails closed without parsing elements
+    const overCount = tournamentData('t-over', 'Over Count', {
+      matches: Array(MAX_TOURNAMENT_MATCHES + 1).fill(0),
+    });
+    await sync.insert('tournaments', ALICE, { id: 't-over', name: 'Over Count', data: overCount });
+    const { share: overShare } = await (await createShare(deps(ALICE), post({ tournamentId: 't-over' }))).json();
+    const playerSpy = spyOn(PlayerSchema, 'safeParse');
+    try {
+      expect(await loadSharedTournament(overShare.slug, () => shares)).toBeNull();
+      expect(playerSpy).toHaveBeenCalledTimes(0);
+    } finally {
+      playerSpy.mockRestore();
+    }
+  });
+
+  test('loads legacy no-format round-robin shares up to MAX_LEGACY_ROUND_ROBIN_PLAYERS and rejects above', async () => {
+    const { sync, shares, deps } = setup();
+    const makePlayers = (count: number) =>
+      Array.from({ length: count }, (_, i) => ({
+        id: `p${i + 1}`,
+        name: `Player ${i + 1}`,
+        seed: i + 1,
+      }));
+    const makeRRMatches = (playerCount: number, count: number) => {
+      const maxRound = playerCount % 2 === 1 ? playerCount : playerCount - 1;
+      return Array.from({ length: count }, (_, i) => ({
+        id: `rr-m${i + 1}`,
+        bracket: 'round-robin',
+        round: (i % maxRound) + 1,
+        position: 1,
+        player1Id: 'p1',
+        player2Id: 'p2',
+        player1Score: null,
+        player2Score: null,
+        winnerId: null,
+        isBye: false,
+        nextMatchId: null,
+        nextMatchPosition: null,
+        loserNextMatchId: null,
+        loserNextMatchPosition: null,
+      }));
+    };
+
+    // Legacy 112-player no-format round-robin (6,216 matches > MAX_TOURNAMENT_MATCHES)
+    const legacy112: Record<string, unknown> = {
+      ...tournamentData('rr-no-fmt-112', 'Legacy No-Format 112', {
+        status: 'active',
+        players: makePlayers(112),
+        matches: makeRRMatches(112, (112 * 111) / 2),
+      }),
+    };
+    delete legacy112.format;
+    await sync.insert('tournaments', ALICE, { id: 'rr-no-fmt-112', name: 'Legacy No-Format 112', data: legacy112 });
+    const { share: share112 } = await (await createShare(deps(ALICE), post({ tournamentId: 'rr-no-fmt-112' }))).json();
+    const loaded112 = await loadSharedTournament(share112.slug, () => shares);
+    expect(loaded112).not.toBeNull();
+    expect(loaded112?.format).toBe('round-robin');
+    expect(loaded112?.matches).toHaveLength(6216);
+
+    // Legacy max-size no-format round-robin (512 players, round 511, > MAX_TOURNAMENT_MATCHES)
+    const legacy512: Record<string, unknown> = {
+      ...tournamentData('rr-no-fmt-512', 'Legacy No-Format 512', {
+        status: 'active',
+        players: makePlayers(MAX_LEGACY_ROUND_ROBIN_PLAYERS),
+        matches: makeRRMatches(MAX_LEGACY_ROUND_ROBIN_PLAYERS, MAX_TOURNAMENT_MATCHES + 500),
+      }),
+    };
+    delete legacy512.format;
+    await sync.insert('tournaments', ALICE, { id: 'rr-no-fmt-512', name: 'Legacy No-Format 512', data: legacy512 });
+    const { share: share512 } = await (await createShare(deps(ALICE), post({ tournamentId: 'rr-no-fmt-512' }))).json();
+    const loaded512 = await loadSharedTournament(share512.slug, () => shares);
+    expect(loaded512).not.toBeNull();
+    expect(loaded512?.format).toBe('round-robin');
+    expect(loaded512?.players).toHaveLength(MAX_LEGACY_ROUND_ROBIN_PLAYERS);
+    expect(loaded512?.matches).toHaveLength(MAX_TOURNAMENT_MATCHES + 500);
+
+    // Over MAX_LEGACY_ROUND_ROBIN_PLAYERS fails closed before element parsing
+    const overLegacy: Record<string, unknown> = {
+      ...tournamentData('rr-no-fmt-513', 'Legacy Over', {
+        status: 'active',
+        players: makePlayers(MAX_LEGACY_ROUND_ROBIN_PLAYERS + 1),
+        matches: makeRRMatches(MAX_LEGACY_ROUND_ROBIN_PLAYERS + 1, MAX_TOURNAMENT_MATCHES + 1),
+      }),
+    };
+    delete overLegacy.format;
+    await sync.insert('tournaments', ALICE, { id: 'rr-no-fmt-513', name: 'Legacy Over', data: overLegacy });
+    const { share: shareOver } = await (await createShare(deps(ALICE), post({ tournamentId: 'rr-no-fmt-513' }))).json();
+    const playerSpy = spyOn(PlayerSchema, 'safeParse');
+    try {
+      expect(await loadSharedTournament(shareOver.slug, () => shares)).toBeNull();
+      expect(playerSpy).toHaveBeenCalledTimes(0);
+    } finally {
+      playerSpy.mockRestore();
+    }
   });
 });
 

@@ -5,7 +5,10 @@ import { PlayerListManager } from '@/components/player/PlayerListManager';
 import { SyncProvider } from '@/components/sync/SyncProvider';
 import { TournamentProvider } from '@/contexts/TournamentContext';
 import { storageKeyFor } from '@/lib/storage';
+import { hashRecord } from '@/lib/sync/hash';
 import { createMemorySyncStore } from '@/lib/sync/memory-store';
+import { emptySyncMeta, syncMetaKey } from '@/lib/sync/meta';
+import { MAX_PLAYER_LIST_PLAYERS } from '@/lib/validators';
 import { inProcessApi, playerListData } from './helpers/sync';
 
 interface FakeEvent {
@@ -733,6 +736,118 @@ describe('PlayerListManager session scope isolation', () => {
       { id: 'bob-list-1', name: 'Bob League' },
     ]);
     expect(env.storage.getItem(storageKeyFor('player-lists', null))).toBeNull();
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  test('blocks saving an oversized player list with a visible alert and keeps sync from overwriting it', async () => {
+    const env = installBrowserEnv();
+    activeCleanup = env.cleanup;
+
+    const serverList = {
+      ...playerListData('alice-big', 'Big Roster'),
+      players: Array.from({ length: MAX_PLAYER_LIST_PLAYERS }, (_, i) => ({ name: `Player ${i + 1}` })),
+    };
+    const oversizedLocal = {
+      ...serverList,
+      name: 'Big Roster Local Copy',
+      players: [...serverList.players, { name: 'Player 1025' }],
+    };
+
+    const store = createMemorySyncStore();
+    const row = await store.insert('player-lists', 'alice', {
+      id: serverList.id,
+      name: serverList.name,
+      data: serverList,
+    });
+    const meta = emptySyncMeta();
+    meta.importChoice = 'declined';
+    meta.collections['player-lists'].tracked[serverList.id] = {
+      version: row!.version,
+      createdAt: row!.createdAt,
+      hash: hashRecord(serverList),
+    };
+    env.storage.setItem(syncMetaKey('alice'), JSON.stringify(meta));
+    env.storage.setItem(storageKeyFor('player-lists', 'alice'), JSON.stringify([oversizedLocal]));
+
+    const session = createSessionController({
+      data: { user: { id: 'alice' } },
+      isPending: false,
+    });
+
+    const root = createRoot(env.container as unknown as Element);
+    await act(async () => {
+      root.render(
+        createElement(
+          TournamentProvider,
+          { useSession: session.useSession },
+          createElement(
+            SyncProvider,
+            {
+              useSession: session.useSession,
+              createApi: (userId: string) =>
+                inProcessApi({ getUserId: async () => userId, getStore: () => store }, userId),
+            },
+            createElement(PlayerListManager)
+          )
+        )
+      );
+    });
+
+    // Wait for initial sync pass to finish
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+
+    // Sync must leave the oversized local copy untouched instead of pulling the older server list over it
+    const storedAfterSync = JSON.parse(
+      env.storage.getItem(storageKeyFor('player-lists', 'alice')) ?? '[]'
+    ) as { id: string; name: string; players: { name: string }[] }[];
+    expect(storedAfterSync).toHaveLength(1);
+    expect(storedAfterSync[0].name).toBe('Big Roster Local Copy');
+    expect(storedAfterSync[0].players).toHaveLength(MAX_PLAYER_LIST_PLAYERS + 1);
+    expect((await store.get('player-lists', 'alice', serverList.id))?.version).toBe(1);
+
+    // Opening the oversized list in edit mode shows a visible alert and blocks saving
+    await act(async () => {
+      clickElement(findButton(env.container, 'Big Roster Local Copy'));
+    });
+    await act(async () => {
+      clickElement(findButton(env.container, 'Edit'));
+    });
+
+    const findAlert = () =>
+      walkElements(env.container).find((el) => el.getAttribute?.('role') === 'alert');
+    expect(findAlert()?.textContent).toContain(`${MAX_PLAYER_LIST_PLAYERS}`);
+
+    await act(async () => {
+      clickElement(findButton(env.container, 'Update List'));
+    });
+    // Still editing and refused to overwrite storage with an oversized list
+    expect(findById(env.container, 'edit-list-title')?.textContent).toBe('Edit List');
+    expect(findAlert()?.textContent).toContain(`${MAX_PLAYER_LIST_PLAYERS}`);
+
+    // Removing one player brings the list back to MAX_PLAYER_LIST_PLAYERS and allows saving
+    const removeButton = walkElements(env.container).find(
+      (el) => el.tagName === 'BUTTON' && el.getAttribute?.('data-testid') === 'remove-player'
+    );
+    expect(removeButton).toBeDefined();
+    await act(async () => {
+      clickElement(removeButton!);
+    });
+    expect(findAlert()).toBeUndefined();
+
+    await act(async () => {
+      clickElement(findButton(env.container, 'Update List'));
+    });
+    expect(findById(env.container, 'edit-list-title')?.textContent).toBe('View List');
+
+    const storedAfterTrim = JSON.parse(
+      env.storage.getItem(storageKeyFor('player-lists', 'alice')) ?? '[]'
+    ) as { id: string; name: string; players: { name: string }[] }[];
+    expect(storedAfterTrim[0].players).toHaveLength(MAX_PLAYER_LIST_PLAYERS);
 
     await act(async () => {
       root.unmount();

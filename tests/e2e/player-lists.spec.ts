@@ -1,5 +1,6 @@
 import { expect, test } from '@playwright/test';
 import { addPlayers, captureDownload, resetApp } from '../fixtures/test-utils';
+import { MAX_PLAYER_LIST_PLAYERS } from '../../lib/validators';
 
 const savedList = (page: import('@playwright/test').Page, name: string) =>
   page.getByRole('button', { name: new RegExp(name) });
@@ -73,5 +74,52 @@ test.describe('Player lists', () => {
     await page.goto('/tournament/new');
     await page.getByRole('combobox').filter({ hasText: 'Load saved list...' }).selectOption({ label: 'Regulars (2 players)' });
     await expect(page.getByTestId('player-name')).toHaveText(['Ana', 'Ben']);
+  });
+
+  test('blocks adding or importing more than MAX_PLAYER_LIST_PLAYERS players', async ({ page }) => {
+    test.slow();
+    await page.evaluate((maxPlayers) => {
+      const now = new Date().toISOString();
+      window.localStorage.setItem(
+        'bracket-maker-player-lists',
+        JSON.stringify([
+          {
+            id: 'max-list',
+            name: 'Full Roster',
+            players: Array.from({ length: maxPlayers }, (_, i) => ({ name: `Player ${i + 1}` })),
+            createdAt: now,
+            updatedAt: now,
+          },
+        ])
+      );
+    }, MAX_PLAYER_LIST_PLAYERS);
+
+    await page.reload();
+    await savedList(page, 'Full Roster').click();
+    await page.getByRole('button', { name: 'Edit' }).click();
+
+    // Adding a 1,025th player is blocked with a visible error
+    await page.getByPlaceholder('Enter player name').fill('Player 1025');
+    await page.getByRole('button', { name: 'Add player' }).click();
+    await expect(page.locator('main').getByRole('alert')).toContainText(
+      `at most ${MAX_PLAYER_LIST_PLAYERS} players`
+    );
+
+    await page.getByRole('button', { name: 'Update List' }).click();
+    await expect(savedList(page, 'Full Roster')).toContainText(`${MAX_PLAYER_LIST_PLAYERS} players`);
+
+    // Importing a file with 1,025 players is rejected with a visible error
+    const oversizedCsv = ['name', ...Array.from({ length: MAX_PLAYER_LIST_PLAYERS + 1 }, (_, i) => `P${i + 1}`)].join(
+      '\n'
+    );
+    await page.locator('#import-file-input').setInputFiles({
+      name: 'too-big.csv',
+      mimeType: 'text/csv',
+      buffer: Buffer.from(oversizedCsv),
+    });
+    await expect(page.locator('main').getByRole('alert')).toContainText(
+      `at most ${MAX_PLAYER_LIST_PLAYERS} players`
+    );
+    await expect(savedList(page, 'Full Roster')).toContainText(`${MAX_PLAYER_LIST_PLAYERS} players`);
   });
 });

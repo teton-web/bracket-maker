@@ -27,6 +27,7 @@ import {
 import {
   localPlayerListsFor,
   migrateLegacyAccountStorage,
+  readInvalidLocalTournamentIds,
   readLocalPlayerLists,
   readLocalTournaments,
   tournamentsFromRecords,
@@ -194,6 +195,7 @@ export function SyncProvider({
     const locals: Record<SyncCollection, LocalCollection> = {
       tournaments: {
         read: () => readLocalTournaments(userId),
+        readInvalidIds: () => readInvalidLocalTournamentIds(userId),
         apply({ upsert, remove }) {
           const { tournaments, rejected } = tournamentsFromRecords(upsert);
           const saved = applyTournamentsRef.current({ upsert: tournaments, remove }, userId);
