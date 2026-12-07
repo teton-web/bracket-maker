@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { Modal } from '@/components/ui/Modal';
 import { Button } from '@/components/ui/Button';
@@ -13,6 +13,7 @@ interface BackupRestoreModalProps {
   isOpen: boolean;
   onClose: () => void;
   backup: BackupData;
+  expectedOwnerId: string | null;
   onRestoreComplete: () => void;
 }
 
@@ -20,20 +21,34 @@ export function BackupRestoreModal({
   isOpen,
   onClose,
   backup,
+  expectedOwnerId,
   onRestoreComplete,
 }: BackupRestoreModalProps) {
   const { userId } = useSync();
   const [restoreMode, setRestoreMode] = useState<'replace' | 'merge'>('merge');
   const [isRestoring, setIsRestoring] = useState(false);
+  const currentUserIdRef = useRef<string | null>(userId);
+  const accountMismatch = userId !== expectedOwnerId;
+
+  useEffect(() => {
+    currentUserIdRef.current = userId;
+    if (userId !== expectedOwnerId) {
+      onClose();
+    }
+  }, [userId, expectedOwnerId, onClose]);
 
   const tournamentCount = backup.data.tournaments.length;
   const playerListCount = backup.data.playerLists.length;
   const exportedDate = new Date(backup.exportedAt);
 
   const handleRestore = async () => {
+    if (currentUserIdRef.current !== expectedOwnerId || userId !== expectedOwnerId) {
+      onClose();
+      return;
+    }
     setIsRestoring(true);
     try {
-      restoreBackup(backup, restoreMode, userId);
+      restoreBackup(backup, restoreMode, expectedOwnerId);
       toast.success(
         restoreMode === 'replace'
           ? 'Backup restored successfully. All existing data has been replaced.'
@@ -148,7 +163,7 @@ export function BackupRestoreModal({
           <Button
             onClick={handleRestore}
             variant={restoreMode === 'replace' ? 'danger' : 'primary'}
-            disabled={isRestoring}
+            disabled={isRestoring || accountMismatch}
           >
             {isRestoring ? 'Restoring...' : 'Restore Backup'}
           </Button>

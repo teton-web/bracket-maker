@@ -393,6 +393,7 @@ export default function TournamentPage() {
             }}
             match={selectedMatch}
             players={tournament.players}
+            matches={tournament.matches}
             onSwapPlayers={handleSwapPlayers}
             onForceWinner={handleForceWinner}
           />

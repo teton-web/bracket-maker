@@ -4,6 +4,7 @@ import {
   noteLocalChanges,
   noteLocalDeletes,
   notePendingCreates,
+  type CollectionSyncState,
 } from '@/lib/sync/engine';
 import {
   contentHeldByOtherUsers,
@@ -67,20 +68,39 @@ function update(deps: SyncSessionDeps, change: (meta: SyncMeta) => SyncMeta): Sy
   return next;
 }
 
-/** Records already in this browser at sign-in that the import prompt would offer. */
-export function importCandidateIds(deps: SyncSessionDeps, collection: SyncCollection, meta = load(deps)): string[] {
+function legacyPendingCandidateIds(
+  deps: SyncSessionDeps,
+  collection: SyncCollection,
+  meta: SyncMeta
+): string[] {
+  const legacy = meta.collections[collection].legacyPending;
+  if (!legacy || legacy.length === 0) return [];
+  const legacySet = new Set(legacy);
   const source = deps.guestLocals ? deps.guestLocals[collection] : deps.locals[collection];
   return importCandidates(
     source.read(),
     meta.collections[collection],
     idsOwnedByOtherUsers(deps.storage, deps.userId, collection)
-  ).filter((id) => deps.baseline[collection].has(id));
+  ).filter((id) => legacySet.has(id));
 }
 
-/** The import offer, or null when the user answered already or there is nothing to offer. */
+/** Records already in this browser at sign-in that the import prompt would offer. */
+export function importCandidateIds(deps: SyncSessionDeps, collection: SyncCollection, meta = load(deps)): string[] {
+  if (meta.importChoice !== null) {
+    return legacyPendingCandidateIds(deps, collection, meta);
+  }
+  const source = deps.guestLocals ? deps.guestLocals[collection] : deps.locals[collection];
+  const legacySet = new Set(meta.collections[collection].legacyPending ?? []);
+  return importCandidates(
+    source.read(),
+    meta.collections[collection],
+    idsOwnedByOtherUsers(deps.storage, deps.userId, collection)
+  ).filter((id) => deps.baseline[collection].has(id) || legacySet.has(id));
+}
+
+/** The import offer, or null when the user answered already (with no pending legacy confirmations) or there is nothing to offer. */
 export function importOffer(deps: SyncSessionDeps): ImportOffer | null {
   const meta = load(deps);
-  if (meta.importChoice !== null) return null;
   const offer = {
     tournaments: importCandidateIds(deps, 'tournaments', meta).length,
     playerLists: importCandidateIds(deps, 'player-lists', meta).length,
@@ -91,11 +111,17 @@ export function importOffer(deps: SyncSessionDeps): ImportOffer | null {
 /** Keep this browser's pre-sign-in records local (and remember that for this user). */
 export function keepLocal(deps: SyncSessionDeps): void {
   update(deps, (meta) => {
-    let next: SyncMeta = { ...meta, importChoice: 'declined' };
+    let next: SyncMeta = { ...meta, importChoice: meta.importChoice ?? 'declined' };
     for (const collection of SYNC_COLLECTIONS) {
       const state = next.collections[collection];
-      const localOnly = [...new Set([...state.localOnly, ...importCandidateIds(deps, collection, next)])];
-      next = { ...next, collections: { ...next.collections, [collection]: { ...state, localOnly } } };
+      const candidates = importCandidateIds(deps, collection, meta);
+      const candidateSet = new Set(candidates);
+      const localOnly = [...new Set([...state.localOnly, ...candidates])];
+      const remainingLegacy = (state.legacyPending ?? []).filter((id) => !candidateSet.has(id));
+      const updatedState: CollectionSyncState = { ...state, localOnly };
+      if (remainingLegacy.length > 0) updatedState.legacyPending = remainingLegacy;
+      else delete updatedState.legacyPending;
+      next = { ...next, collections: { ...next.collections, [collection]: updatedState } };
     }
     return next;
   });
@@ -113,10 +139,10 @@ export function importAll(deps: SyncSessionDeps): boolean {
   const initial = load(deps);
   const importedByCollection: Partial<Record<SyncCollection, string[]>> = {};
 
-  if (deps.guestLocals) {
-    for (const collection of SYNC_COLLECTIONS) {
-      const candidateIds = importCandidateIds(deps, collection, initial);
-      if (candidateIds.length === 0) continue;
+  for (const collection of SYNC_COLLECTIONS) {
+    const candidateIds = importCandidateIds(deps, collection, initial);
+    if (candidateIds.length === 0) continue;
+    if (deps.guestLocals) {
       const candidateSet = new Set(candidateIds);
       const existingIds = new Set(deps.locals[collection].read().map((item) => item.id));
       const toCopy = deps.guestLocals[collection]
@@ -127,18 +153,22 @@ export function importAll(deps: SyncSessionDeps): boolean {
         const applied = deps.locals[collection].apply({ upsert: toCopy, remove: [] });
         if (!applied.saved) return false;
       }
-      importedByCollection[collection] = candidateIds;
     }
+    importedByCollection[collection] = candidateIds;
   }
 
   update(deps, (meta) => {
-    let next: SyncMeta = { ...meta, importChoice: 'imported' };
+    let next: SyncMeta = { ...meta, importChoice: meta.importChoice ?? 'imported' };
     for (const collection of SYNC_COLLECTIONS) {
       const ids = importedByCollection[collection];
       if (!ids || ids.length === 0) continue;
+      const idSet = new Set(ids);
       let state = notePendingCreates(next.collections[collection], ids);
       const imported = [...new Set([...(state.imported ?? []), ...ids])];
+      const remainingLegacy = (state.legacyPending ?? []).filter((id) => !idSet.has(id));
       state = { ...state, imported };
+      if (remainingLegacy.length > 0) state.legacyPending = remainingLegacy;
+      else delete state.legacyPending;
       next = { ...next, collections: { ...next.collections, [collection]: state } };
     }
     return next;
@@ -148,7 +178,25 @@ export function importAll(deps: SyncSessionDeps): boolean {
 
 /** At session start: a remembered "Keep on this device" also covers records from later guest sessions. */
 export function applyRememberedChoice(deps: SyncSessionDeps): void {
-  if (load(deps).importChoice === 'declined') keepLocal(deps);
+  if (load(deps).importChoice !== 'declined') return;
+  update(deps, (meta) => {
+    if (meta.importChoice !== 'declined') return meta;
+    let next: SyncMeta = meta;
+    for (const collection of SYNC_COLLECTIONS) {
+      const state = next.collections[collection];
+      const legacySet = new Set(state.legacyPending ?? []);
+      const source = deps.guestLocals ? deps.guestLocals[collection] : deps.locals[collection];
+      const regularCandidates = importCandidates(
+        source.read(),
+        state,
+        idsOwnedByOtherUsers(deps.storage, deps.userId, collection)
+      ).filter((id) => deps.baseline[collection].has(id) && !legacySet.has(id));
+      if (regularCandidates.length === 0) continue;
+      const localOnly = [...new Set([...state.localOnly, ...regularCandidates])];
+      next = { ...next, collections: { ...next.collections, [collection]: { ...state, localOnly } } };
+    }
+    return next;
+  });
 }
 
 /** Note a local change event (edits, deletes the user made, records created while signed in). */
@@ -176,6 +224,7 @@ export function recordLocalChange(deps: SyncSessionDeps, collection: SyncCollect
           (hasDedicatedWorkingCopy || meta.importChoice === 'imported' ? true : !deps.baseline[collection].has(id)) &&
           !state.tracked[id] &&
           !state.localOnly.includes(id) &&
+          !state.legacyPending?.includes(id) &&
           !ownedByOthers?.has(id)
       );
     state = notePendingCreates(state, created);
@@ -220,7 +269,13 @@ export async function runSyncPass(deps: SyncSessionDeps): Promise<SyncOutcome> {
         isActive: deps.isActive,
         shouldUpload: (id) => {
           const meta = load(deps);
-          if (exclude?.has(id) || meta.collections[collection].localOnly.includes(id)) return false;
+          if (
+            exclude?.has(id) ||
+            meta.collections[collection].localOnly.includes(id) ||
+            meta.collections[collection].legacyPending?.includes(id)
+          ) {
+            return false;
+          }
           if (meta.collections[collection].pending.includes(id)) return true;
           if (hasDedicatedWorkingCopy) return true;
           return meta.importChoice === 'imported' || !deps.baseline[collection].has(id);

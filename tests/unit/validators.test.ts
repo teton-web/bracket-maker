@@ -2,6 +2,7 @@ import { describe, expect, spyOn, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import {
   generateBracket,
+  generateGroupKnockoutBracket,
   generateKnockoutFromGroups,
   generateKnockoutFromSwiss,
   generateRoundRobinBracket,
@@ -11,6 +12,7 @@ import {
 import { countQualifiedPlayers, getPlayerRecord } from '@/lib/standings';
 import { validateSyncData } from '@/lib/sync/handlers';
 import {
+  MAX_GROUP_COUNT,
   MAX_LEGACY_ROUND_ROBIN_PLAYERS,
   MAX_MATCH_ROUND,
   MAX_PLAYER_LIST_PLAYERS,
@@ -121,7 +123,7 @@ describe('legacy tournaments without a format', () => {
       legacy('grand', [match('g1', 'grand-finals')]),
       legacy('rr', [match('r1', 'round-robin')]),
       legacy('swiss', [match('s1', 'swiss')]),
-      legacy('group', [match('g1', 'group'), match('w1', 'winners')]),
+      legacy('group', [{ ...match('g1', 'group'), groupId: 'group-1' }, match('w1', 'winners')]),
     ]);
     expect(Object.fromEntries(valid.map((t) => [t.id, t.format]))).toEqual({
       none: 'double-elimination',
@@ -1133,5 +1135,154 @@ describe('match round bounds', () => {
       matchSpy.mockRestore();
       entrySpy.mockRestore();
     }
+  });
+
+  test('validates group counts and group membership so inconsistent stored groups fail closed', () => {
+    const players = makePlayers(20);
+    const groupMatch = (id: string, groupId: string | undefined, p1: string, p2: string, winnerId: string | null = null) => ({
+      id,
+      bracket: 'group' as const,
+      round: 1,
+      position: 1,
+      player1Id: p1,
+      player2Id: p2,
+      player1Score: null,
+      player2Score: null,
+      winnerId,
+      isBye: false,
+      ...(groupId !== undefined ? { groupId } : {}),
+      nextMatchId: null,
+      nextMatchPosition: null,
+      loserNextMatchId: null,
+      loserNextMatchPosition: null,
+    });
+
+    // Valid 8-group tournament passes
+    const valid8 = {
+      ...validTournament,
+      format: 'group-knockout' as const,
+      formatConfig: { groupCount: MAX_GROUP_COUNT, advancePerGroup: 1 },
+      status: 'active' as const,
+      players,
+      matches: Array.from({ length: MAX_GROUP_COUNT }, (_, i) =>
+        groupMatch(`gm-${i + 1}`, `group-${i + 1}`, `p${i * 2 + 1}`, `p${i * 2 + 2}`)
+      ),
+    };
+    expect(TournamentSchema.safeParse(valid8).success).toBe(true);
+    expect(validateTournament(valid8)).not.toBeNull();
+
+    // Too many distinct groups (> MAX_GROUP_COUNT) fails closed in both strict and stored validation
+    const tooManyGroups = {
+      ...validTournament,
+      format: 'group-knockout' as const,
+      status: 'active' as const,
+      players,
+      matches: Array.from({ length: MAX_GROUP_COUNT + 1 }, (_, i) =>
+        groupMatch(`gm-${i + 1}`, `group-${i + 1}`, `p${i * 2 + 1}`, `p${i * 2 + 2}`)
+      ),
+    };
+    expect(TournamentSchema.safeParse(tooManyGroups).success).toBe(false);
+    expect(validateTournament(tooManyGroups)).toBeNull();
+
+    // More distinct groups than configured groupCount fails closed
+    const exceedsConfiguredGroups = {
+      ...validTournament,
+      format: 'group-knockout' as const,
+      formatConfig: { groupCount: 2, advancePerGroup: 1 },
+      status: 'active' as const,
+      players,
+      matches: [
+        groupMatch('gm-1', 'group-1', 'p1', 'p2'),
+        groupMatch('gm-2', 'group-2', 'p3', 'p4'),
+        groupMatch('gm-3', 'group-3', 'p5', 'p6'),
+      ],
+    };
+    expect(TournamentSchema.safeParse(exceedsConfiguredGroups).success).toBe(false);
+    expect(validateTournament(exceedsConfiguredGroups)).toBeNull();
+
+    // formatConfig.groupCount above MAX_GROUP_COUNT fails closed
+    const excessiveGroupConfig = {
+      ...validTournament,
+      format: 'group-knockout' as const,
+      formatConfig: { groupCount: MAX_GROUP_COUNT + 1, advancePerGroup: 1 },
+      status: 'draft' as const,
+      players,
+      matches: [],
+    };
+    expect(TournamentSchema.safeParse(excessiveGroupConfig).success).toBe(false);
+    expect(validateTournament(excessiveGroupConfig)).toBeNull();
+    expect(() =>
+      generateGroupKnockoutBracket(players, { groupCount: MAX_GROUP_COUNT + 1, advancePerGroup: 1 })
+    ).toThrow(RangeError);
+
+    // Missing or empty groupId fails closed
+    for (const badGroupId of [undefined, '', '   ']) {
+      const missingGroup = {
+        ...validTournament,
+        format: 'group-knockout' as const,
+        status: 'active' as const,
+        players,
+        matches: [groupMatch('gm-1', badGroupId, 'p1', 'p2')],
+      };
+      expect(TournamentSchema.safeParse(missingGroup).success).toBe(false);
+      expect(validateTournament(missingGroup)).toBeNull();
+    }
+
+    // Unknown player ID in group match fails closed
+    const unknownPlayer = {
+      ...validTournament,
+      format: 'group-knockout' as const,
+      status: 'active' as const,
+      players,
+      matches: [groupMatch('gm-1', 'group-1', 'p1', 'ghost-player')],
+    };
+    expect(TournamentSchema.safeParse(unknownPlayer).success).toBe(false);
+    expect(validateTournament(unknownPlayer)).toBeNull();
+
+    // Player appearing in two different groups fails closed
+    const duplicateGroupMember = {
+      ...validTournament,
+      format: 'group-knockout' as const,
+      status: 'active' as const,
+      players,
+      matches: [
+        groupMatch('gm-1', 'group-1', 'p1', 'p2'),
+        groupMatch('gm-2', 'group-2', 'p1', 'p3'),
+      ],
+    };
+    expect(TournamentSchema.safeParse(duplicateGroupMember).success).toBe(false);
+    expect(validateTournament(duplicateGroupMember)).toBeNull();
+
+    // Player.groupId conflicting with match.groupId fails closed
+    const conflictingPlayerGroup = {
+      ...validTournament,
+      format: 'group-knockout' as const,
+      status: 'active' as const,
+      players: players.map((p, idx) => (idx === 0 ? { ...p, groupId: 'group-2' } : p)),
+      matches: [groupMatch('gm-1', 'group-1', 'p1', 'p2')],
+    };
+    expect(TournamentSchema.safeParse(conflictingPlayerGroup).success).toBe(false);
+    expect(validateTournament(conflictingPlayerGroup)).toBeNull();
+
+    // Self-match and invalid winner fail closed
+    const selfMatch = {
+      ...validTournament,
+      format: 'group-knockout' as const,
+      status: 'active' as const,
+      players,
+      matches: [groupMatch('gm-1', 'group-1', 'p1', 'p1')],
+    };
+    expect(TournamentSchema.safeParse(selfMatch).success).toBe(false);
+    expect(validateTournament(selfMatch)).toBeNull();
+
+    const invalidWinner = {
+      ...validTournament,
+      format: 'group-knockout' as const,
+      status: 'active' as const,
+      players,
+      matches: [groupMatch('gm-1', 'group-1', 'p1', 'p2', 'p3')],
+    };
+    expect(TournamentSchema.safeParse(invalidWinner).success).toBe(false);
+    expect(validateTournament(invalidWinner)).toBeNull();
   });
 });

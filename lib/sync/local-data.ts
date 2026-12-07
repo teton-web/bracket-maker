@@ -191,8 +191,7 @@ function migrateCollection(
   userId: string,
   collection: SyncCollection,
   state: CollectionSyncState,
-  parseValidItem: (entry: unknown) => { id: string; data: Record<string, unknown> } | null,
-  now: () => number
+  parseValidItem: (entry: unknown) => { id: string; data: Record<string, unknown> } | null
 ): { migrated: boolean; nextState: CollectionSyncState; stateChanged: boolean } {
   const accountKey = storageKeyFor(collection, userId);
   const accountExists = storage.getItem(accountKey) !== null;
@@ -206,14 +205,12 @@ function migrateCollection(
     return { migrated: false, nextState: state, stateChanged: false };
   }
 
-  let existingRaw: unknown[] = [];
   const existingIds = new Set<string>();
   if (accountExists) {
     const parsedExisting = readJsonFrom(storage, accountKey);
     if (!Array.isArray(parsedExisting)) {
       return { migrated: false, nextState: state, stateChanged: false };
     }
-    existingRaw = parsedExisting;
     for (const entry of parsedExisting) {
       const parsed = parseValidItem(entry);
       if (parsed) existingIds.add(parsed.id);
@@ -230,7 +227,7 @@ function migrateCollection(
   }
 
   const toAdd: Record<string, unknown>[] = [];
-  const legacyPendingHashes: { id: string; hash: string }[] = [];
+  const deferredLegacyPending: string[] = [];
   const migratedEntries: { index: number; id: string; hash: string }[] = [];
   const seenIds = new Set<string>(existingIds);
 
@@ -247,47 +244,49 @@ function migrateCollection(
       continue;
     }
     if (isLegacyPendingWithoutHash(state, id, ownedByOthers)) {
+      // Unhashed legacy pending entries live in shared guest storage and require
+      // explicit owner confirmation before copying into the account working copy.
       seenIds.add(id);
-      toAdd.push(data);
-      legacyPendingHashes.push({ id, hash });
-      migratedEntries.push({ index: i, id, hash });
+      deferredLegacyPending.push(id);
     }
   }
 
-  if (toAdd.length === 0) {
+  if (toAdd.length === 0 && deferredLegacyPending.length === 0) {
     return { migrated: false, nextState: state, stateChanged: false };
   }
 
-  try {
-    storage.setItem(accountKey, JSON.stringify(accountExists ? [...existingRaw, ...toAdd] : toAdd));
-  } catch (error) {
-    console.error(`Could not migrate account ${collection}:`, error);
-    return { migrated: false, nextState: state, stateChanged: false };
-  }
-
-  // Remove the exact migrated source entries from the shared guest key so deleting the
-  // account copy later does not surface the old legacy copy again. Leave distinct
-  // guest-edited versions, guest-only records, unreadable entries, and entries held as
-  // unsynced by another account untouched.
-  const foreign = contentHeldByOtherUsers(storage, userId, collection);
-  const indicesToRemove = new Set<number>();
   const unremovedIds: string[] = [];
-  for (const entry of migratedEntries) {
-    if (foreign(entry.id, entry.hash) === 'unsynced') {
-      unremovedIds.push(entry.id);
-    } else {
-      indicesToRemove.add(entry.index);
-    }
-  }
-
-  if (indicesToRemove.size > 0) {
-    const remainingGuest = rawGuest.filter((_, index) => !indicesToRemove.has(index));
+  if (toAdd.length > 0) {
     try {
-      storage.setItem(guestKey, JSON.stringify(remainingGuest));
+      storage.setItem(accountKey, JSON.stringify(toAdd));
     } catch (error) {
-      console.error(`Could not remove migrated guest ${collection}:`, error);
-      for (const entry of migratedEntries) {
-        if (indicesToRemove.has(entry.index)) unremovedIds.push(entry.id);
+      console.error(`Could not migrate account ${collection}:`, error);
+      return { migrated: false, nextState: state, stateChanged: false };
+    }
+
+    // Remove the exact migrated source entries from the shared guest key so deleting the
+    // account copy later does not surface the old legacy copy again. Leave distinct
+    // guest-edited versions, guest-only records, unreadable entries, and entries held as
+    // unsynced by another account untouched.
+    const foreign = contentHeldByOtherUsers(storage, userId, collection);
+    const indicesToRemove = new Set<number>();
+    for (const entry of migratedEntries) {
+      if (foreign(entry.id, entry.hash) === 'unsynced') {
+        unremovedIds.push(entry.id);
+      } else {
+        indicesToRemove.add(entry.index);
+      }
+    }
+
+    if (indicesToRemove.size > 0) {
+      const remainingGuest = rawGuest.filter((_, index) => !indicesToRemove.has(index));
+      try {
+        storage.setItem(guestKey, JSON.stringify(remainingGuest));
+      } catch (error) {
+        console.error(`Could not remove migrated guest ${collection}:`, error);
+        for (const entry of migratedEntries) {
+          if (indicesToRemove.has(entry.index)) unremovedIds.push(entry.id);
+        }
       }
     }
   }
@@ -295,14 +294,15 @@ function migrateCollection(
   let nextState = state;
   let stateChanged = false;
 
-  if (legacyPendingHashes.length > 0) {
-    const timestamp = now();
+  if (deferredLegacyPending.length > 0) {
+    const deferredSet = new Set(deferredLegacyPending);
+    const pending = nextState.pending.filter((id) => !deferredSet.has(id));
     const changes = { ...nextState.changes };
-    for (const { id, hash } of legacyPendingHashes) {
-      const previous = changes[id];
-      changes[id] = { at: previous?.at ?? timestamp, hash };
+    for (const id of deferredLegacyPending) {
+      if (changes[id]?.hash === '') delete changes[id];
     }
-    nextState = { ...nextState, changes };
+    const legacyPending = [...new Set([...(nextState.legacyPending ?? []), ...deferredLegacyPending])];
+    nextState = { ...nextState, pending, changes, legacyPending };
     stateChanged = true;
   }
 
@@ -313,7 +313,7 @@ function migrateCollection(
   }
 
   return {
-    migrated: true,
+    migrated: toAdd.length > 0,
     nextState,
     stateChanged,
   };
@@ -321,20 +321,21 @@ function migrateCollection(
 
 /**
  * Migration for accounts that synced under older builds sharing the guest keys.
- * Copies records whose content matches this account's tracked hash or recorded change
- * hash into the account's dedicated working copy, and migrates unambiguously owned legacy
- * pending records that have no tracked or non-empty change hash while recording their hash.
+ * Copies only records whose content matches this account's tracked hash or recorded
+ * non-empty change hash into the account's dedicated working copy. Unhashed legacy
+ * pending records stay in guest storage and are flagged for explicit owner confirmation.
  * After the account write succeeds, removes the exact migrated guest source entries while
  * leaving distinct guest-edited versions and unrelated guest records intact.
  */
 export function migrateLegacyAccountStorage(
   storage: MetaStorage,
   userId: string,
-  now: () => number = Date.now
+  _now: () => number = Date.now
 ): {
   tournaments: boolean;
   playerLists: boolean;
 } {
+  void _now;
   const meta = loadSyncMeta(storage, userId);
 
   const tournamentsResult = migrateCollection(
@@ -345,8 +346,7 @@ export function migrateLegacyAccountStorage(
     (entry) => {
       const tournament = partitionTournaments([entry]).valid[0];
       return tournament ? { id: tournament.id, data: serializeTournament(tournament) } : null;
-    },
-    now
+    }
   );
 
   const playerListsResult = migrateCollection(
@@ -357,8 +357,7 @@ export function migrateLegacyAccountStorage(
     (entry) => {
       const list = parsePlayerList(entry);
       return list ? { id: list.id, data: serializePlayerList(list) } : null;
-    },
-    now
+    }
   );
 
   if (tournamentsResult.stateChanged || playerListsResult.stateChanged) {

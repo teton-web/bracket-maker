@@ -1,26 +1,42 @@
 import type { BeforeSendEvent } from '@vercel/analytics/react';
 
 const SHARE_PATH_PATTERN = /^\/t(?:\/|$)/i;
+const SENSITIVE_AUTH_PATH_PATTERN = /^\/(?:auth|account)(?:\/|$)/i;
 
-/** Whether a pathname belongs to the read-only share route tree (`/t` or `/t/[slug]...`). */
-export function isSharePath(pathname: string | null | undefined): boolean {
+function matchesPathPattern(pathname: string | null | undefined, pattern: RegExp): boolean {
   if (!pathname) return false;
-  if (SHARE_PATH_PATTERN.test(pathname)) return true;
+  if (pattern.test(pathname)) return true;
   try {
-    return SHARE_PATH_PATTERN.test(decodeURIComponent(pathname));
+    return pattern.test(decodeURIComponent(pathname));
   } catch {
     return false;
   }
 }
 
+/** Whether a pathname belongs to the read-only share route tree (`/t` or `/t/[slug]...`). */
+export function isSharePath(pathname: string | null | undefined): boolean {
+  return matchesPathPattern(pathname, SHARE_PATH_PATTERN);
+}
+
+/** Whether a pathname belongs to an auth or account route (`/auth`, `/auth/*`, `/account`, `/account/*`). */
+export function isSensitiveAuthPath(pathname: string | null | undefined): boolean {
+  return matchesPathPattern(pathname, SENSITIVE_AUTH_PATH_PATTERN);
+}
+
+/** Whether analytics scripts and telemetry must be excluded for the given pathname. */
+export function isAnalyticsExcludedPath(pathname: string | null | undefined): boolean {
+  return isSharePath(pathname) || isSensitiveAuthPath(pathname);
+}
+
 /**
  * Whether third-party analytics scripts may load for the given pathname.
- * Fails closed for missing pathnames, share routes (`/t` and `/t/*`), and the
- * prerendered `/_not-found` template (which can also serve unmatched `/t/*` URLs).
+ * Fails closed for missing pathnames, share routes (`/t` and `/t/*`), auth and
+ * account routes (`/auth/*`, `/account/*`), and the prerendered `/_not-found`
+ * template (which can also serve unmatched `/t/*` URLs).
  */
 export function shouldLoadAnalytics(pathname: string | null | undefined): boolean {
   if (!pathname || pathname === '/_not-found') return false;
-  return !isSharePath(pathname);
+  return !isAnalyticsExcludedPath(pathname);
 }
 
 /** Extract the pathname from a full URL or relative path for analytics filtering. */
@@ -34,24 +50,24 @@ function pathnameFromUrl(url: string): string | null {
 }
 
 /**
- * Analytics `beforeSend` filter that omits events for share-link routes so share slugs
- * are never sent to analytics.
+ * Analytics `beforeSend` filter that omits events for share, auth, and account
+ * routes so those URLs are never sent to analytics.
  */
 export function filterAnalyticsEvent(event: BeforeSendEvent): BeforeSendEvent | null {
   const pathname = pathnameFromUrl(event.url);
-  if (pathname === null || isSharePath(pathname)) return null;
+  if (pathname === null || isAnalyticsExcludedPath(pathname)) return null;
   return event;
 }
 
 /**
- * Compute a parameterized route pattern (e.g. `/tournament/[id]`) for non-share routes
- * so page-view tracking stays explicit without auto-tracking share URLs.
+ * Compute a parameterized route pattern (e.g. `/tournament/[id]`) for tracked routes
+ * so page-view tracking stays explicit without auto-tracking excluded URLs.
  */
 export function analyticsRouteFor(
   pathname: string | null,
   params: Record<string, string | string[] | undefined> | null
 ): { route: string; path: string } | null {
-  if (!pathname || isSharePath(pathname)) return null;
+  if (!pathname || isAnalyticsExcludedPath(pathname)) return null;
   if (!params) return { route: pathname, path: pathname };
   let route = pathname;
   for (const [key, value] of Object.entries(params)) {

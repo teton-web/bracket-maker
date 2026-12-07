@@ -6,6 +6,31 @@ import { summarizeTournament } from '@/lib/share/summary';
 export const OG_IMAGE_SIZE = { width: 1200, height: 630 };
 export const OG_IMAGE_ALT = 'Tournament bracket shared from Bracket Magic';
 
+const MAX_OG_NAME_LENGTH = 80;
+const MAX_OG_CHAMPION_LENGTH = 60;
+const MAX_OG_LABEL_LENGTH = 48;
+
+/**
+ * Normalize dynamic text to printable ASCII supported by the bundled local font so
+ * OG image rendering never triggers remote font/emoji lookups or fallback error logs.
+ */
+export function sanitizeOgText(input: string, maxLength: number, fallback = ''): string {
+  const normalized = input
+    .normalize('NFKD')
+    .replace(/\p{M}+/gu, '')
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/[\u201C\u201D]/g, '"')
+    .replace(/[\u2013\u2014]/g, '-')
+    .replace(/\u2026/g, '...')
+    .replace(/[^\x20-\x7E]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!normalized) return fallback;
+  if (normalized.length <= maxLength) return normalized;
+  return maxLength > 3 ? `${normalized.slice(0, maxLength - 3).trimEnd()}...` : normalized.slice(0, maxLength);
+}
+
 /**
  * The OG / Twitter card for /t/[slug]: name, format, and status or champion.
  * A revoked, unknown or unreadable link gets a plain 404 with no tournament data.
@@ -20,6 +45,16 @@ export async function renderShareImage(
     return new Response('Not found', { status: 404, headers: { 'Cache-Control': 'no-store' } });
   }
   const summary = summarizeTournament(tournament);
+  const titleText = sanitizeOgText(summary.name, MAX_OG_NAME_LENGTH, 'Shared Tournament');
+  const formatText = sanitizeOgText(summary.format, MAX_OG_LABEL_LENGTH, 'Tournament');
+  const statusText = sanitizeOgText(summary.status, MAX_OG_LABEL_LENGTH, 'In progress');
+  const championText = summary.champion ? sanitizeOgText(summary.champion, MAX_OG_CHAMPION_LENGTH) : '';
+  const footerText = summary.champion
+    ? championText
+      ? `Champion: ${championText}`
+      : 'Completed'
+    : statusText;
+
   return new ImageResponse(
     (
       <div
@@ -43,22 +78,22 @@ export async function renderShareImage(
           <div
             style={{
               display: 'flex',
-              fontSize: summary.name.length > 40 ? 64 : 84,
+              fontSize: titleText.length > 40 ? 64 : 84,
               fontWeight: 700,
               lineHeight: 1.05,
               maxWidth: 1050,
             }}
           >
-            {summary.name.length > 80 ? `${summary.name.slice(0, 77)}...` : summary.name}
+            {titleText}
           </div>
           <div style={{ display: 'flex', gap: 20, fontSize: 32, color: '#a0a0b0' }}>
-            <span>{summary.format}</span>
+            <span>{formatText}</span>
             <span>·</span>
             <span>{summary.players} players</span>
           </div>
         </div>
         <div style={{ display: 'flex', fontSize: 40, fontWeight: 700, color: summary.champion ? '#ffd700' : '#39ff14' }}>
-          {summary.champion ? `Champion: ${summary.champion}` : summary.status}
+          {footerText}
         </div>
       </div>
     ),

@@ -1,4 +1,4 @@
-import { isSharePath } from '@/lib/share/privacy';
+import { isAnalyticsExcludedPath, isSharePath } from '@/lib/share/privacy';
 
 const GUARDED_HISTORY_METHOD = Symbol('leetlytics-share-guard');
 
@@ -164,7 +164,12 @@ export interface LeetLyticsShareGuardOptions {
    */
   nativeReplaceState?: HistoryStateMethod;
   /**
-   * Milliseconds after forcing a share document navigation to release the latch
+   * Predicate identifying routes that require a clean document without analytics.
+   * Defaults to `isAnalyticsExcludedPath` (`/t/*`, `/auth/*`, `/account/*`).
+   */
+  isExcludedPath?: (pathname: string | null | undefined) => boolean;
+  /**
+   * Milliseconds after forcing an excluded document navigation to release the latch
    * if the current document remains mounted without firing `pagehide`.
    */
   navigationRecoveryMs?: number;
@@ -182,21 +187,33 @@ export interface LeetLyticsShareGuard {
 
 /**
  * Resolve a navigation URL against the current location and return its absolute
+ * href if and only if it targets a same-origin route excluded from analytics.
+ */
+export function resolveSameOriginExcludedUrl(
+  url: string | URL | null | undefined,
+  location: Pick<ShareGuardLocation, 'href' | 'origin'>,
+  isExcludedPath: (pathname: string | null | undefined) => boolean = isAnalyticsExcludedPath
+): string | null {
+  if (url == null || url === '') return null;
+  try {
+    const resolved = new URL(String(url), location.href);
+    if (resolved.origin !== location.origin) return null;
+    if (!isExcludedPath(resolved.pathname)) return null;
+    return resolved.href;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolve a navigation URL against the current location and return its absolute
  * href if and only if it targets a same-origin share route (`/t` or `/t/*`).
  */
 export function resolveSameOriginShareUrl(
   url: string | URL | null | undefined,
   location: Pick<ShareGuardLocation, 'href' | 'origin'>
 ): string | null {
-  if (url == null || url === '') return null;
-  try {
-    const resolved = new URL(String(url), location.href);
-    if (resolved.origin !== location.origin) return null;
-    if (!isSharePath(resolved.pathname)) return null;
-    return resolved.href;
-  } catch {
-    return null;
-  }
+  return resolveSameOriginExcludedUrl(url, location, isSharePath);
 }
 
 function findAnchorTarget(target: unknown): ShareGuardAnchor | null {
@@ -239,6 +256,7 @@ function buildLeetLyticsSelector(scriptId: string, scriptSrc: string): string {
  */
 export function createLeetLyticsShareGuard(options: LeetLyticsShareGuardOptions): LeetLyticsShareGuard {
   const { win, doc, scriptId, scriptSrc } = options;
+  const isExcludedPath = options.isExcludedPath ?? isAnalyticsExcludedPath;
   const nativeReplaceState =
     options.nativeReplaceState ??
     (typeof History !== 'undefined' ? History.prototype.replaceState : undefined);
@@ -348,7 +366,7 @@ export function createLeetLyticsShareGuard(options: LeetLyticsShareGuardOptions)
     clearPendingRecovery();
     removeNodes();
 
-    if (isSharePath(win.location.pathname) && nativeReplaceState) {
+    if (isExcludedPath(win.location.pathname) && nativeReplaceState) {
       try {
         nativeReplaceState.call(win.history, null, '', '/');
       } catch {
@@ -400,7 +418,7 @@ export function createLeetLyticsShareGuard(options: LeetLyticsShareGuardOptions)
         return;
       }
       if (isActive()) {
-        const targetHref = resolveSameOriginShareUrl(args[2], win.location);
+        const targetHref = resolveSameOriginExcludedUrl(args[2], win.location, isExcludedPath);
         if (targetHref) {
           forceDocumentNavigation(targetHref, mode);
           return;
@@ -424,7 +442,7 @@ export function createLeetLyticsShareGuard(options: LeetLyticsShareGuardOptions)
       event.stopImmediatePropagation();
       return;
     }
-    if (!isActive() || !isSharePath(win.location.pathname)) return;
+    if (!isActive() || !isExcludedPath(win.location.pathname)) return;
     event.stopImmediatePropagation();
     forceDocumentNavigation(win.location.href, 'replace');
   };
@@ -478,7 +496,7 @@ export function createLeetLyticsShareGuard(options: LeetLyticsShareGuardOptions)
     if ((anchor.target && anchor.target !== '_self') || anchor.hasAttribute('download')) {
       return;
     }
-    const targetHref = resolveSameOriginShareUrl(anchor.href, win.location);
+    const targetHref = resolveSameOriginExcludedUrl(anchor.href, win.location, isExcludedPath);
     if (!targetHref) return;
     event.preventDefault();
     event.stopImmediatePropagation();
@@ -496,12 +514,12 @@ export function createLeetLyticsShareGuard(options: LeetLyticsShareGuardOptions)
 
   function enforceForPathname(pathname: string | null | undefined): boolean {
     if (navigatingToShare || disposed || !isActive()) return false;
-    const shareLocation = isSharePath(win.location.pathname);
-    const sharePathname = isSharePath(pathname);
-    if (!shareLocation && !sharePathname) return false;
-    const targetHref = shareLocation
+    const excludedLocation = isExcludedPath(win.location.pathname);
+    const excludedPathname = isExcludedPath(pathname);
+    if (!excludedLocation && !excludedPathname) return false;
+    const targetHref = excludedLocation
       ? win.location.href
-      : resolveSameOriginShareUrl(pathname, win.location) ?? win.location.href;
+      : resolveSameOriginExcludedUrl(pathname, win.location, isExcludedPath) ?? win.location.href;
     forceDocumentNavigation(targetHref, 'replace');
     return true;
   }

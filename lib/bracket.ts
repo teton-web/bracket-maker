@@ -1,6 +1,7 @@
 import type { Player, Match, Tournament, TournamentFormat, TournamentFormatConfig } from '@/types/tournament';
 import { isRoundComplete } from '@/lib/standings';
 import {
+  MAX_GROUP_COUNT,
   MAX_ROUND_ROBIN_PLAYERS,
   checkProjectedScheduleSize,
   formatProjectedScheduleError,
@@ -762,6 +763,13 @@ export function generateGroupKnockoutBracket(
   players: Player[],
   config?: TournamentFormatConfig
 ): Match[] {
+  if (
+    config?.groupCount !== undefined &&
+    (!Number.isInteger(config.groupCount) || config.groupCount < 1 || config.groupCount > MAX_GROUP_COUNT)
+  ) {
+    throw new RangeError(`Group count must be an integer between 1 and ${MAX_GROUP_COUNT}`);
+  }
+
   const scheduleError = checkProjectedScheduleSize('group-knockout', players.length, config);
   if (scheduleError) {
     throw new RangeError(
@@ -833,23 +841,29 @@ export function generateKnockoutFromGroups(
   const advancePerGroup = config?.advancePerGroup || 2;
   const knockoutFormat = config?.knockoutFormat || 'single-elimination';
 
-  // Calculate standings for each group
-  const groupIds = [...new Set(groupMatches.map((m) => m.groupId).filter(Boolean))] as string[];
+  // Index matches by group and players by id once
+  const matchesByGroup = new Map<string, Match[]>();
+  for (const match of groupMatches) {
+    if (!match.groupId) continue;
+    const bucket = matchesByGroup.get(match.groupId);
+    if (bucket) bucket.push(match);
+    else matchesByGroup.set(match.groupId, [match]);
+  }
+  const playerById = new Map(players.map((p) => [p.id, p]));
   const advancingPlayers: Player[] = [];
 
-  groupIds.forEach((groupId) => {
-    const groupMatchList = groupMatches.filter((m) => m.groupId === groupId);
+  for (const groupMatchList of matchesByGroup.values()) {
     const standings = calculateGroupStandings(groupMatchList);
 
     // Take top N from this group
     const topPlayers = standings.slice(0, advancePerGroup);
     topPlayers.forEach((standing) => {
-      const player = players.find((p) => p.id === standing.playerId);
+      const player = playerById.get(standing.playerId);
       if (player) {
         advancingPlayers.push(player);
       }
     });
-  });
+  }
 
   // Seed advancing players (alternate from groups for balanced bracket)
   const seededAdvancing = advancingPlayers.map((p, idx) => ({

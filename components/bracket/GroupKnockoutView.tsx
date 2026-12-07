@@ -43,7 +43,11 @@ export function GroupKnockoutView({
   // Derive player groups from matches (since players don't have groupId)
   const playersByGroup = useMemo(() => {
     const groups = new Map<string, Set<string>>();
-    
+    const playerById = new Map<string, { player: Player; order: number }>();
+    for (let i = 0; i < players.length; i++) {
+      playerById.set(players[i].id, { player: players[i], order: i });
+    }
+
     // First, collect player IDs from group matches
     groupMatches.forEach((match) => {
       if (match.groupId) {
@@ -55,13 +59,18 @@ export function GroupKnockoutView({
       }
     });
 
-    // Convert to array of [groupId, Player[]]
+    // Convert to array of [groupId, Player[]] in linear time
     const result: [string, Player[]][] = [];
     Array.from(groups.entries())
       .sort((a, b) => a[0].localeCompare(b[0]))
       .forEach(([groupId, playerIds]) => {
-        const groupPlayers = players.filter((p) => playerIds.has(p.id));
-        result.push([groupId, groupPlayers]);
+        const entries: { player: Player; order: number }[] = [];
+        for (const id of playerIds) {
+          const entry = playerById.get(id);
+          if (entry) entries.push(entry);
+        }
+        entries.sort((a, b) => a.order - b.order);
+        result.push([groupId, entries.map((entry) => entry.player)]);
       });
 
     return result;

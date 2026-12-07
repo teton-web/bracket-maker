@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { restoreBackup, type BackupData } from '@/lib/backup';
+import { parseBackupFile, restoreBackup, type BackupData } from '@/lib/backup';
 import { runSyncPass, type SyncSessionDeps } from '@/lib/sync/coordinator';
 import { hashRecord } from '@/lib/sync/hash';
 import {
@@ -245,5 +245,82 @@ describe('signed-in backup restore sync bookkeeping', () => {
     });
     expect(meta.collections.tournaments.changes.t1).toBeUndefined();
     expect(meta.collections.tournaments.pending).toEqual([]);
+  });
+});
+
+describe('backup schema validation before storage writes', () => {
+  test('rejects malformed player lists and tournaments in parseBackupFile and in both restore modes with both storage keys intact', () => {
+    const env = installStorageEnv();
+    activeCleanup = env.cleanup;
+
+    const existingTournamentsRaw = JSON.stringify([tournamentData('orig-t1', 'Original Cup')]);
+    const existingListsRaw = JSON.stringify([playerListData('orig-l1', 'Original Roster')]);
+    env.storage.setItem(STORAGE_KEY, existingTournamentsRaw);
+    env.storage.setItem(PLAYER_LISTS_STORAGE_KEY, existingListsRaw);
+
+    const malformedPayloads: unknown[] = [
+      // Malformed player list with object name nested alongside a valid tournament and valid list
+      {
+        version: 1,
+        exportedAt: new Date(T0).toISOString(),
+        appName: 'bracket-maker',
+        data: {
+          tournaments: [tournamentData('new-t1', 'Incoming Cup')],
+          playerLists: [
+            playerListData('good-l1', 'Good Roster'),
+            {
+              id: 'bad-l1',
+              name: { nested: 'object-not-string' },
+              players: [{ name: 'Ann' }],
+              createdAt: new Date(T0).toISOString(),
+              updatedAt: new Date(T0).toISOString(),
+            },
+          ],
+        },
+      },
+      // Malformed player entry inside a player list
+      {
+        version: 1,
+        exportedAt: new Date(T0).toISOString(),
+        appName: 'bracket-maker',
+        data: {
+          tournaments: [tournamentData('new-t1', 'Incoming Cup')],
+          playerLists: [
+            {
+              id: 'bad-l2',
+              name: 'Bad Player Entry',
+              players: [{ name: { bad: 1 } }],
+              createdAt: new Date(T0).toISOString(),
+              updatedAt: new Date(T0).toISOString(),
+            },
+          ],
+        },
+      },
+      // Malformed tournament nested alongside a valid player list
+      {
+        version: 1,
+        exportedAt: new Date(T0).toISOString(),
+        appName: 'bracket-maker',
+        data: {
+          tournaments: [
+            {
+              ...tournamentData('bad-t1', 'Broken'),
+              name: { not: 'a string' },
+            },
+          ],
+          playerLists: [playerListData('good-l2', 'Incoming Roster')],
+        },
+      },
+    ];
+
+    for (const payload of malformedPayloads) {
+      expect(() => parseBackupFile(JSON.stringify(payload))).toThrow(/Invalid backup/);
+
+      for (const mode of ['replace', 'merge'] as const) {
+        expect(() => restoreBackup(payload as BackupData, mode, null, () => T0)).toThrow(/Failed to restore backup/);
+        expect(env.storage.getItem(STORAGE_KEY)).toBe(existingTournamentsRaw);
+        expect(env.storage.getItem(PLAYER_LISTS_STORAGE_KEY)).toBe(existingListsRaw);
+      }
+    }
   });
 });

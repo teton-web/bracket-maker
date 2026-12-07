@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import {
   MAX_AUTH_BODY_BYTES,
@@ -8,7 +9,7 @@ import {
 } from '@/lib/auth/route-handler';
 import { readBodyWithLimit, readTextWithLimit } from '@/lib/http/body-limit';
 import { isJsonContentType, isTrustedOrigin } from '@/lib/http/request-origin';
-import { MAX_SHARE_BODY_BYTES, createShare } from '@/lib/share/handlers';
+import { MAX_SHARE_BODY_BYTES, SHARE_USER_HEADER, createShare } from '@/lib/share/handlers';
 import { createMemoryShareStore } from '@/lib/share/memory-store';
 import type { ShareStore } from '@/lib/share/store';
 import { putRecord } from '@/lib/sync/handlers';
@@ -23,19 +24,22 @@ const ALICE = 'user-alice';
 function chunkedStream(chunkSize: number, totalChunks: number) {
   let pulled = 0;
   let cancelled = false;
-  const stream = new ReadableStream<Uint8Array>({
-    pull(controller) {
-      if (pulled >= totalChunks) {
-        controller.close();
-        return;
-      }
-      pulled++;
-      controller.enqueue(new Uint8Array(chunkSize).fill(0x61)); // 'a'
+  const stream = new ReadableStream<Uint8Array>(
+    {
+      pull(controller) {
+        if (pulled >= totalChunks) {
+          controller.close();
+          return;
+        }
+        pulled++;
+        controller.enqueue(new Uint8Array(chunkSize).fill(0x61)); // 'a'
+      },
+      cancel() {
+        cancelled = true;
+      },
     },
-    cancel() {
-      cancelled = true;
-    },
-  });
+    { highWaterMark: 0 }
+  );
   return {
     stream,
     get pulled() {
@@ -76,14 +80,14 @@ describe('streaming body byte limits', () => {
     expect(await readBodyWithLimit(multiByte, 16)).toEqual({ ok: false, reason: 'too-large' });
   });
 
-  test('cancels an oversized stream without Content-Length as soon as it crosses the limit', async () => {
+  test('stops reading an oversized stream without Content-Length as soon as it crosses the limit without cancelling the socket', async () => {
     const src = chunkedStream(1024, 500);
     const req = streamingRequest('http://localhost/test', 'POST', src.stream);
     expect(req.headers.get('content-length')).toBeNull();
 
     const result = await readBodyWithLimit(req, 4096);
     expect(result).toEqual({ ok: false, reason: 'too-large' });
-    expect(src.cancelled).toBe(true);
+    expect(src.cancelled).toBe(false);
     // Stopped immediately on the 5th 1 KiB chunk rather than reading all 500 chunks
     expect(src.pulled).toBeLessThanOrEqual(6);
   });
@@ -95,7 +99,116 @@ describe('streaming body byte limits', () => {
     const result = await readBodyWithLimit(req, 4096);
     expect(result).toEqual({ ok: false, reason: 'too-large' });
     expect(src.pulled).toBe(0);
-    expect(src.cancelled).toBe(true);
+    expect(src.cancelled).toBe(false);
+  });
+
+  test('delivers a client-visible 413 over a real Node HTTP server for chunked and declared over-limit bodies', () => {
+    const transpiled = new Bun.Transpiler({ loader: 'ts' }).transformSync(
+      readFileSync('lib/http/body-limit.ts', 'utf8')
+    );
+    const script = `
+      import http from 'node:http';
+      const modUrl = 'data:text/javascript;base64,' + Buffer.from(${JSON.stringify(transpiled)}).toString('base64');
+      const { readBodyWithLimit } = await import(modUrl);
+
+      const server = http.createServer(async (req, res) => {
+        const webReq = new Request('http://127.0.0.1' + req.url, {
+          method: req.method,
+          headers: req.headers,
+          body: req,
+          duplex: 'half',
+        });
+        const result = await readBodyWithLimit(webReq, 4096);
+        const status = result.ok ? 200 : result.reason === 'too-large' ? 413 : 400;
+        res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+        res.end(JSON.stringify(result.ok ? { bytes: result.bytes.byteLength } : { error: result.reason }));
+      });
+
+      await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const { port } = server.address();
+
+      const sendChunkedOverLimit = () => new Promise((resolve, reject) => {
+        const clientReq = http.request({
+          hostname: '127.0.0.1',
+          port,
+          path: '/chunked',
+          method: 'POST',
+          headers: { 'transfer-encoding': 'chunked' },
+        });
+        let settled = false;
+        clientReq.on('response', (res) => {
+          let body = '';
+          res.setEncoding('utf8');
+          res.on('data', (chunk) => { body += chunk; });
+          res.on('end', () => {
+            settled = true;
+            clientReq.destroy();
+            resolve({ status: res.statusCode, body });
+          });
+        });
+        clientReq.on('error', (err) => {
+          if (!settled) reject(err);
+        });
+        let written = 0;
+        const timer = setInterval(() => {
+          if (settled || clientReq.destroyed) {
+            clearInterval(timer);
+            return;
+          }
+          clientReq.write(Buffer.alloc(1024, 0x61));
+          written++;
+          if (written >= 24) {
+            clearInterval(timer);
+            clientReq.end();
+          }
+        }, 5);
+      });
+
+      const sendDeclaredOverLimit = () => new Promise((resolve, reject) => {
+        const clientReq = http.request({
+          hostname: '127.0.0.1',
+          port,
+          path: '/declared',
+          method: 'POST',
+          headers: { 'content-length': '999999' },
+        });
+        let settled = false;
+        clientReq.on('response', (res) => {
+          let body = '';
+          res.setEncoding('utf8');
+          res.on('data', (chunk) => { body += chunk; });
+          res.on('end', () => {
+            settled = true;
+            clientReq.destroy();
+            resolve({ status: res.statusCode, body });
+          });
+        });
+        clientReq.on('error', (err) => {
+          if (!settled) reject(err);
+        });
+        clientReq.write(Buffer.alloc(1024, 0x61));
+      });
+
+      const chunked = await sendChunkedOverLimit();
+      const declared = await sendDeclaredOverLimit();
+      server.close();
+      server.closeAllConnections?.();
+      process.stdout.write(JSON.stringify({ chunked, declared }));
+    `;
+
+    const run = spawnSync('node', ['--input-type=module', '-e', script], {
+      encoding: 'utf8',
+      timeout: 15_000,
+    });
+    expect(run.status).toBe(0);
+    const parsed = JSON.parse(run.stdout) as {
+      chunked: { status: number; body: string };
+      declared: { status: number; body: string };
+    };
+    expect(parsed.chunked.status).toBe(413);
+    expect(JSON.parse(parsed.chunked.body)).toEqual({ error: 'too-large' });
+    expect(parsed.declared.status).toBe(413);
+    expect(JSON.parse(parsed.declared.body)).toEqual({ error: 'too-large' });
   });
 });
 
@@ -125,7 +238,7 @@ describe('auth catch-all streaming byte limit', () => {
       expect(res.status).toBe(413);
       expect(await res.json()).toEqual({ error: 'too-large' });
       expect(upstreamCalled).toBe(false);
-      expect(src.cancelled).toBe(true);
+      expect(src.cancelled).toBe(false);
       expect(src.pulled).toBeLessThanOrEqual(Math.ceil(MAX_AUTH_BODY_BYTES / 8192) + 2);
     }
   });
@@ -205,7 +318,7 @@ describe('share and sync streaming byte limits', () => {
     expect(await res.json()).toEqual({ error: 'too-large' });
     expect(sessionCalled).toBe(false);
     expect(dbCalled).toBe(false);
-    expect(src.cancelled).toBe(true);
+    expect(src.cancelled).toBe(false);
     expect(src.pulled).toBeLessThanOrEqual(Math.ceil(MAX_SHARE_BODY_BYTES / 1024) + 2);
   });
 
@@ -231,7 +344,7 @@ describe('share and sync streaming byte limits', () => {
     expect(sessionCalled).toBe(false);
     expect(storeCalled).toBe(false);
     expect(src.pulled).toBe(0);
-    expect(src.cancelled).toBe(true);
+    expect(src.cancelled).toBe(false);
   });
 
   test('sync write returns 413 on oversized stream without Content-Length before session lookup or DB', async () => {
@@ -266,7 +379,7 @@ describe('share and sync streaming byte limits', () => {
     expect(await res.json()).toEqual({ error: 'too-large' });
     expect(sessionCalled).toBe(false);
     expect(dbCalled).toBe(false);
-    expect(src.cancelled).toBe(true);
+    expect(src.cancelled).toBe(false);
     expect(src.pulled).toBeLessThanOrEqual(Math.ceil(MAX_SYNC_BODY_BYTES / chunkSize) + 2);
   });
 
@@ -294,7 +407,7 @@ describe('share and sync streaming byte limits', () => {
     expect(sessionCalled).toBe(false);
     expect(storeCalled).toBe(false);
     expect(src.pulled).toBe(0);
-    expect(src.cancelled).toBe(true);
+    expect(src.cancelled).toBe(false);
   });
 });
 
@@ -324,6 +437,7 @@ describe('share creation origin and content-type validation', () => {
           Host: 'localhost:3000',
           'Sec-Fetch-Site': 'same-origin',
           'Content-Type': 'application/json',
+          [SHARE_USER_HEADER]: ALICE,
         },
         body: JSON.stringify({ tournamentId: 't1' }),
       })
@@ -338,6 +452,7 @@ describe('share creation origin and content-type validation', () => {
           Origin: 'https://app.example.com',
           Host: 'app.example.com',
           'Content-Type': 'application/json; charset=utf-8',
+          [SHARE_USER_HEADER]: ALICE,
         },
         body: JSON.stringify({ tournamentId: 't1' }),
       })
@@ -354,6 +469,7 @@ describe('share creation origin and content-type validation', () => {
           Host: 'app.example.com',
           'X-Forwarded-Proto': 'https',
           'Content-Type': 'application/json',
+          [SHARE_USER_HEADER]: ALICE,
         },
         body: JSON.stringify({ tournamentId: 't1' }),
       })
@@ -371,6 +487,7 @@ describe('share creation origin and content-type validation', () => {
           'X-Forwarded-Host': 'app.example.com',
           'X-Forwarded-Proto': 'https',
           'Content-Type': 'application/json',
+          [SHARE_USER_HEADER]: ALICE,
         },
         body: JSON.stringify({ tournamentId: 't1' }),
       })
@@ -387,6 +504,7 @@ describe('share creation origin and content-type validation', () => {
           Host: 'app.example.com',
           'X-Forwarded-Proto': 'https',
           'Content-Type': 'application/json',
+          [SHARE_USER_HEADER]: ALICE,
         },
         body: JSON.stringify({ tournamentId: 't1' }),
       })
@@ -403,6 +521,7 @@ describe('share creation origin and content-type validation', () => {
           'X-Forwarded-Host': 'app.example.com:443, edge-proxy.internal',
           'X-Forwarded-Proto': 'https, http',
           'Content-Type': 'application/json',
+          [SHARE_USER_HEADER]: ALICE,
         },
         body: JSON.stringify({ tournamentId: 't1' }),
       })
@@ -418,6 +537,7 @@ describe('share creation origin and content-type validation', () => {
           Origin: 'http://localhost:3000',
           Host: 'localhost:3000',
           'Content-Type': 'application/json',
+          [SHARE_USER_HEADER]: ALICE,
         },
         body: JSON.stringify({ tournamentId: 't1' }),
       })
@@ -435,7 +555,11 @@ describe('share creation origin and content-type validation', () => {
         deps,
         new Request('http://localhost/api/shares', {
           method: 'POST',
-          headers: { 'Sec-Fetch-Site': fetchSite, 'Content-Type': 'application/json' },
+          headers: {
+            'Sec-Fetch-Site': fetchSite,
+            'Content-Type': 'application/json',
+            [SHARE_USER_HEADER]: ALICE,
+          },
           body: JSON.stringify({ tournamentId: 't1' }),
         })
       );

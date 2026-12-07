@@ -11,6 +11,7 @@ interface MatchOverrideModalProps {
   onClose: () => void;
   match: Match;
   players: Player[];
+  matches?: Match[];
   onSwapPlayers: (player1Id: string | null, player2Id: string | null) => void;
   onForceWinner: (winnerId: string, isForfeited: boolean) => void;
 }
@@ -22,6 +23,7 @@ export function MatchOverrideModal({
   onClose,
   match,
   players,
+  matches,
   onSwapPlayers,
   onForceWinner,
 }: MatchOverrideModalProps) {
@@ -34,9 +36,25 @@ export function MatchOverrideModal({
   const player1 = players.find((p) => p.id === match.player1Id);
   const player2 = players.find((p) => p.id === match.player2Id);
 
-  // Get players that are available to swap in (not already in this match)
+  const excludedGroupPlayers = new Set<string>();
+  if (match.bracket === 'group' && match.groupId) {
+    for (const player of players) {
+      if (player.groupId && player.groupId !== match.groupId) {
+        excludedGroupPlayers.add(player.id);
+      }
+    }
+    if (matches) {
+      for (const m of matches) {
+        if (m.bracket !== 'group' || !m.groupId || m.groupId === match.groupId) continue;
+        if (m.player1Id) excludedGroupPlayers.add(m.player1Id);
+        if (m.player2Id) excludedGroupPlayers.add(m.player2Id);
+      }
+    }
+  }
+
+  // Get players that are available to swap in (not already in this match or another group)
   const getAvailablePlayers = (excludeId: string | null) => {
-    return players.filter(p => p.id !== excludeId);
+    return players.filter((p) => p.id !== excludeId && !excludedGroupPlayers.has(p.id));
   };
 
   const handleSwapPlayers = () => {

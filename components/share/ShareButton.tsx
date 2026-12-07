@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/Button';
@@ -8,7 +8,7 @@ import { Modal } from '@/components/ui/Modal';
 import { useSync } from '@/components/sync/SyncProvider';
 import { authClient } from '@/lib/auth/client';
 import { sessionUserId } from '@/lib/auth/session-user';
-import { sharePath } from '@/lib/share/slug';
+import { SHARE_USER_HEADER, sharePath } from '@/lib/share/slug';
 import type { ShareLink } from '@/lib/share/store';
 
 function shareUrl(slug: string) {
@@ -25,60 +25,103 @@ async function copyLink(slug: string) {
 }
 
 /** Create, copy and revoke links for a synced tournament the signed-in user owns. */
-function ShareLinks({ tournamentId }: { tournamentId: string }) {
+function ShareLinks({ tournamentId, userId }: { tournamentId: string; userId: string }) {
   const [links, setLinks] = useState<ShareLink[] | null>(null);
   const [loadError, setLoadError] = useState(false);
   const [busy, setBusy] = useState(false);
+  const activeScopeRef = useRef<{ active: boolean; userId: string; tournamentId: string }>({
+    active: true,
+    userId,
+    tournamentId,
+  });
 
   useEffect(() => {
-    let cancelled = false;
-    fetch(`/api/shares?tournamentId=${encodeURIComponent(tournamentId)}`, { cache: 'no-store' })
+    const scope = { active: true, userId, tournamentId };
+    activeScopeRef.current = scope;
+    const controller = new AbortController();
+
+    fetch(`/api/shares?tournamentId=${encodeURIComponent(tournamentId)}`, {
+      headers: { [SHARE_USER_HEADER]: userId },
+      credentials: 'same-origin',
+      cache: 'no-store',
+      signal: controller.signal,
+    })
       .then(async (response) => {
         if (!response.ok) throw new Error(`status ${response.status}`);
         return ((await response.json()) as { shares: ShareLink[] }).shares;
       })
       .then((shares) => {
-        if (!cancelled) setLinks(shares);
+        if (scope.active && activeScopeRef.current === scope) setLinks(shares);
       })
       .catch(() => {
-        if (!cancelled) setLoadError(true);
+        if (scope.active && activeScopeRef.current === scope) setLoadError(true);
       });
+
     return () => {
-      cancelled = true;
+      scope.active = false;
+      controller.abort();
     };
-  }, [tournamentId]);
+  }, [tournamentId, userId]);
 
   async function createLink() {
+    const scope = activeScopeRef.current;
+    if (!scope.active || scope.userId !== userId) return;
     setBusy(true);
     try {
       const response = await fetch('/api/shares', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          [SHARE_USER_HEADER]: userId,
+        },
+        credentials: 'same-origin',
+        cache: 'no-store',
         body: JSON.stringify({ tournamentId }),
       });
+      if (!scope.active || activeScopeRef.current !== scope) return;
       if (!response.ok) throw new Error(`status ${response.status}`);
       const { share } = (await response.json()) as { share: ShareLink };
+      if (!scope.active || activeScopeRef.current !== scope) return;
       setLinks((current) => [...(current ?? []), share]);
       toast.success('Share link created');
     } catch {
+      if (!scope.active || activeScopeRef.current !== scope) return;
       toast.error("Couldn't create a share link. Try again once the tournament has synced.");
     } finally {
-      setBusy(false);
+      if (scope.active && activeScopeRef.current === scope) {
+        setBusy(false);
+      }
     }
   }
 
   async function revokeLink(slug: string) {
+    const scope = activeScopeRef.current;
+    if (!scope.active || scope.userId !== userId) return;
     if (!window.confirm('Revoke this link? Anyone who opens it will see "not found".')) return;
+    if (!scope.active || activeScopeRef.current !== scope) return;
     setBusy(true);
     try {
-      const response = await fetch(`/api/shares/${encodeURIComponent(slug)}`, { method: 'DELETE' });
+      const response = await fetch('/api/shares', {
+        method: 'DELETE',
+        headers: {
+          'Content-Type': 'application/json',
+          [SHARE_USER_HEADER]: userId,
+        },
+        credentials: 'same-origin',
+        cache: 'no-store',
+        body: JSON.stringify({ slug }),
+      });
+      if (!scope.active || activeScopeRef.current !== scope) return;
       if (!response.ok && response.status !== 404) throw new Error(`status ${response.status}`);
       setLinks((current) => (current ?? []).filter((link) => link.slug !== slug));
       toast.success('Link revoked');
     } catch {
+      if (!scope.active || activeScopeRef.current !== scope) return;
       toast.error("Couldn't revoke the link. Try again.");
     } finally {
-      setBusy(false);
+      if (scope.active && activeScopeRef.current === scope) {
+        setBusy(false);
+      }
     }
   }
 
@@ -129,7 +172,7 @@ function ShareLinks({ tournamentId }: { tournamentId: string }) {
 function SharePanel({ tournamentId }: { tournamentId: string }) {
   const { data, isPending } = authClient.useSession();
   const userId = sessionUserId(data);
-  const { status, syncedTournamentIds } = useSync();
+  const { userId: syncUserId, status, syncedTournamentIds } = useSync();
 
   if (!userId) {
     if (isPending) return <p className="text-sm text-[var(--text-muted)]">Checking your account…</p>;
@@ -149,6 +192,10 @@ function SharePanel({ tournamentId }: { tournamentId: string }) {
     );
   }
 
+  if (syncUserId !== userId) {
+    return <p className="text-sm text-[var(--text-muted)]">Checking your account…</p>;
+  }
+
   if (!syncedTournamentIds.has(tournamentId)) {
     return (
       <p data-testid="share-hint" className="text-[var(--text-secondary)]">
@@ -161,7 +208,7 @@ function SharePanel({ tournamentId }: { tournamentId: string }) {
     );
   }
 
-  return <ShareLinks tournamentId={tournamentId} />;
+  return <ShareLinks key={`${userId}:${tournamentId}`} tournamentId={tournamentId} userId={userId} />;
 }
 
 /** Share button for the tournament page; the dialog explains what guests need to do. */

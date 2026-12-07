@@ -2,6 +2,11 @@
 export const SHARE_SLUG_BYTES = 16;
 /** 16 bytes in unpadded base64url are always 22 characters. */
 export const SHARE_SLUG_PATTERN = /^[A-Za-z0-9_-]{22}$/;
+/**
+ * Every share API request names the account that initiated it; the server rejects
+ * a mismatch with 403 before accessing the store or looking up the tournament.
+ */
+export const SHARE_USER_HEADER = 'x-share-user';
 
 function base64Url(bytes: Uint8Array): string {
   let binary = '';
