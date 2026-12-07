@@ -664,7 +664,7 @@ function createTournamentFormatConfigSchema(maxSwissConfiguredRounds: number) {
       numberOfRounds: z.number().int().min(1).max(maxSwissConfiguredRounds).optional(),
       winsToQualify: z.number().int().min(1).max(MAX_MATCH_ROUND).optional(),
       qualifyingPlayers: z.number().int().positive().optional(),
-      groupCount: z.number().int().positive().optional(),
+      groupCount: z.number().int().min(1).max(MAX_GROUP_COUNT).optional(),
       playersPerGroup: z.number().int().positive().optional(),
       advancePerGroup: z.number().int().positive().optional(),
       knockoutFormat: z.enum(['single-elimination', 'double-elimination']).optional(),
@@ -731,6 +731,39 @@ function createTournamentSchema(options: { allowLegacy: boolean }) {
         }
       }
 
+      const playerIds = format === 'group-knockout' ? new Set(data.players.map((p) => p.id)) : null;
+      const maxAllowedGroups =
+        format === 'group-knockout'
+          ? Math.min(MAX_GROUP_COUNT, data.formatConfig?.groupCount ?? MAX_GROUP_COUNT)
+          : 0;
+      const distinctGroups = format === 'group-knockout' ? new Set<string>() : null;
+      const playerGroup = format === 'group-knockout' ? new Map<string, string>() : null;
+
+      if (format === 'group-knockout' && distinctGroups && playerGroup) {
+        for (let i = 0; i < data.players.length; i++) {
+          const player = data.players[i];
+          if (player.groupId === undefined) continue;
+          if (player.groupId.trim().length === 0) {
+            ctx.addIssue({
+              code: 'custom',
+              path: ['players', i, 'groupId'],
+              message: 'Player groupId must be a non-empty string',
+            });
+            return;
+          }
+          distinctGroups.add(player.groupId);
+          if (distinctGroups.size > maxAllowedGroups) {
+            ctx.addIssue({
+              code: 'custom',
+              path: ['players', i, 'groupId'],
+              message: `Group count exceeds maximum ${maxAllowedGroups}`,
+            });
+            return;
+          }
+          playerGroup.set(player.id, player.groupId);
+        }
+      }
+
       for (let i = 0; i < data.matches.length; i++) {
         const match = data.matches[i];
         if (
@@ -763,6 +796,67 @@ function createTournamentSchema(options: { allowLegacy: boolean }) {
             message: `Match round ${match.round} exceeds maximum ${maxRound} for ${format} (${match.bracket})`,
           });
           return;
+        }
+
+        if (format === 'group-knockout' && match.bracket === 'group' && playerIds && distinctGroups && playerGroup) {
+          if (typeof match.groupId !== 'string' || match.groupId.trim().length === 0) {
+            ctx.addIssue({
+              code: 'custom',
+              path: ['matches', i, 'groupId'],
+              message: 'Group match requires a non-empty groupId',
+            });
+            return;
+          }
+          distinctGroups.add(match.groupId);
+          if (distinctGroups.size > maxAllowedGroups) {
+            ctx.addIssue({
+              code: 'custom',
+              path: ['matches', i, 'groupId'],
+              message: `Group count exceeds maximum ${maxAllowedGroups}`,
+            });
+            return;
+          }
+          if (match.player1Id !== null && match.player2Id !== null && match.player1Id === match.player2Id) {
+            ctx.addIssue({
+              code: 'custom',
+              path: ['matches', i],
+              message: 'Group match cannot pair a player against themselves',
+            });
+            return;
+          }
+          for (const participantId of [match.player1Id, match.player2Id]) {
+            if (participantId === null) continue;
+            if (!playerIds.has(participantId)) {
+              ctx.addIssue({
+                code: 'custom',
+                path: ['matches', i],
+                message: 'Group match references an unknown player',
+              });
+              return;
+            }
+            const assignedGroup = playerGroup.get(participantId);
+            if (assignedGroup !== undefined && assignedGroup !== match.groupId) {
+              ctx.addIssue({
+                code: 'custom',
+                path: ['matches', i, 'groupId'],
+                message: 'Player belongs to multiple groups',
+              });
+              return;
+            }
+            playerGroup.set(participantId, match.groupId);
+          }
+          if (
+            match.winnerId !== null &&
+            match.winnerId !== match.player1Id &&
+            match.winnerId !== match.player2Id
+          ) {
+            ctx.addIssue({
+              code: 'custom',
+              path: ['matches', i, 'winnerId'],
+              message: 'Group match winner must be one of the match participants',
+            });
+            return;
+          }
         }
       }
     });

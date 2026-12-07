@@ -567,6 +567,33 @@ function TournamentProviderInner({
     const tournament = findTournament(tournamentId);
     if (!tournament) return;
 
+    const targetMatch = tournament.matches.find((m) => m.id === matchId);
+    if (targetMatch && targetMatch.bracket === 'group' && targetMatch.groupId) {
+      if (player1Id !== null && player2Id !== null && player1Id === player2Id) {
+        toast.error('Cannot assign the same player to both slots');
+        return;
+      }
+      const playerIds = new Set(tournament.players.map((p) => p.id));
+      const otherGroupPlayers = new Set<string>();
+      for (const player of tournament.players) {
+        if (player.groupId && player.groupId !== targetMatch.groupId) {
+          otherGroupPlayers.add(player.id);
+        }
+      }
+      for (const m of tournament.matches) {
+        if (m.bracket !== 'group' || !m.groupId || m.groupId === targetMatch.groupId) continue;
+        if (m.player1Id) otherGroupPlayers.add(m.player1Id);
+        if (m.player2Id) otherGroupPlayers.add(m.player2Id);
+      }
+      for (const pid of [player1Id, player2Id]) {
+        if (pid === null) continue;
+        if (!playerIds.has(pid) || otherGroupPlayers.has(pid)) {
+          toast.error('Players in a group match must belong to that group');
+          return;
+        }
+      }
+    }
+
     const updatedMatches = overrideMatchPlayersLib(
       tournament.matches,
       matchId,
