@@ -21,11 +21,12 @@ export function isDeclaredContentLengthOverLimit(request: Request, maxBytes: num
 
 /**
  * Streams `request.body` while enforcing an exact byte cap before buffering or parsing.
- * Cancels the stream immediately as soon as the byte count crosses `maxBytes`.
+ * Stops reading as soon as the byte count crosses `maxBytes` without cancelling the
+ * underlying request stream, so HTTP servers on Node can still flush a 413 response
+ * before closing the socket.
  */
 export async function readBodyWithLimit(request: Request, maxBytes: number): Promise<BodyReadResult> {
   if (isDeclaredContentLengthOverLimit(request, maxBytes)) {
-    await request.body?.cancel().catch(() => {});
     return { ok: false, reason: 'too-large' };
   }
 
@@ -44,13 +45,11 @@ export async function readBodyWithLimit(request: Request, maxBytes: number): Pro
       if (!value || value.byteLength === 0) continue;
       total += value.byteLength;
       if (total > maxBytes) {
-        await reader.cancel().catch(() => {});
         return { ok: false, reason: 'too-large' };
       }
       chunks.push(value);
     }
   } catch {
-    await reader.cancel().catch(() => {});
     return { ok: false, reason: 'read-error' };
   } finally {
     reader.releaseLock();
