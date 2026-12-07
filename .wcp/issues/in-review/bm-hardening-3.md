@@ -66,3 +66,5 @@ Verified locally on `bm-hardening-3`:
 - 2026-12-07 09:15 MST: Codex round 1 on PR #13: 2 P1 + 1 P2 (group-knockout size, legacy format inference, oversized player-list edit); agy fixing.
 
 - 2026-12-07 09:40 MST: PR #13 round 1 fixes committed on `bm-hardening-3` (`3a67df8`): added projected schedule-size validation across every format in creation, draft start, progression, and bracket generation; added O(1) legacy no-format round-robin detection before collection-count pre-checks; enforced `MAX_PLAYER_LIST_PLAYERS` in player-list editor/add/import/save flows and preserved invalid/oversized local records in sync without overwriting them. Verified: lint 0 errors, typecheck + test:typecheck passed, unit 262 passed (0 failed), build passed without DB/auth env, Chromium E2E 100/101 + 6/6 on `tests/e2e/player-lists.spec.ts` rerun (all 101 passing).
+
+- 2026-12-07 09:55 MST: PR #13 merged into dev (35fd257). Codex round 2 clean.
