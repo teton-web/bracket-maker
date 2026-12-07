@@ -10,14 +10,27 @@ acceptance: Fixed-round Swiss rejects unreachable rounds while already-progresse
 files:
   - lib/validators.ts
   - lib/bracket.ts
+  - lib/storage.ts
+  - lib/backup.ts
+  - lib/sync/handlers.ts
+  - lib/sync/engine.ts
+  - lib/sync/runner.ts
+  - lib/sync/local-data.ts
+  - lib/sync/coordinator.ts
   - contexts/TournamentContext.tsx
   - app/tournament/new/page.tsx
-  - lib/sync/handlers.ts
+  - components/player/PlayerForm.tsx
+  - components/player/PlayerListManager.tsx
+  - components/player/ImportExportButtons.tsx
+  - components/sync/SyncProvider.tsx
   - tests/unit/validators.test.ts
   - tests/unit/bracket.test.ts
   - tests/unit/sync-server.test.ts
+  - tests/unit/sync-engine.test.ts
+  - tests/unit/player-list-manager.test.ts
   - tests/unit/share.test.ts
   - tests/e2e/tournament-creation.spec.ts
+  - tests/e2e/player-lists.spec.ts
 created: "2026-12-07T15:15:00Z"
 commit: "3adb3f6"
 reason: ""
@@ -47,3 +60,9 @@ Verified locally on `bm-hardening-3`:
 - `bun test`: 255 passed, 0 failed (baseline 245; +10 new unit tests).
 - `DATABASE_URL="" NEON_AUTH_BASE_URL="" NEON_AUTH_COOKIE_SECRET="" bun run build`: passed.
 - `DATABASE_URL="" bun run test --project=chromium --workers=2 --reporter=line`: 99 passed, 0 failed (baseline 98; +1 new E2E test).
+
+- 2026-12-07 09:10 MST: pushed bm-hardening-3, opened PR #13 into dev; waiting on review.
+
+- 2026-12-07 09:15 MST: Codex round 1 on PR #13: 2 P1 + 1 P2 (group-knockout size, legacy format inference, oversized player-list edit); agy fixing.
+
+- 2026-12-07 09:40 MST: PR #13 round 1 fixes committed on `bm-hardening-3` (`3a67df8`): added projected schedule-size validation across every format in creation, draft start, progression, and bracket generation; added O(1) legacy no-format round-robin detection before collection-count pre-checks; enforced `MAX_PLAYER_LIST_PLAYERS` in player-list editor/add/import/save flows and preserved invalid/oversized local records in sync without overwriting them. Verified: lint 0 errors, typecheck + test:typecheck passed, unit 262 passed (0 failed), build passed without DB/auth env, Chromium E2E 100/101 + 6/6 on `tests/e2e/player-lists.spec.ts` rerun (all 101 passing).
