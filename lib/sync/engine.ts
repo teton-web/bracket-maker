@@ -61,6 +61,8 @@ export interface CollectionSyncState {
   pending: string[];
   /** Guest record ids this account has already imported into its own working copy */
   imported?: string[];
+  /** Legacy unhashed pending record ids awaiting owner confirmation before account import */
+  legacyPending?: string[];
 }
 
 /**
@@ -221,12 +223,14 @@ export function mergeConcurrentNotes(
     if (!current || change.at >= current.at) changes[id] = change;
   }
   const imported = during.imported ?? result.imported;
+  const legacyPending = during.legacyPending ?? result.legacyPending;
   return {
     ...result,
     changes,
     pending,
     localOnly: during.localOnly,
     ...(imported && imported.length > 0 ? { imported } : {}),
+    ...(legacyPending && legacyPending.length > 0 ? { legacyPending } : {}),
   };
 }
 

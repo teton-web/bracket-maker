@@ -62,6 +62,8 @@ interface SyncView {
 
 interface SyncContextValue {
   userId: string | null;
+  /** True while the initial non-share session lookup has not settled yet */
+  isSessionPending: boolean;
   status: SyncStatus;
   /** Why sync isn't 'synced', for the status tooltip */
   detail: string | null;
@@ -75,6 +77,7 @@ const EMPTY_IDS: ReadonlySet<string> = new Set();
 
 const SyncContext = createContext<SyncContextValue>({
   userId: null,
+  isSessionPending: false,
   status: 'signed-out',
   detail: null,
   lastSyncedAt: null,
@@ -120,22 +123,22 @@ interface Controls {
   syncNow(): void;
 }
 
-type SyncSessionHook = () => { data: unknown };
+type SyncSessionHook = () => { data: unknown; isPending?: boolean };
 
 const defaultUseSession: SyncSessionHook = () => authClient.useSession();
 
 function SyncSessionBridge({
   useSession,
-  onUserId,
+  onChange,
 }: {
   useSession: SyncSessionHook;
-  onUserId: (userId: string | null) => void;
+  onChange: (next: { userId: string | null; isPending: boolean }) => void;
 }) {
-  const { data: session } = useSession();
+  const { data: session, isPending } = useSession();
   const userId = sessionUserId(session);
   useEffect(() => {
-    onUserId(userId);
-  }, [userId, onUserId]);
+    onChange({ userId, isPending: Boolean(isPending) });
+  }, [userId, isPending, onChange]);
   return null;
 }
 
@@ -152,14 +155,20 @@ export function SyncProvider({
 }) {
   const pathname = usePathname();
   const sharePage = isSharePath(pathname);
-  const [sessionUser, setSessionUser] = useState<string | null>(null);
-  const handleUserId = useCallback((next: string | null) => {
-    if (next && typeof window !== 'undefined') {
-      migrateLegacyAccountStorage(window.localStorage, next);
+  const [sessionState, setSessionState] = useState<{ userId: string | null; isPending: boolean }>(() => ({
+    userId: null,
+    isPending: !sharePage,
+  }));
+  const handleSessionChange = useCallback((next: { userId: string | null; isPending: boolean }) => {
+    if (next.userId && typeof window !== 'undefined') {
+      migrateLegacyAccountStorage(window.localStorage, next.userId);
     }
-    setSessionUser((prev) => (prev === next ? prev : next));
+    setSessionState((prev) =>
+      prev.userId === next.userId && prev.isPending === next.isPending ? prev : next
+    );
   }, []);
-  const userId = sharePage ? null : sessionUser;
+  const userId = sharePage ? null : sessionState.userId;
+  const isSessionPending = sharePage ? false : sessionState.isPending;
   const { applySyncedTournaments, reloadAccountTournaments } = useTournament();
   const applyTournamentsRef = useRef(applySyncedTournaments);
   const reloadTournamentsRef = useRef(reloadAccountTournaments);
@@ -293,6 +302,8 @@ export function SyncProvider({
           publish({ status: 'error', detail: DETAILS.error });
           return;
         }
+        reloadTournamentsRef.current(userId);
+        announceDataChange(SYNCED_DATA_APPLIED_EVENT, 'tournaments', undefined, userId);
         publish({ offer: null });
         schedule(0);
       },
@@ -344,18 +355,19 @@ export function SyncProvider({
   const value = useMemo<SyncContextValue>(
     () => ({
       userId,
+      isSessionPending,
       status: userId ? (current?.status ?? 'syncing') : 'signed-out',
       detail: current?.detail ?? null,
       lastSyncedAt: current?.lastSyncedAt ?? null,
       syncedTournamentIds: current?.syncedTournamentIds ?? EMPTY_IDS,
       syncNow: () => controlsRef.current?.syncNow(),
     }),
-    [userId, current]
+    [userId, isSessionPending, current]
   );
 
   return (
     <SyncContext.Provider value={value}>
-      {sharePage ? null : <SyncSessionBridge useSession={useSession} onUserId={handleUserId} />}
+      {sharePage ? null : <SyncSessionBridge useSession={useSession} onChange={handleSessionChange} />}
       {children}
       {current?.offer ? (
         <ImportPrompt

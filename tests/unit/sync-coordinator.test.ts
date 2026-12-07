@@ -12,8 +12,9 @@ import {
 import { emptyCollectionState } from '@/lib/sync/engine';
 import { hashRecord } from '@/lib/sync/hash';
 import { createMemorySyncStore } from '@/lib/sync/memory-store';
-import { loadSyncMeta, syncMetaKey, type MetaStorage } from '@/lib/sync/meta';
-import { serializeTournament, tournamentsFromRecords } from '@/lib/sync/local-data';
+import { emptySyncMeta, loadSyncMeta, saveSyncMeta, syncMetaKey, type MetaStorage } from '@/lib/sync/meta';
+import { migrateLegacyAccountStorage, serializeTournament, tournamentsFromRecords } from '@/lib/sync/local-data';
+import { storageKeyFor } from '@/lib/storage';
 import type { LocalCollection, SyncApi } from '@/lib/sync/runner';
 import type { SyncCollection } from '@/lib/sync/types';
 import { inProcessApi, playerListData, tournamentData } from './helpers/sync';
@@ -899,5 +900,79 @@ describe('guest edits and pending record ownership', () => {
     expect(nameOf((await store.get('tournaments', 'alice', 'shared-t1'))?.data)).toBe('Shared Backup Cup');
     expect((await store.get('tournaments', 'alice', 'shared-t1'))?.version).toBe(1);
     expect(await store.get('tournaments', 'bob', 'guest-owned')).toBeNull();
+  });
+
+  test('unhashed legacy pending records require owner confirmation even when importChoice was already set', async () => {
+    const store = createMemorySyncStore(() => new Date(clock.now));
+    const b = scopedBrowser();
+
+    const guestEdited = withMatchScore('legacy-p1', 'Legacy Pending Cup', 0, 5);
+    const unrelatedGuest = tournamentData('guest-other', 'Unrelated Guest Cup');
+    const legacyList = playerListData('legacy-l1', 'Legacy Pending Roster');
+
+    b.guest.tournaments.set('legacy-p1', guestEdited);
+    b.guest.tournaments.set('guest-other', unrelatedGuest);
+    b.guest.lists.set('legacy-l1', legacyList);
+
+    // Put raw guest storage entries in storage so migrateLegacyAccountStorage inspects them
+    b.storage.setItem(storageKeyFor('tournaments', null), JSON.stringify([guestEdited, unrelatedGuest]));
+    b.storage.setItem(storageKeyFor('player-lists', null), JSON.stringify([legacyList]));
+
+    // Alice previously declined guest import, and had unhashed legacy pending IDs from an older build
+    const initialMeta = emptySyncMeta();
+    initialMeta.importChoice = 'declined';
+    initialMeta.collections.tournaments.pending = ['legacy-p1'];
+    initialMeta.collections['player-lists'].pending = ['legacy-l1'];
+    saveSyncMeta(b.storage, 'alice', initialMeta);
+
+    // Upgrade migration does not silently copy unhashed legacy pending entries into Alice's account
+    expect(migrateLegacyAccountStorage(b.storage, 'alice', () => clock.now)).toEqual({
+      tournaments: false,
+      playerLists: false,
+    });
+    expect(b.storage.getItem(storageKeyFor('tournaments', 'alice'))).toBeNull();
+    expect(b.storage.getItem(storageKeyFor('player-lists', 'alice'))).toBeNull();
+
+    const alice = b.tab(store, 'alice');
+    applyRememberedChoice(alice);
+
+    // Regular guest records respect remembered decline, while legacyPending still prompts Alice
+    expect(importOffer(alice)).toEqual({ tournaments: 1, playerLists: 1 });
+    expect(await runSyncPass(alice)).toBe('synced');
+    expect(await store.get('tournaments', 'alice', 'legacy-p1')).toBeNull();
+    expect(await store.get('player-lists', 'alice', 'legacy-l1')).toBeNull();
+
+    // Another account (Bob) never sees Alice's unconfirmed legacy pending records
+    const bob = b.tab(store, 'bob');
+    expect(importOffer(bob)).toEqual({ tournaments: 1, playerLists: 0 }); // only guest-other
+    expect(importAll(bob)).toBe(true);
+    expect(await runSyncPass(bob)).toBe('synced');
+    expect(await store.get('tournaments', 'bob', 'legacy-p1')).toBeNull();
+    expect(await store.get('player-lists', 'bob', 'legacy-l1')).toBeNull();
+
+    // If Alice declines, legacyPending clears without uploading and her declined choice stays intact
+    keepLocal(alice);
+    expect(importOffer(alice)).toBeNull();
+    expect(await runSyncPass(alice)).toBe('synced');
+    expect(await store.get('tournaments', 'alice', 'legacy-p1')).toBeNull();
+    expect(await store.get('player-lists', 'alice', 'legacy-l1')).toBeNull();
+    expect(loadSyncMeta(b.storage, 'alice').importChoice).toBe('declined');
+
+    // Separate scenario: Alice explicitly confirms importing an unhashed legacy pending record
+    const confirmMeta = loadSyncMeta(b.storage, 'alice');
+    confirmMeta.collections.tournaments.localOnly = confirmMeta.collections.tournaments.localOnly.filter(
+      (id) => id !== 'legacy-p1'
+    );
+    confirmMeta.collections.tournaments.legacyPending = ['legacy-p1'];
+    saveSyncMeta(b.storage, 'alice', confirmMeta);
+
+    const aliceConfirm = b.tab(store, 'alice');
+    expect(importOffer(aliceConfirm)).toEqual({ tournaments: 1, playerLists: 0 });
+    expect(importAll(aliceConfirm)).toBe(true);
+    expect(importOffer(aliceConfirm)).toBeNull();
+    expect(await runSyncPass(aliceConfirm)).toBe('synced');
+    expect(scoreOf((await store.get('tournaments', 'alice', 'legacy-p1'))?.data)).toEqual([0, 5]);
+    // Unrelated guest record that Alice previously declined is not swept into her account
+    expect(await store.get('tournaments', 'alice', 'guest-other')).toBeNull();
   });
 });
