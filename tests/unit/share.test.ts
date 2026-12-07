@@ -1,14 +1,28 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, spyOn, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
-import { createShare, listShares, revokeShare } from '@/lib/share/handlers';
+import {
+  SHARE_USER_HEADER,
+  createShare,
+  listShares,
+  revokeShare,
+  revokeShareRequest,
+} from '@/lib/share/handlers';
 import { createMemoryShareStore } from '@/lib/share/memory-store';
-import { renderShareImage } from '@/lib/share/og-image';
+import { renderShareImage, sanitizeOgText } from '@/lib/share/og-image';
 import { loadSharedTournament } from '@/lib/share/server';
 import { SHARE_SLUG_BYTES, SHARE_SLUG_PATTERN, createShareSlug, isShareSlug, sharePath } from '@/lib/share/slug';
-import { analyticsRouteFor, filterAnalyticsEvent, isSharePath, shouldLoadAnalytics } from '@/lib/share/privacy';
+import {
+  analyticsRouteFor,
+  filterAnalyticsEvent,
+  isAnalyticsExcludedPath,
+  isSensitiveAuthPath,
+  isSharePath,
+  shouldLoadAnalytics,
+} from '@/lib/share/privacy';
 import {
   DEFAULT_NAVIGATION_RECOVERY_MS,
   createLeetLyticsShareGuard,
+  resolveSameOriginExcludedUrl,
   resolveSameOriginShareUrl,
   type ShareGuardClickEvent,
   type ShareGuardDocument,
@@ -22,8 +36,17 @@ import {
 } from '@/lib/share/leetlytics-guard';
 import { summarizeTournament } from '@/lib/share/summary';
 import { getTournamentWinner } from '@/lib/champion';
+import { putRecord } from '@/lib/sync/handlers';
 import { createMemorySyncStore } from '@/lib/sync/memory-store';
+import { SYNC_USER_HEADER } from '@/lib/sync/types';
 import { generateBracket, updateMatchResult } from '@/lib/bracket';
+import {
+  MAX_LEGACY_ROUND_ROBIN_PLAYERS,
+  MAX_ROUND_ROBIN_PLAYERS,
+  MAX_ROUND_ROBIN_ROUNDS,
+  MAX_TOURNAMENT_MATCHES,
+  PlayerSchema,
+} from '@/lib/validators';
 import type { Player, Tournament } from '@/types/tournament';
 import { tournamentData } from './helpers/sync';
 
@@ -75,17 +98,32 @@ function setup() {
   return { sync, shares, deps };
 }
 
-const post = (body: unknown, headers: Record<string, string> = {}) =>
+const post = (body: unknown, headers: Record<string, string> = {}, user: string | null = ALICE) =>
   new Request('http://localhost/api/shares', {
     method: 'POST',
     headers: {
       Origin: 'http://localhost',
       'Content-Type': 'application/json',
+      ...(user !== null ? { [SHARE_USER_HEADER]: user } : {}),
       ...headers,
     },
     body: typeof body === 'string' ? body : JSON.stringify(body),
   });
-const list = (tournamentId: string) => new Request(`http://localhost/api/shares?tournamentId=${tournamentId}`);
+const list = (tournamentId: string, user: string | null = ALICE) =>
+  new Request(`http://localhost/api/shares?tournamentId=${tournamentId}`, {
+    headers: user !== null ? { [SHARE_USER_HEADER]: user } : {},
+  });
+const del = (body: unknown, headers: Record<string, string> = {}, user: string | null = ALICE) =>
+  new Request('http://localhost/api/shares', {
+    method: 'DELETE',
+    headers: {
+      Origin: 'http://localhost',
+      'Content-Type': 'application/json',
+      ...(user !== null ? { [SHARE_USER_HEADER]: user } : {}),
+      ...headers,
+    },
+    body: typeof body === 'string' ? body : JSON.stringify(body),
+  });
 
 describe('share API', () => {
   test('401 without a session, 503 without a database', async () => {
@@ -93,7 +131,9 @@ describe('share API', () => {
     expect((await createShare(deps(null), post({ tournamentId: 't1' }))).status).toBe(401);
     expect((await listShares(deps(null), list('t1'))).status).toBe(401);
     expect((await revokeShare(deps(null), 'slug000000000000000001')).status).toBe(401);
+    expect((await revokeShareRequest(deps(null), del({ slug: 'slug000000000000000001' }))).status).toBe(401);
     expect((await createShare(deps(ALICE, null), post({ tournamentId: 't1' }))).status).toBe(503);
+    expect((await revokeShareRequest(deps(ALICE, null), del({ slug: 'slug000000000000000001' }))).status).toBe(503);
   });
 
   test('the owner creates, lists and revokes links to a synced tournament', async () => {
@@ -109,9 +149,11 @@ describe('share API', () => {
     const listed = await (await listShares(deps(ALICE), list('t1'))).json();
     expect(listed.shares.map((s: { slug: string }) => s.slug)).toEqual([share.slug, 'slug000000000000000002']);
 
-    expect((await revokeShare(deps(ALICE), share.slug)).status).toBe(204);
+    // Revoking through DELETE /api/shares with JSON body avoids putting the slug in the URL path
+    expect((await revokeShareRequest(deps(ALICE), del({ slug: share.slug }))).status).toBe(204);
     // Revoking twice, or a slug that never existed, is a 404
-    expect((await revokeShare(deps(ALICE), share.slug)).status).toBe(404);
+    expect((await revokeShareRequest(deps(ALICE), del({ slug: share.slug }))).status).toBe(404);
+    expect((await revokeShareRequest(deps(ALICE), del({ slug: 'nope000000000000000000' }))).status).toBe(404);
     expect((await revokeShare(deps(ALICE), 'nope000000000000000000')).status).toBe(404);
     const after = await (await listShares(deps(ALICE), list('t1'))).json();
     expect(after.shares.map((s: { slug: string }) => s.slug)).toEqual(['slug000000000000000002']);
@@ -122,15 +164,57 @@ describe('share API', () => {
     await sync.insert('tournaments', ALICE, { id: 't1', name: 'Cup', data: tournamentData('t1') });
     const { share } = await (await createShare(deps(ALICE), post({ tournamentId: 't1' }))).json();
 
-    expect((await createShare(deps(BOB), post({ tournamentId: 't1' }))).status).toBe(404);
-    expect((await listShares(deps(BOB), list('t1'))).status).toBe(404);
+    expect((await createShare(deps(BOB), post({ tournamentId: 't1' }, {}, BOB))).status).toBe(404);
+    expect((await listShares(deps(BOB), list('t1', BOB))).status).toBe(404);
+    expect((await revokeShareRequest(deps(BOB), del({ slug: share.slug }, {}, BOB))).status).toBe(404);
     expect((await revokeShare(deps(BOB), share.slug)).status).toBe(404);
     // Same answer as a tournament that doesn't exist at all
-    expect(await (await createShare(deps(BOB), post({ tournamentId: 't1' }))).json()).toEqual(
-      await (await createShare(deps(BOB), post({ tournamentId: 'missing' }))).json()
+    expect(await (await createShare(deps(BOB), post({ tournamentId: 't1' }, {}, BOB))).json()).toEqual(
+      await (await createShare(deps(BOB), post({ tournamentId: 'missing' }, {}, BOB))).json()
     );
     // Alice's link still works
     expect((await loadSharedTournament(share.slug, () => shares))?.id).toBe('t1');
+  });
+
+  test('binds share list, create, and revoke requests to the initiating account and rejects mismatches before store lookup', async () => {
+    const { sync, shares, deps } = setup();
+    // Both Alice and Bob hold a synced tournament with the exact same ID
+    await sync.insert('tournaments', ALICE, { id: 'same-id', name: 'Alice Cup', data: tournamentData('same-id', 'Alice Cup') });
+    await sync.insert('tournaments', BOB, { id: 'same-id', name: 'Bob Cup', data: tournamentData('same-id', 'Bob Cup') });
+    const { share: bobShare } = await (await createShare(deps(BOB), post({ tournamentId: 'same-id' }, {}, BOB))).json();
+
+    let storeLookups = 0;
+    const spyingDeps = {
+      getUserId: async () => BOB,
+      getStore: () => {
+        storeLookups++;
+        return shares;
+      },
+      newSlug: () => 'unusedslug000000000001',
+    };
+
+    // Request initiated by Alice arriving under Bob's session -> 403 before store/tournament lookup
+    const listRes = await listShares(spyingDeps, list('same-id', ALICE));
+    expect(listRes.status).toBe(403);
+    expect(await listRes.json()).toEqual({ error: 'user-mismatch' });
+
+    const createRes = await createShare(spyingDeps, post({ tournamentId: 'same-id' }, {}, ALICE));
+    expect(createRes.status).toBe(403);
+    expect(await createRes.json()).toEqual({ error: 'user-mismatch' });
+
+    const revokeRes = await revokeShareRequest(spyingDeps, del({ slug: bobShare.slug }, {}, ALICE));
+    expect(revokeRes.status).toBe(403);
+    expect(await revokeRes.json()).toEqual({ error: 'user-mismatch' });
+
+    // Missing account-binding header is also rejected with 403 before store lookup
+    expect((await listShares(spyingDeps, list('same-id', null))).status).toBe(403);
+    expect((await createShare(spyingDeps, post({ tournamentId: 'same-id' }, {}, null))).status).toBe(403);
+    expect((await revokeShareRequest(spyingDeps, del({ slug: bobShare.slug }, {}, null))).status).toBe(403);
+    expect(storeLookups).toBe(0);
+
+    // Bob still has exactly his original share link (no new row created, original not revoked)
+    expect((await shares.listActive(BOB, 'same-id')).map((s) => s.slug)).toEqual([bobShare.slug]);
+    expect(await shares.listActive(ALICE, 'same-id')).toEqual([]);
   });
 
   test('rejects bad input', async () => {
@@ -140,6 +224,18 @@ describe('share API', () => {
     expect((await createShare(deps(ALICE), post({ tournamentId: 'bad id!' }))).status).toBe(400);
     expect((await listShares(deps(ALICE), list('bad%20id'))).status).toBe(404);
     expect((await revokeShare(deps(ALICE), '../secret')).status).toBe(404);
+    expect((await revokeShareRequest(deps(ALICE), del('not json'))).status).toBe(400);
+    expect((await revokeShareRequest(deps(ALICE), del({ slug: '../secret' }))).status).toBe(404);
+    expect((await revokeShareRequest(deps(ALICE), del({ slug: 'slug000000000000000001' }, { Origin: 'https://other.example' }))).status).toBe(403);
+    expect((await revokeShareRequest(deps(ALICE), del({ slug: 'slug000000000000000001' }, { 'Content-Type': 'text/plain' }))).status).toBe(415);
+  });
+
+  test('share button sends revocation slug in JSON body rather than URL pathname', () => {
+    const source = readFileSync('components/share/ShareButton.tsx', 'utf8');
+    expect(source).toContain("fetch('/api/shares'");
+    expect(source).toContain('SHARE_USER_HEADER');
+    expect(source).toContain('JSON.stringify({ slug })');
+    expect(source).not.toContain('/api/shares/${');
   });
 });
 
@@ -217,6 +313,237 @@ describe('loadSharedTournament (/t/[slug])', () => {
     expect(ogResponse.status).toBe(404);
     expect(ogResponse.headers.get('cache-control')).toBe('no-store');
     expect(await ogResponse.text()).not.toContain('Stored Cup');
+  });
+
+  test('syncs, shares, and loads a max-size round-robin tournament', async () => {
+    const { sync, shares, deps } = setup();
+    const players: Player[] = Array.from({ length: MAX_ROUND_ROBIN_PLAYERS }, (_, i) => ({
+      id: `rr-p${i + 1}`,
+      name: `Player ${i + 1}`,
+      seed: i + 1,
+    }));
+    const matches = generateBracket(players, 'round-robin');
+    const payload = tournamentData('rr-max', 'Max Round Robin', {
+      format: 'round-robin',
+      status: 'active',
+      players,
+      matches,
+    });
+
+    const synced = await putRecord(
+      { getUserId: async () => ALICE, getStore: () => sync },
+      'tournaments',
+      'rr-max',
+      new Request('http://localhost/api/sync/tournaments/rr-max', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', [SYNC_USER_HEADER]: ALICE },
+        body: JSON.stringify({ data: payload, base: null }),
+      })
+    );
+    expect(synced.status).toBe(201);
+
+    const created = await createShare(deps(ALICE), post({ tournamentId: 'rr-max' }));
+    expect(created.status).toBe(201);
+    const { share } = await created.json();
+
+    const loaded = await loadSharedTournament(share.slug, () => shares);
+    expect(loaded).not.toBeNull();
+    expect(loaded?.players).toHaveLength(MAX_ROUND_ROBIN_PLAYERS);
+    expect(loaded?.matches).toHaveLength((MAX_ROUND_ROBIN_PLAYERS * (MAX_ROUND_ROBIN_PLAYERS - 1)) / 2);
+    expect(loaded?.matches.reduce((max, m) => Math.max(max, m.round), 0)).toBe(MAX_ROUND_ROBIN_ROUNDS);
+  });
+
+  test('keeps legacy round-robin and already-progressed Swiss shares readable and rejects over-count or unreachable rounds', async () => {
+    const { sync, shares, deps } = setup();
+
+    // Legacy 257-player round-robin with round 257 remains readable
+    const legacyRRPlayers = Array.from({ length: 257 }, (_, i) => ({
+      id: `p${i + 1}`,
+      name: `Player ${i + 1}`,
+      seed: i + 1,
+    }));
+    const legacyRR = tournamentData('rr-257', 'Legacy RR 257', {
+      format: 'round-robin',
+      status: 'active',
+      players: legacyRRPlayers,
+      matches: [
+        {
+          id: 'rr-r257-m1',
+          bracket: 'round-robin',
+          round: 257,
+          position: 1,
+          player1Id: 'p1',
+          player2Id: 'p2',
+          player1Score: null,
+          player2Score: null,
+          winnerId: null,
+          isBye: false,
+          nextMatchId: null,
+          nextMatchPosition: null,
+          loserNextMatchId: null,
+          loserNextMatchPosition: null,
+        },
+      ],
+    });
+    await sync.insert('tournaments', ALICE, { id: 'rr-257', name: 'Legacy RR 257', data: legacyRR });
+    const { share: rrShare } = await (await createShare(deps(ALICE), post({ tournamentId: 'rr-257' }))).json();
+    const loadedRR = await loadSharedTournament(rrShare.slug, () => shares);
+    expect(loadedRR?.matches[0].round).toBe(257);
+
+    // Legacy already-progressed Swiss above MAX_SWISS_CONFIGURED_ROUNDS stays readable without rewriting numberOfRounds
+    const legacySwiss = tournamentData('sw-12', 'Legacy Swiss 12', {
+      format: 'swiss',
+      formatConfig: { numberOfRounds: 12 },
+      status: 'active',
+      currentSwissRound: 11,
+      players: legacyRRPlayers.slice(0, 16),
+      matches: Array.from({ length: 11 }, (_, idx) => ({
+        id: `sw-r${idx + 1}`,
+        bracket: 'swiss',
+        round: idx + 1,
+        position: 1,
+        player1Id: 'p1',
+        player2Id: 'p2',
+        player1Score: 2,
+        player2Score: 1,
+        winnerId: 'p1',
+        isBye: false,
+        nextMatchId: null,
+        nextMatchPosition: null,
+        loserNextMatchId: null,
+        loserNextMatchPosition: null,
+      })),
+    });
+    await sync.insert('tournaments', ALICE, { id: 'sw-12', name: 'Legacy Swiss 12', data: legacySwiss });
+    const { share: swShare } = await (await createShare(deps(ALICE), post({ tournamentId: 'sw-12' }))).json();
+    const loadedSwiss = await loadSharedTournament(swShare.slug, () => shares);
+    expect(loadedSwiss?.formatConfig?.numberOfRounds).toBe(12);
+    expect(loadedSwiss?.currentSwissRound).toBe(11);
+
+    // Unreachable fixed-round Swiss round fails closed
+    const badSwiss = tournamentData('sw-bad', 'Bad Swiss', {
+      format: 'swiss',
+      formatConfig: { numberOfRounds: 3 },
+      status: 'active',
+      currentSwissRound: 4,
+      players: legacyRRPlayers.slice(0, 16),
+      matches: [
+        {
+          id: 'sw-r4',
+          bracket: 'swiss',
+          round: 4,
+          position: 1,
+          player1Id: 'p1',
+          player2Id: 'p2',
+          player1Score: null,
+          player2Score: null,
+          winnerId: null,
+          isBye: false,
+          nextMatchId: null,
+          nextMatchPosition: null,
+          loserNextMatchId: null,
+          loserNextMatchPosition: null,
+        },
+      ],
+    });
+    await sync.insert('tournaments', ALICE, { id: 'sw-bad', name: 'Bad Swiss', data: badSwiss });
+    const { share: badSwShare } = await (await createShare(deps(ALICE), post({ tournamentId: 'sw-bad' }))).json();
+    expect(await loadSharedTournament(badSwShare.slug, () => shares)).toBeNull();
+
+    // Over-count stored tournament fails closed without parsing elements
+    const overCount = tournamentData('t-over', 'Over Count', {
+      matches: Array(MAX_TOURNAMENT_MATCHES + 1).fill(0),
+    });
+    await sync.insert('tournaments', ALICE, { id: 't-over', name: 'Over Count', data: overCount });
+    const { share: overShare } = await (await createShare(deps(ALICE), post({ tournamentId: 't-over' }))).json();
+    const playerSpy = spyOn(PlayerSchema, 'safeParse');
+    try {
+      expect(await loadSharedTournament(overShare.slug, () => shares)).toBeNull();
+      expect(playerSpy).toHaveBeenCalledTimes(0);
+    } finally {
+      playerSpy.mockRestore();
+    }
+  });
+
+  test('loads legacy no-format round-robin shares up to MAX_LEGACY_ROUND_ROBIN_PLAYERS and rejects above', async () => {
+    const { sync, shares, deps } = setup();
+    const makePlayers = (count: number) =>
+      Array.from({ length: count }, (_, i) => ({
+        id: `p${i + 1}`,
+        name: `Player ${i + 1}`,
+        seed: i + 1,
+      }));
+    const makeRRMatches = (playerCount: number, count: number) => {
+      const maxRound = playerCount % 2 === 1 ? playerCount : playerCount - 1;
+      return Array.from({ length: count }, (_, i) => ({
+        id: `rr-m${i + 1}`,
+        bracket: 'round-robin',
+        round: (i % maxRound) + 1,
+        position: 1,
+        player1Id: 'p1',
+        player2Id: 'p2',
+        player1Score: null,
+        player2Score: null,
+        winnerId: null,
+        isBye: false,
+        nextMatchId: null,
+        nextMatchPosition: null,
+        loserNextMatchId: null,
+        loserNextMatchPosition: null,
+      }));
+    };
+
+    // Legacy 112-player no-format round-robin (6,216 matches > MAX_TOURNAMENT_MATCHES)
+    const legacy112: Record<string, unknown> = {
+      ...tournamentData('rr-no-fmt-112', 'Legacy No-Format 112', {
+        status: 'active',
+        players: makePlayers(112),
+        matches: makeRRMatches(112, (112 * 111) / 2),
+      }),
+    };
+    delete legacy112.format;
+    await sync.insert('tournaments', ALICE, { id: 'rr-no-fmt-112', name: 'Legacy No-Format 112', data: legacy112 });
+    const { share: share112 } = await (await createShare(deps(ALICE), post({ tournamentId: 'rr-no-fmt-112' }))).json();
+    const loaded112 = await loadSharedTournament(share112.slug, () => shares);
+    expect(loaded112).not.toBeNull();
+    expect(loaded112?.format).toBe('round-robin');
+    expect(loaded112?.matches).toHaveLength(6216);
+
+    // Legacy max-size no-format round-robin (512 players, round 511, > MAX_TOURNAMENT_MATCHES)
+    const legacy512: Record<string, unknown> = {
+      ...tournamentData('rr-no-fmt-512', 'Legacy No-Format 512', {
+        status: 'active',
+        players: makePlayers(MAX_LEGACY_ROUND_ROBIN_PLAYERS),
+        matches: makeRRMatches(MAX_LEGACY_ROUND_ROBIN_PLAYERS, MAX_TOURNAMENT_MATCHES + 500),
+      }),
+    };
+    delete legacy512.format;
+    await sync.insert('tournaments', ALICE, { id: 'rr-no-fmt-512', name: 'Legacy No-Format 512', data: legacy512 });
+    const { share: share512 } = await (await createShare(deps(ALICE), post({ tournamentId: 'rr-no-fmt-512' }))).json();
+    const loaded512 = await loadSharedTournament(share512.slug, () => shares);
+    expect(loaded512).not.toBeNull();
+    expect(loaded512?.format).toBe('round-robin');
+    expect(loaded512?.players).toHaveLength(MAX_LEGACY_ROUND_ROBIN_PLAYERS);
+    expect(loaded512?.matches).toHaveLength(MAX_TOURNAMENT_MATCHES + 500);
+
+    // Over MAX_LEGACY_ROUND_ROBIN_PLAYERS fails closed before element parsing
+    const overLegacy: Record<string, unknown> = {
+      ...tournamentData('rr-no-fmt-513', 'Legacy Over', {
+        status: 'active',
+        players: makePlayers(MAX_LEGACY_ROUND_ROBIN_PLAYERS + 1),
+        matches: makeRRMatches(MAX_LEGACY_ROUND_ROBIN_PLAYERS + 1, MAX_TOURNAMENT_MATCHES + 1),
+      }),
+    };
+    delete overLegacy.format;
+    await sync.insert('tournaments', ALICE, { id: 'rr-no-fmt-513', name: 'Legacy Over', data: overLegacy });
+    const { share: shareOver } = await (await createShare(deps(ALICE), post({ tournamentId: 'rr-no-fmt-513' }))).json();
+    const playerSpy = spyOn(PlayerSchema, 'safeParse');
+    try {
+      expect(await loadSharedTournament(shareOver.slug, () => shares)).toBeNull();
+      expect(playerSpy).toHaveBeenCalledTimes(0);
+    } finally {
+      playerSpy.mockRestore();
+    }
   });
 });
 
@@ -334,6 +661,31 @@ describe('share routes', () => {
     expect(shouldLoadAnalytics('')).toBe(false);
     expect(shouldLoadAnalytics(null)).toBe(false);
     expect(shouldLoadAnalytics(undefined)).toBe(false);
+
+    // Auth and account routes are excluded from analytics
+    for (const excluded of [
+      '/auth',
+      '/auth/sign-in',
+      '/auth/sign-up',
+      '/auth/forgot-password',
+      '/auth/reset-password',
+      '/auth/verify-email',
+      '/%61uth/sign-in',
+      '/account',
+      '/account/settings',
+      '/%61ccount',
+    ]) {
+      expect(isSensitiveAuthPath(excluded)).toBe(true);
+      expect(isAnalyticsExcludedPath(excluded)).toBe(true);
+      expect(shouldLoadAnalytics(excluded)).toBe(false);
+      expect(filterAnalyticsEvent({ type: 'pageview', url: `https://www.bracket-magic.com${excluded}` })).toBeNull();
+      expect(analyticsRouteFor(excluded, {})).toBeNull();
+    }
+    // Unrelated prefix-sharing routes stay tracked
+    for (const allowed of ['/authors', '/accounting', '/tournament/auth']) {
+      expect(isSensitiveAuthPath(allowed)).toBe(false);
+      expect(shouldLoadAnalytics(allowed)).toBe(true);
+    }
   });
 
   test('root layout, share layout, sync provider, and account menu omit share-route analytics and session checks', () => {
@@ -1167,5 +1519,124 @@ describe('LeetLytics share-route navigation guard', () => {
     expect(h.dispatchPopState().stopped).toBe(false);
 
     guard.dispose();
+  });
+
+  test('forces clean document navigation when entering auth or account routes from a tracked page', () => {
+    const loc = { href: 'https://www.bracket-magic.com/', origin: 'https://www.bracket-magic.com' };
+    expect(resolveSameOriginExcludedUrl('/auth/sign-in', loc)).toBe('https://www.bracket-magic.com/auth/sign-in');
+    expect(resolveSameOriginExcludedUrl('/auth/reset-password?email=a%40b.test', loc)).toBe(
+      'https://www.bracket-magic.com/auth/reset-password?email=a%40b.test'
+    );
+    expect(resolveSameOriginExcludedUrl('/account', loc)).toBe('https://www.bracket-magic.com/account');
+    expect(resolveSameOriginExcludedUrl('/authors', loc)).toBeNull();
+
+    const h = createGuardHarness('https://www.bracket-magic.com/');
+    const node = h.addDomNode();
+    const guard = createLeetLyticsShareGuard({
+      win: h.win,
+      doc: h.doc,
+      scriptId: 'leetlytics',
+      scriptSrc,
+      nativeReplaceState: h.nativeReplaceState,
+    });
+    guard.ensureHistoryGuard();
+    guard.markInjected();
+
+    // Clicking a Sign in link removes tracker nodes and forces full document load
+    const click = h.dispatchClick('/auth/sign-in');
+    expect(click.prevented).toBe(true);
+    expect(click.stopped).toBe(true);
+    expect(h.nodes.has(node)).toBe(false);
+    expect(h.assignCalls).toEqual(['https://www.bracket-magic.com/auth/sign-in']);
+    guard.dispose();
+
+    // Client pushState into /auth/reset-password and /account also forces clean navigation
+    for (const target of ['/auth/reset-password', '/account']) {
+      const h2 = createGuardHarness('https://www.bracket-magic.com/');
+      const guard2 = createLeetLyticsShareGuard({
+        win: h2.win,
+        doc: h2.doc,
+        scriptId: 'leetlytics',
+        scriptSrc,
+        nativeReplaceState: h2.nativeReplaceState,
+      });
+      guard2.ensureHistoryGuard();
+      guard2.markInjected();
+      h2.win.history.pushState(null, '', target);
+      expect(h2.assignCalls).toEqual([`https://www.bracket-magic.com${target}`]);
+      expect(h2.underlyingPushCalls).toEqual([]);
+      guard2.dispose();
+    }
+  });
+});
+
+describe('local-only OG preview rendering', () => {
+  test('sanitizeOgText normalizes Latin accents, strips unsupported scripts, and applies fallbacks', () => {
+    expect(sanitizeOgText('Café Finals — 2026', 80, 'Shared Tournament')).toBe('Cafe Finals - 2026');
+    expect(sanitizeOgText('Cup 秘テスト 🏆', 80, 'Shared Tournament')).toBe('Cup');
+    expect(sanitizeOgText('秘テスト', 80, 'Shared Tournament')).toBe('Shared Tournament');
+    expect(sanitizeOgText('A'.repeat(100), 20, 'Shared Tournament')).toBe(`${'A'.repeat(17)}...`);
+  });
+
+  test('renders previews with unsupported-script names locally with network disabled and no sentinel logs', async () => {
+    const sentinel = '秘テスト王者';
+    const externalFetches: string[] = [];
+    const loggedMessages: string[] = [];
+
+    const origFetch = globalThis.fetch;
+    const origError = console.error;
+    const origWarn = console.warn;
+    const origLog = console.log;
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.startsWith('data:')) {
+        return origFetch(input, init);
+      }
+      externalFetches.push(url);
+      throw new Error(`network disabled: ${url}`);
+    }) as typeof fetch;
+
+    console.error = (...args: unknown[]) => {
+      loggedMessages.push(args.map(String).join(' '));
+    };
+    console.warn = (...args: unknown[]) => {
+      loggedMessages.push(args.map(String).join(' '));
+    };
+    console.log = (...args: unknown[]) => {
+      loggedMessages.push(args.map(String).join(' '));
+    };
+
+    try {
+      const tournament = playedTournament('single-elimination', 4);
+      const mixed: Tournament = {
+        ...tournament,
+        name: `Spring Cup ${sentinel} 🏆`,
+        players: tournament.players.map((p, idx) => (idx === 0 ? { ...p, name: `Ace ${sentinel} 🏅` } : p)),
+      };
+      const pureUnsupported: Tournament = {
+        ...tournament,
+        name: sentinel,
+        players: tournament.players.map((p, idx) => (idx === 0 ? { ...p, name: sentinel } : p)),
+      };
+
+      for (const candidate of [mixed, pureUnsupported]) {
+        const res = await renderShareImage('AAAAAAAAAAAAAAAAAAAAAA', async () => candidate);
+        expect(res.status).toBe(200);
+        expect(res.headers.get('cache-control')).toBe('no-store');
+        const bytes = new Uint8Array(await res.arrayBuffer());
+        expect(bytes.byteLength).toBeGreaterThan(100);
+        // PNG magic header
+        expect(Array.from(bytes.slice(0, 4))).toEqual([0x89, 0x50, 0x4e, 0x47]);
+      }
+
+      expect(externalFetches).toEqual([]);
+      expect(loggedMessages.join('\n')).not.toContain(sentinel);
+    } finally {
+      globalThis.fetch = origFetch;
+      console.error = origError;
+      console.warn = origWarn;
+      console.log = origLog;
+    }
   });
 });

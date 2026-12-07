@@ -68,6 +68,8 @@ function parseCollection(value: unknown): CollectionSyncState {
   state.pending = strings(value.pending);
   const imported = strings(value.imported);
   if (imported.length > 0) state.imported = imported;
+  const legacyPending = strings(value.legacyPending);
+  if (legacyPending.length > 0) state.legacyPending = legacyPending;
   return state;
 }
 
@@ -127,6 +129,7 @@ export function idsOwnedByOtherUsers(storage: MetaStorage, userId: string, colle
     otherUsersStates(storage, userId, collection).flatMap((state) => [
       ...Object.keys(state.tracked),
       ...state.pending,
+      ...(state.legacyPending ?? []),
       ...Object.keys(state.changes),
     ])
   );
@@ -182,6 +185,7 @@ export function contentHeldByOtherUsers(storage: MetaStorage, userId: string, co
     for (const [id, tracked] of Object.entries(state.tracked)) synced.add(key(id, tracked.hash));
     for (const [id, change] of Object.entries(state.changes)) if (change.hash) unsynced.add(key(id, change.hash));
     for (const id of state.pending) pendingIds.add(id);
+    for (const id of state.legacyPending ?? []) pendingIds.add(id);
   }
   return (id, hash) =>
     pendingIds.has(id) || unsynced.has(key(id, hash)) ? 'unsynced' : synced.has(key(id, hash)) ? 'synced' : null;

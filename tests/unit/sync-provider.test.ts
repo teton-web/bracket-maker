@@ -20,6 +20,11 @@ interface FakeNode {
   childNodes?: FakeNode[];
   firstChild?: FakeNode | null;
   lastChild?: FakeNode | null;
+  style?: Record<string, string>;
+  attributes?: Record<string, string>;
+  setAttribute?: (name: string, value: string) => void;
+  removeAttribute?: (name: string) => void;
+  getAttribute?: (name: string) => string | null;
   addEventListener?: () => void;
   removeEventListener?: () => void;
   appendChild?: (child: FakeNode) => FakeNode;
@@ -37,6 +42,7 @@ interface FakeDocument {
   removeEventListener: EventTarget['removeEventListener'];
   dispatchEvent: EventTarget['dispatchEvent'];
   createElement: (tag: string) => FakeNode;
+  createElementNS: (ns: string, tag: string) => FakeNode;
   createTextNode: (text: string) => FakeNode;
   createComment: (text: string) => FakeNode;
 }
@@ -85,6 +91,7 @@ function installBrowserEnv() {
   const docTarget = new EventTarget();
 
   const makeElement = (tag: string): FakeNode => {
+    const attributes: Record<string, string> = {};
     const node: FakeNode = {
       nodeType: 1,
       nodeName: tag.toUpperCase(),
@@ -93,6 +100,17 @@ function installBrowserEnv() {
       childNodes: [],
       firstChild: null,
       lastChild: null,
+      style: {},
+      attributes,
+      setAttribute(name: string, value: string) {
+        attributes[name] = value;
+      },
+      removeAttribute(name: string) {
+        delete attributes[name];
+      },
+      getAttribute(name: string) {
+        return name in attributes ? attributes[name] : null;
+      },
       addEventListener: () => {},
       removeEventListener: () => {},
       appendChild(child: FakeNode) {
@@ -137,6 +155,12 @@ function installBrowserEnv() {
     dispatchEvent: docTarget.dispatchEvent.bind(docTarget),
     createElement: (tag: string) => {
       const element = makeElement(tag);
+      element.ownerDocument = doc;
+      return element;
+    },
+    createElementNS: (ns: string, tag: string) => {
+      const element = makeElement(tag);
+      element.namespaceURI = ns;
       element.ownerDocument = doc;
       return element;
     },
@@ -336,7 +360,7 @@ describe('legacy storage migration on first sign-in after upgrade', () => {
     });
   });
 
-  test('migrates legacy unhashed pending tournaments and player lists before the first sync pass', async () => {
+  test('defers legacy unhashed pending tournaments and player lists until owner confirmation instead of uploading silently', async () => {
     const env = installBrowserEnv();
     activeCleanup = env.cleanup;
 
@@ -346,24 +370,22 @@ describe('legacy storage migration on first sign-in after upgrade', () => {
 
     // Legacy pre-upgrade state: only pending IDs recorded without tracked or change hashes
     const meta = emptySyncMeta();
+    meta.importChoice = 'imported';
     meta.collections.tournaments.pending = ['t-pending'];
     meta.collections['player-lists'].pending = ['l-pending'];
     env.storage.setItem(syncMetaKey('alice'), JSON.stringify(meta));
     env.storage.setItem(STORAGE_KEY, JSON.stringify([pendingTournament]));
     env.storage.setItem(PLAYER_LISTS_STORAGE_KEY, JSON.stringify([pendingList]));
 
-    let online = false;
     const session = createSessionController({ data: null, isPending: false });
     let observedTournaments: Tournament[] = [];
     let observedStatus = 'signed-out';
-    let triggerSync: (() => void) | null = null;
 
     function Observer() {
       const { tournaments } = useTournament();
-      const { status, syncNow } = useSync();
+      const { status } = useSync();
       observedTournaments = tournaments;
       observedStatus = status;
-      triggerSync = syncNow;
       return null;
     }
 
@@ -378,11 +400,7 @@ describe('legacy storage migration on first sign-in after upgrade', () => {
             {
               useSession: session.useSession,
               createApi: (userId: string) =>
-                inProcessApi(
-                  { getUserId: async () => userId, getStore: () => store },
-                  userId,
-                  { online: () => online }
-                ),
+                inProcessApi({ getUserId: async () => userId, getStore: () => store }, userId),
             },
             createElement(Observer)
           )
@@ -390,43 +408,29 @@ describe('legacy storage migration on first sign-in after upgrade', () => {
       );
     });
 
-    // Sign in while API is unreachable: migration copies both records and preserves pending notes
+    // Sign in: migration does NOT copy unhashed legacy pending records into account storage or upload them
     await act(async () => {
       session.setSession({ data: { user: { id: 'alice' } }, isPending: false });
     });
     await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 30));
-    });
-
-    expect(observedStatus).toBe('offline');
-    expect(observedTournaments.map((t) => ({ id: t.id, name: t.name }))).toEqual([
-      { id: 't-pending', name: 'Legacy Offline Cup' },
-    ]);
-    expect(
-      (JSON.parse(env.storage.getItem(storageKeyFor('tournaments', 'alice')) ?? '[]') as { id: string }[]).map((x) => x.id)
-    ).toEqual(['t-pending']);
-    expect(
-      (JSON.parse(env.storage.getItem(storageKeyFor('player-lists', 'alice')) ?? '[]') as { id: string }[]).map((x) => x.id)
-    ).toEqual(['l-pending']);
-
-    const metaAfterOfflinePass = loadSyncMeta(env.storage, 'alice');
-    expect(metaAfterOfflinePass.collections.tournaments.pending).toEqual(['t-pending']);
-    expect(metaAfterOfflinePass.collections.tournaments.changes['t-pending']?.hash).toBe(hashRecord(pendingTournament));
-    expect(metaAfterOfflinePass.collections['player-lists'].pending).toEqual(['l-pending']);
-    expect(metaAfterOfflinePass.collections['player-lists'].changes['l-pending']?.hash).toBe(hashRecord(pendingList));
-
-    // Reconnect and sync: both records upload to the owner's account
-    online = true;
-    await act(async () => {
-      triggerSync?.();
-    });
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 30));
+      await new Promise((resolve) => setTimeout(resolve, 40));
     });
 
     expect(observedStatus).toBe('synced');
-    expect((await store.get('tournaments', 'alice', 't-pending'))?.name).toBe('Legacy Offline Cup');
-    expect((await store.get('player-lists', 'alice', 'l-pending'))?.name).toBe('Legacy Offline Roster');
+    // Still visible locally from guest storage, but not copied to account storage or uploaded to cloud
+    expect(observedTournaments.map((t) => ({ id: t.id, name: t.name }))).toEqual([
+      { id: 't-pending', name: 'Legacy Offline Cup' },
+    ]);
+    expect(env.storage.getItem(storageKeyFor('tournaments', 'alice'))).toBeNull();
+    expect(env.storage.getItem(storageKeyFor('player-lists', 'alice'))).toBeNull();
+    expect(await store.get('tournaments', 'alice', 't-pending')).toBeNull();
+    expect(await store.get('player-lists', 'alice', 'l-pending')).toBeNull();
+
+    const metaAfterPass = loadSyncMeta(env.storage, 'alice');
+    expect(metaAfterPass.collections.tournaments.pending).toEqual([]);
+    expect(metaAfterPass.collections.tournaments.legacyPending).toEqual(['t-pending']);
+    expect(metaAfterPass.collections['player-lists'].pending).toEqual([]);
+    expect(metaAfterPass.collections['player-lists'].legacyPending).toEqual(['l-pending']);
 
     await act(async () => {
       root.unmount();

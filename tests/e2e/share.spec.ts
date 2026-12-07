@@ -1,6 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 import { createTournament, resetApp } from '../fixtures/test-utils';
-import { mockSession, mockSyncApi } from '../fixtures/auth-mocks';
+import { E2E_USER, mockSession, mockSyncApi } from '../fixtures/auth-mocks';
 
 // WCP bm-9: share links. Unknown and malformed /t/<slug> links 404 (page and OG image),
 // the share API answers 401 without a session, and guests see a sign-in hint instead of
@@ -497,6 +497,7 @@ test.describe('Share API without a session', () => {
   test('answers 401', async ({ request }) => {
     expect((await request.get('/api/shares?tournamentId=abc')).status()).toBe(401);
     expect((await request.post('/api/shares', { data: { tournamentId: 'abc' } })).status()).toBe(401);
+    expect((await request.delete('/api/shares', { data: { slug: randomSlug() } })).status()).toBe(401);
     expect((await request.delete(`/api/shares/${randomSlug()}`)).status()).toBe(401);
   });
 });
@@ -537,9 +538,11 @@ test.describe('Share controls', () => {
     const sync = await mockSyncApi(page);
     const slugs = [randomSlug(), randomSlug()];
     const revoked: string[] = [];
+    const deletePaths: string[] = [];
     await page.route('**/api/shares**', async (route) => {
       const request = route.request();
       const url = new URL(request.url());
+      expect(request.headers()['x-share-user']).toBe(E2E_USER.id);
       if (request.method() === 'GET') return route.fulfill({ json: { shares: [] } });
       if (request.method() === 'POST') {
         const { tournamentId } = request.postDataJSON() as { tournamentId: string };
@@ -550,7 +553,9 @@ test.describe('Share controls', () => {
         });
       }
       if (request.method() === 'DELETE') {
-        revoked.push(url.pathname.split('/').pop()!);
+        deletePaths.push(url.pathname);
+        const { slug } = request.postDataJSON() as { slug: string };
+        revoked.push(slug);
         return route.fulfill({ status: 204 });
       }
       return route.fulfill({ status: 405 });
@@ -580,6 +585,180 @@ test.describe('Share controls', () => {
     await expect(page.getByTestId('share-link')).toHaveCount(0);
     await expect(page.getByText('Link revoked')).toBeVisible();
     expect(revoked).toEqual([firstSlug]);
+    expect(deletePaths).toEqual(['/api/shares']);
+  });
+
+  test('failed share revocation keeps the slug out of analytics telemetry while reporting UI failure', async ({
+    page,
+  }) => {
+    const sentinelSlug = 'RevokeSentinelSlug0123';
+    const leetlyticsSrc = 'https://leetlytics.com/js/leetlytics.js';
+    const analyticsEvents: Array<{ url: string; body: string }> = [];
+
+    // Stub an analytics script that wraps window.fetch and emits failure telemetry with the request pathname
+    const fetchTelemetryStub = `
+      (function () {
+        var origFetch = window.fetch;
+        window.fetch = function (input, init) {
+          var urlStr = typeof input === 'string' ? input : (input && input.url) || '';
+          return origFetch.apply(this, arguments).then(function (res) {
+            if (!res.ok) {
+              var parsed = new URL(urlStr, window.location.origin);
+              var payload = JSON.stringify({ kind: 'fetch_error', path: parsed.pathname, status: res.status });
+              navigator.sendBeacon('https://leetlytics.com/collect', payload);
+            }
+            return res;
+          });
+        };
+      })();
+    `;
+
+    await page.route('https://leetlytics.com/**', async (route) => {
+      const req = route.request();
+      const url = req.url();
+      if (url === leetlyticsSrc) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/javascript',
+          body: fetchTelemetryStub,
+        });
+        return;
+      }
+      analyticsEvents.push({ url, body: req.postData() ?? '' });
+      await route.fulfill({ status: 204, body: '' });
+    });
+
+    await mockSession(page);
+    const sync = await mockSyncApi(page);
+    const share = (tournamentId: string) => ({
+      slug: sentinelSlug,
+      tournamentId,
+      createdAt: new Date().toISOString(),
+      revokedAt: null,
+    });
+    const deleteUrls: string[] = [];
+
+    await page.route('**/api/shares**', async (route) => {
+      const req = route.request();
+      if (req.method() === 'GET') {
+        const tournamentId = new URL(req.url()).searchParams.get('tournamentId') ?? '';
+        return route.fulfill({ json: { shares: [share(tournamentId)] } });
+      }
+      if (req.method() === 'DELETE') {
+        deleteUrls.push(req.url());
+        return route.fulfill({ status: 401, json: { error: 'unauthorized' } });
+      }
+      return route.fulfill({ status: 405 });
+    });
+
+    await page.reload();
+    await expect(page.locator(`script[src="${leetlyticsSrc}"]`)).toHaveCount(1);
+
+    const id = await createTournament(page, { name: 'Revoke Telemetry Cup', format: 'Single Elimination', players: PLAYERS });
+    await expect.poll(() => sync.records.has(`tournaments/${id}`)).toBe(true);
+    await expect(page.getByTestId('sync-status').first()).toHaveAttribute('data-status', 'synced');
+
+    await openShareDialog(page);
+    const link = page.getByTestId('share-link');
+    await expect(link).toHaveCount(1);
+
+    page.once('dialog', (dialog) => void dialog.accept());
+    await link.getByRole('button', { name: 'Revoke' }).click();
+
+    await expect(page.getByText("Couldn't revoke the link. Try again.")).toBeVisible();
+    await expect(link).toHaveCount(1);
+    await expect.poll(() => analyticsEvents.length).toBeGreaterThanOrEqual(1);
+
+    expect(deleteUrls.length).toBe(1);
+    expect(new URL(deleteUrls[0]).pathname).toBe('/api/shares');
+    expect(deleteUrls[0]).not.toContain(sentinelSlug);
+    for (const event of analyticsEvents) {
+      expect(event.url).not.toContain(sentinelSlug);
+      expect(event.body).not.toContain(sentinelSlug);
+    }
+  });
+
+  test('drops stale share responses and binds requests when the session switches accounts', async ({ page }) => {
+    const USER_B = { id: 'e2e-user-2', email: 'second@example.test' };
+    const staleSlug = 'StaleAccountASlug01234';
+    const userBSlug = 'ActiveAccountBSlug5678';
+
+    await mockSession(page, E2E_USER);
+    const syncA = await mockSyncApi(page, { userId: E2E_USER.id });
+
+    let releaseAliceList!: () => void;
+    const aliceListGate = new Promise<void>((resolve) => (releaseAliceList = resolve));
+    const shareHeaders: string[] = [];
+
+    await page.route('**/api/shares**', async (route) => {
+      const req = route.request();
+      const headerUser = req.headers()['x-share-user'] ?? '';
+      shareHeaders.push(headerUser);
+      const tournamentId = new URL(req.url()).searchParams.get('tournamentId') ?? '';
+      if (req.method() === 'GET' && headerUser === E2E_USER.id) {
+        await aliceListGate;
+        return route
+          .fulfill({
+            json: {
+              shares: [{ slug: staleSlug, tournamentId, createdAt: new Date().toISOString(), revokedAt: null }],
+            },
+          })
+          .catch(() => {});
+      }
+      if (req.method() === 'GET' && headerUser === USER_B.id) {
+        return route.fulfill({
+          json: {
+            shares: [{ slug: userBSlug, tournamentId, createdAt: new Date().toISOString(), revokedAt: null }],
+          },
+        });
+      }
+      return route.fulfill({ status: 403, json: { error: 'user-mismatch' } });
+    });
+
+    await page.reload();
+    const id = await createTournament(page, { name: 'Shared ID Cup', format: 'Single Elimination', players: PLAYERS });
+    await expect.poll(() => syncA.records.has(`tournaments/${id}`)).toBe(true);
+    await expect(page.getByTestId('sync-status').first()).toHaveAttribute('data-status', 'synced');
+
+    // Open share dialog as Account A while GET /api/shares is still in flight
+    await openShareDialog(page);
+    await expect(page.getByText('Loading links…')).toBeVisible();
+    await expect.poll(() => shareHeaders).toContain(E2E_USER.id);
+
+    // Switch session to Account B (who also has the same tournament ID synced in B's account)
+    const aliceRecord = syncA.records.get(`tournaments/${id}`)!;
+    const bobRecords = new Map([[`tournaments/${id}`, { ...aliceRecord }]]);
+    await page.evaluate(
+      ({ userA, userB }) => {
+        const stored = localStorage.getItem(`bracket-maker-tournaments:${userA}`);
+        if (stored) localStorage.setItem(`bracket-maker-tournaments:${userB}`, stored);
+      },
+      { userA: E2E_USER.id, userB: USER_B.id }
+    );
+    await mockSession(page, USER_B);
+    await mockSyncApi(page, { userId: USER_B.id, records: bobRecords });
+    const switchedSession = page.waitForResponse(
+      (res) => res.url().includes('/api/auth/get-session') && res.status() === 200
+    );
+    await page.evaluate(() => {
+      window.dispatchEvent(
+        new StorageEvent('storage', {
+          key: 'better-auth.message',
+          newValue: JSON.stringify({ event: 'session', data: { trigger: 'getSession' }, clientId: 'other-tab' }),
+        })
+      );
+    });
+    await switchedSession;
+
+    // Release Account A's stale response after the switch
+    releaseAliceList();
+
+    // Account B sees only B's link (never A's stale link)
+    const linkInput = page.getByTestId('share-link').getByRole('textbox', { name: 'Share link' });
+    await expect(linkInput).toHaveCount(1, { timeout: 10_000 });
+    await expect(linkInput).toHaveValue(new RegExp(`/t/${userBSlug}$`));
+    await expect(page.getByTestId('share-links')).not.toContainText(staleSlug);
+    expect(shareHeaders).toContain(USER_B.id);
   });
 
   test('Create waits for the links made earlier, so their late answer never hides a new link (Codex PR #7 second review)', async ({

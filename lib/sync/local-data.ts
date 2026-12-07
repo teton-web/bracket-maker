@@ -1,10 +1,13 @@
 import type { PlayerList, Tournament } from '@/types/tournament';
-import { PlayerListSchema, partitionTournaments, validateTournament } from '@/lib/validators';
+import {
+  PlayerListSchema,
+  partitionPlayerLists,
+  partitionTournaments,
+  validateTournament,
+} from '@/lib/validators';
 import {
   SYNCED_DATA_APPLIED_EVENT,
   announceDataChange,
-  loadPlayerLists,
-  savePlayerLists,
   storageKeyFor,
 } from '@/lib/storage';
 import type { CollectionSyncState, LocalItem } from '@/lib/sync/engine';
@@ -50,12 +53,33 @@ function readJsonFrom(storage: MetaStorage, key: string): unknown {
   }
 }
 
+function extractRawIds(entries: readonly unknown[]): Set<string> {
+  const ids = new Set<string>();
+  for (const entry of entries) {
+    if (
+      entry &&
+      typeof entry === 'object' &&
+      !Array.isArray(entry) &&
+      typeof (entry as { id?: unknown }).id === 'string' &&
+      (entry as { id: string }).id.length > 0
+    ) {
+      ids.add((entry as { id: string }).id);
+    }
+  }
+  return ids;
+}
+
 /** Valid saved tournaments, serialized. Entries that fail validation are never synced. */
 export function readLocalTournaments(userId?: string | null): LocalItem[] {
   return partitionTournaments(readJson(storageKeyFor('tournaments', userId))).valid.map((t) => ({
     id: t.id,
     data: serializeTournament(t),
   }));
+}
+
+/** Ids of saved tournaments that failed validation and must be left untouched by sync. */
+export function readInvalidLocalTournamentIds(userId?: string | null): Set<string> {
+  return extractRawIds(partitionTournaments(readJson(storageKeyFor('tournaments', userId))).invalid);
 }
 
 /** The server copies this app can read, as tournaments, and the ids of the ones it can't. */
@@ -75,31 +99,51 @@ function parsePlayerList(data: unknown): PlayerList | null {
   return result.success ? result.data : null;
 }
 
-export function readLocalPlayerLists(userId?: string | null): LocalItem[] {
-  const raw = readJson(storageKeyFor('player-lists', userId));
-  if (!Array.isArray(raw)) return [];
-  const items: LocalItem[] = [];
-  for (const entry of raw) {
-    const list = parsePlayerList(entry);
-    if (list) items.push({ id: list.id, data: serializePlayerList(list) });
+function saveRawPlayerLists(entries: unknown[], userId?: string | null): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    window.localStorage.setItem(storageKeyFor('player-lists', userId), JSON.stringify(entries));
+    return true;
+  } catch (error) {
+    console.error('Failed to save player lists:', error);
+    return false;
   }
-  return items;
+}
+
+export function readLocalPlayerLists(userId?: string | null): LocalItem[] {
+  return partitionPlayerLists(readJson(storageKeyFor('player-lists', userId))).valid.map((list) => ({
+    id: list.id,
+    data: serializePlayerList(list),
+  }));
+}
+
+/** Ids of saved player lists that failed validation and must be left untouched by sync. */
+export function readInvalidLocalPlayerListIds(userId?: string | null): Set<string> {
+  return extractRawIds(partitionPlayerLists(readJson(storageKeyFor('player-lists', userId))).invalid);
 }
 
 /** Player lists for one storage scope (account or guest). */
 export function localPlayerListsFor(userId?: string | null): LocalCollection {
   return {
     read: () => readLocalPlayerLists(userId),
+    readInvalidIds: () => readInvalidLocalPlayerListIds(userId),
     apply({ upsert, remove }) {
       const rejected: string[] = [];
-      const byId = new Map(loadPlayerLists(userId).map((list) => [list.id, list]));
+      const { valid, invalid } = partitionPlayerLists(readJson(storageKeyFor('player-lists', userId)));
+      const invalidIds = extractRawIds(invalid);
+      const byId = new Map(valid.map((list) => [list.id, list]));
       for (const record of upsert) {
+        if (invalidIds.has(record.id)) continue;
         const list = parsePlayerList(record.data);
         if (list && list.id === record.id) byId.set(list.id, list);
         else rejected.push(record.id);
       }
-      for (const id of remove) byId.delete(id);
-      if (!savePlayerLists([...byId.values()], userId)) return { rejected, saved: false };
+      for (const id of remove) {
+        if (invalidIds.has(id)) continue;
+        byId.delete(id);
+      }
+      const nextEntries = [...[...byId.values()].map(serializePlayerList), ...invalid];
+      if (!saveRawPlayerLists(nextEntries, userId)) return { rejected, saved: false };
       announceDataChange(SYNCED_DATA_APPLIED_EVENT, 'player-lists', undefined, userId);
       return { rejected, saved: true };
     },
@@ -147,8 +191,7 @@ function migrateCollection(
   userId: string,
   collection: SyncCollection,
   state: CollectionSyncState,
-  parseValidItem: (entry: unknown) => { id: string; data: Record<string, unknown> } | null,
-  now: () => number
+  parseValidItem: (entry: unknown) => { id: string; data: Record<string, unknown> } | null
 ): { migrated: boolean; nextState: CollectionSyncState; stateChanged: boolean } {
   const accountKey = storageKeyFor(collection, userId);
   const accountExists = storage.getItem(accountKey) !== null;
@@ -162,14 +205,12 @@ function migrateCollection(
     return { migrated: false, nextState: state, stateChanged: false };
   }
 
-  let existingRaw: unknown[] = [];
   const existingIds = new Set<string>();
   if (accountExists) {
     const parsedExisting = readJsonFrom(storage, accountKey);
     if (!Array.isArray(parsedExisting)) {
       return { migrated: false, nextState: state, stateChanged: false };
     }
-    existingRaw = parsedExisting;
     for (const entry of parsedExisting) {
       const parsed = parseValidItem(entry);
       if (parsed) existingIds.add(parsed.id);
@@ -186,7 +227,7 @@ function migrateCollection(
   }
 
   const toAdd: Record<string, unknown>[] = [];
-  const legacyPendingHashes: { id: string; hash: string }[] = [];
+  const deferredLegacyPending: string[] = [];
   const migratedEntries: { index: number; id: string; hash: string }[] = [];
   const seenIds = new Set<string>(existingIds);
 
@@ -203,47 +244,49 @@ function migrateCollection(
       continue;
     }
     if (isLegacyPendingWithoutHash(state, id, ownedByOthers)) {
+      // Unhashed legacy pending entries live in shared guest storage and require
+      // explicit owner confirmation before copying into the account working copy.
       seenIds.add(id);
-      toAdd.push(data);
-      legacyPendingHashes.push({ id, hash });
-      migratedEntries.push({ index: i, id, hash });
+      deferredLegacyPending.push(id);
     }
   }
 
-  if (toAdd.length === 0) {
+  if (toAdd.length === 0 && deferredLegacyPending.length === 0) {
     return { migrated: false, nextState: state, stateChanged: false };
   }
 
-  try {
-    storage.setItem(accountKey, JSON.stringify(accountExists ? [...existingRaw, ...toAdd] : toAdd));
-  } catch (error) {
-    console.error(`Could not migrate account ${collection}:`, error);
-    return { migrated: false, nextState: state, stateChanged: false };
-  }
-
-  // Remove the exact migrated source entries from the shared guest key so deleting the
-  // account copy later does not surface the old legacy copy again. Leave distinct
-  // guest-edited versions, guest-only records, unreadable entries, and entries held as
-  // unsynced by another account untouched.
-  const foreign = contentHeldByOtherUsers(storage, userId, collection);
-  const indicesToRemove = new Set<number>();
   const unremovedIds: string[] = [];
-  for (const entry of migratedEntries) {
-    if (foreign(entry.id, entry.hash) === 'unsynced') {
-      unremovedIds.push(entry.id);
-    } else {
-      indicesToRemove.add(entry.index);
-    }
-  }
-
-  if (indicesToRemove.size > 0) {
-    const remainingGuest = rawGuest.filter((_, index) => !indicesToRemove.has(index));
+  if (toAdd.length > 0) {
     try {
-      storage.setItem(guestKey, JSON.stringify(remainingGuest));
+      storage.setItem(accountKey, JSON.stringify(toAdd));
     } catch (error) {
-      console.error(`Could not remove migrated guest ${collection}:`, error);
-      for (const entry of migratedEntries) {
-        if (indicesToRemove.has(entry.index)) unremovedIds.push(entry.id);
+      console.error(`Could not migrate account ${collection}:`, error);
+      return { migrated: false, nextState: state, stateChanged: false };
+    }
+
+    // Remove the exact migrated source entries from the shared guest key so deleting the
+    // account copy later does not surface the old legacy copy again. Leave distinct
+    // guest-edited versions, guest-only records, unreadable entries, and entries held as
+    // unsynced by another account untouched.
+    const foreign = contentHeldByOtherUsers(storage, userId, collection);
+    const indicesToRemove = new Set<number>();
+    for (const entry of migratedEntries) {
+      if (foreign(entry.id, entry.hash) === 'unsynced') {
+        unremovedIds.push(entry.id);
+      } else {
+        indicesToRemove.add(entry.index);
+      }
+    }
+
+    if (indicesToRemove.size > 0) {
+      const remainingGuest = rawGuest.filter((_, index) => !indicesToRemove.has(index));
+      try {
+        storage.setItem(guestKey, JSON.stringify(remainingGuest));
+      } catch (error) {
+        console.error(`Could not remove migrated guest ${collection}:`, error);
+        for (const entry of migratedEntries) {
+          if (indicesToRemove.has(entry.index)) unremovedIds.push(entry.id);
+        }
       }
     }
   }
@@ -251,14 +294,15 @@ function migrateCollection(
   let nextState = state;
   let stateChanged = false;
 
-  if (legacyPendingHashes.length > 0) {
-    const timestamp = now();
+  if (deferredLegacyPending.length > 0) {
+    const deferredSet = new Set(deferredLegacyPending);
+    const pending = nextState.pending.filter((id) => !deferredSet.has(id));
     const changes = { ...nextState.changes };
-    for (const { id, hash } of legacyPendingHashes) {
-      const previous = changes[id];
-      changes[id] = { at: previous?.at ?? timestamp, hash };
+    for (const id of deferredLegacyPending) {
+      if (changes[id]?.hash === '') delete changes[id];
     }
-    nextState = { ...nextState, changes };
+    const legacyPending = [...new Set([...(nextState.legacyPending ?? []), ...deferredLegacyPending])];
+    nextState = { ...nextState, pending, changes, legacyPending };
     stateChanged = true;
   }
 
@@ -269,7 +313,7 @@ function migrateCollection(
   }
 
   return {
-    migrated: true,
+    migrated: toAdd.length > 0,
     nextState,
     stateChanged,
   };
@@ -277,20 +321,21 @@ function migrateCollection(
 
 /**
  * Migration for accounts that synced under older builds sharing the guest keys.
- * Copies records whose content matches this account's tracked hash or recorded change
- * hash into the account's dedicated working copy, and migrates unambiguously owned legacy
- * pending records that have no tracked or non-empty change hash while recording their hash.
+ * Copies only records whose content matches this account's tracked hash or recorded
+ * non-empty change hash into the account's dedicated working copy. Unhashed legacy
+ * pending records stay in guest storage and are flagged for explicit owner confirmation.
  * After the account write succeeds, removes the exact migrated guest source entries while
  * leaving distinct guest-edited versions and unrelated guest records intact.
  */
 export function migrateLegacyAccountStorage(
   storage: MetaStorage,
   userId: string,
-  now: () => number = Date.now
+  _now: () => number = Date.now
 ): {
   tournaments: boolean;
   playerLists: boolean;
 } {
+  void _now;
   const meta = loadSyncMeta(storage, userId);
 
   const tournamentsResult = migrateCollection(
@@ -301,8 +346,7 @@ export function migrateLegacyAccountStorage(
     (entry) => {
       const tournament = partitionTournaments([entry]).valid[0];
       return tournament ? { id: tournament.id, data: serializeTournament(tournament) } : null;
-    },
-    now
+    }
   );
 
   const playerListsResult = migrateCollection(
@@ -313,8 +357,7 @@ export function migrateLegacyAccountStorage(
     (entry) => {
       const list = parsePlayerList(entry);
       return list ? { id: list.id, data: serializePlayerList(list) } : null;
-    },
-    now
+    }
   );
 
   if (tournamentsResult.stateChanged || playerListsResult.stateChanged) {

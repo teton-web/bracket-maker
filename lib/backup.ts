@@ -1,8 +1,16 @@
 import type { Tournament, PlayerList } from '@/types/tournament';
 import { noteLocalChanges, notePendingCreates, type LocalItem } from '@/lib/sync/engine';
-import { readLocalPlayerLists, readLocalTournaments } from '@/lib/sync/local-data';
+import {
+  readInvalidLocalPlayerListIds,
+  readInvalidLocalTournamentIds,
+  readLocalPlayerLists,
+  readLocalTournaments,
+  serializePlayerList,
+  serializeTournament,
+} from '@/lib/sync/local-data';
 import { loadSyncMeta, saveSyncMeta, type MetaStorage } from '@/lib/sync/meta';
 import type { SyncCollection } from '@/lib/sync/types';
+import { validatePlayerList, validateTournament } from '@/lib/validators';
 import {
   loadTournaments,
   loadVisibleTournaments,
@@ -85,59 +93,116 @@ export function downloadBackup(userId?: string | null): void {
   }
 }
 
+function isValidDateInput(value: unknown): boolean {
+  if (value instanceof Date) return !Number.isNaN(value.getTime());
+  if (typeof value === 'string' && value.trim().length > 0) {
+    return !Number.isNaN(Date.parse(value));
+  }
+  return false;
+}
+
+function validateBackupPayload(raw: unknown): {
+  version: number;
+  exportedAt: string;
+  appName: string;
+  tournaments: Tournament[];
+  playerLists: PlayerList[];
+} {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('Invalid backup: expected backup object');
+  }
+  const parsed = raw as Record<string, unknown>;
+
+  if (typeof parsed.version !== 'number' || !Number.isFinite(parsed.version) || parsed.version <= 0) {
+    throw new Error('Invalid backup: missing or invalid version field');
+  }
+
+  if (typeof parsed.exportedAt !== 'string' || !isValidDateInput(parsed.exportedAt)) {
+    throw new Error('Invalid backup: missing or invalid exportedAt field');
+  }
+
+  if (typeof parsed.appName !== 'string' || parsed.appName.trim().length === 0) {
+    throw new Error('Invalid backup: missing or invalid appName field');
+  }
+
+  if (!parsed.data || typeof parsed.data !== 'object' || Array.isArray(parsed.data)) {
+    throw new Error('Invalid backup: missing or invalid data field');
+  }
+  const data = parsed.data as Record<string, unknown>;
+
+  if (!Array.isArray(data.tournaments)) {
+    throw new Error('Invalid backup: missing or invalid tournaments array');
+  }
+
+  if (!Array.isArray(data.playerLists)) {
+    throw new Error('Invalid backup: missing or invalid playerLists array');
+  }
+
+  const tournaments: Tournament[] = [];
+  for (const entry of data.tournaments) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new Error('Invalid backup: invalid tournament entry');
+    }
+    const candidate = entry as Record<string, unknown>;
+    if (!isValidDateInput(candidate.createdAt)) {
+      throw new Error('Invalid backup: tournament has invalid createdAt');
+    }
+    if (candidate.completedAt !== null && candidate.completedAt !== undefined && !isValidDateInput(candidate.completedAt)) {
+      throw new Error('Invalid backup: tournament has invalid completedAt');
+    }
+    const validated = validateTournament(entry);
+    if (!validated || validated.id.trim().length === 0) {
+      throw new Error('Invalid backup: tournament failed schema validation');
+    }
+    tournaments.push(validated);
+  }
+
+  const playerLists: PlayerList[] = [];
+  for (const entry of data.playerLists) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new Error('Invalid backup: invalid player list entry');
+    }
+    const candidate = entry as Record<string, unknown>;
+    if (!isValidDateInput(candidate.createdAt) || !isValidDateInput(candidate.updatedAt)) {
+      throw new Error('Invalid backup: player list has invalid timestamps');
+    }
+    const validated = validatePlayerList(entry);
+    if (!validated || validated.id.trim().length === 0) {
+      throw new Error('Invalid backup: player list failed schema validation');
+    }
+    playerLists.push(validated);
+  }
+
+  return {
+    version: parsed.version,
+    exportedAt: parsed.exportedAt,
+    appName: parsed.appName,
+    tournaments,
+    playerLists,
+  };
+}
+
 /**
  * Parse and validate a backup file
  */
 export function parseBackupFile(content: string): BackupData {
   try {
-    const parsed = JSON.parse(content) as BackupData;
+    const parsed: unknown = JSON.parse(content);
+    const validated = validateBackupPayload(parsed);
 
-    // Validate structure
-    if (!parsed.version || typeof parsed.version !== 'number') {
-      throw new Error('Invalid backup: missing or invalid version field');
-    }
-
-    if (!parsed.exportedAt || typeof parsed.exportedAt !== 'string') {
-      throw new Error('Invalid backup: missing or invalid exportedAt field');
-    }
-
-    if (!parsed.appName || typeof parsed.appName !== 'string') {
-      throw new Error('Invalid backup: missing or invalid appName field');
-    }
-
-    if (!parsed.data || typeof parsed.data !== 'object') {
-      throw new Error('Invalid backup: missing or invalid data field');
-    }
-
-    if (!Array.isArray(parsed.data.tournaments)) {
-      throw new Error('Invalid backup: missing or invalid tournaments array');
-    }
-
-    if (!Array.isArray(parsed.data.playerLists)) {
-      throw new Error('Invalid backup: missing or invalid playerLists array');
-    }
-
-    // Validate tournament structure
-    for (const tournament of parsed.data.tournaments) {
-      if (!tournament.id || !tournament.name || !tournament.status) {
-        throw new Error('Invalid backup: tournament missing required fields');
-      }
-      if (!Array.isArray(tournament.players) || !Array.isArray(tournament.matches)) {
-        throw new Error('Invalid backup: tournament missing players or matches arrays');
-      }
-    }
-
-    // Validate player list structure
-    for (const list of parsed.data.playerLists) {
-      if (!list.id || !list.name) {
-        throw new Error('Invalid backup: player list missing required fields');
-      }
-      if (!Array.isArray(list.players)) {
-        throw new Error('Invalid backup: player list missing players array');
-      }
-    }
-
-    return parsed;
+    return {
+      version: validated.version,
+      exportedAt: validated.exportedAt,
+      appName: validated.appName,
+      data: {
+        tournaments: validated.tournaments.map(
+          (t) => serializeTournament(t) as unknown as SerializedTournament
+        ),
+        playerLists: validated.playerLists.map(
+          (list) => serializePlayerList(list) as unknown as SerializedPlayerList
+        ),
+      },
+    };
   } catch (error) {
     if (error instanceof SyntaxError) {
       throw new Error('Invalid JSON format');
@@ -154,7 +219,11 @@ function recordRestoredChanges(
 ): void {
   try {
     let meta = loadSyncMeta(storage, userId);
-    const recordCollection = (collection: SyncCollection, items: LocalItem[]) => {
+    const recordCollection = (
+      collection: SyncCollection,
+      items: LocalItem[],
+      invalidLocalIds: ReadonlySet<string>
+    ) => {
       let state = meta.collections[collection];
       const restoredIds = new Set(items.map((item) => item.id));
       if (state.localOnly.some((id) => restoredIds.has(id))) {
@@ -165,15 +234,18 @@ function recordRestoredChanges(
       }
       const created = items.map((item) => item.id).filter((id) => !state.tracked[id]);
       state = notePendingCreates(state, created);
-      state = noteLocalChanges(state, items, timestamp, undefined, { preserveReverts: true });
+      state = noteLocalChanges(state, items, timestamp, undefined, {
+        preserveReverts: true,
+        invalidLocalIds,
+      });
       meta = { ...meta, collections: { ...meta.collections, [collection]: state } };
     };
 
     if (saved.tournaments) {
-      recordCollection('tournaments', readLocalTournaments(userId));
+      recordCollection('tournaments', readLocalTournaments(userId), readInvalidLocalTournamentIds(userId));
     }
     if (saved.playerLists) {
-      recordCollection('player-lists', readLocalPlayerLists(userId));
+      recordCollection('player-lists', readLocalPlayerLists(userId), readInvalidLocalPlayerListIds(userId));
     }
 
     saveSyncMeta(storage, userId, meta);
@@ -198,18 +270,9 @@ export function restoreBackup(
   }
 
   try {
-    // Convert date strings back to Date objects
-    const tournaments: Tournament[] = backup.data.tournaments.map((t) => ({
-      ...t,
-      createdAt: new Date(t.createdAt),
-      completedAt: t.completedAt ? new Date(t.completedAt) : null,
-    }));
-
-    const playerLists: PlayerList[] = backup.data.playerLists.map((list) => ({
-      ...list,
-      createdAt: new Date(list.createdAt),
-      updatedAt: new Date(list.updatedAt),
-    }));
+    // Validate every tournament and player list entry with the storage schemas
+    // before writing either collection so malformed backups leave existing storage intact.
+    const { tournaments, playerLists } = validateBackupPayload(backup);
 
     let savedTournaments = false;
     let savedPlayerLists = false;

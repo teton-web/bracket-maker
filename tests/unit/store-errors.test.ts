@@ -3,7 +3,7 @@ import { DrizzleQueryError } from 'drizzle-orm';
 import type { Database } from '@/lib/db/client';
 import { StoreError, safeDbErrorCode, statusForDbErrorCode } from '@/lib/db/errors';
 import { createDrizzleShareStore } from '@/lib/share/drizzle-store';
-import { createShare, listShares, revokeShare } from '@/lib/share/handlers';
+import { SHARE_USER_HEADER, createShare, listShares, revokeShare, revokeShareRequest } from '@/lib/share/handlers';
 import { loadSharedTournament } from '@/lib/share/server';
 import { createDrizzleSyncStore } from '@/lib/sync/drizzle-store';
 import { deleteRecord, getRecord, listRecords, putRecord } from '@/lib/sync/handlers';
@@ -227,13 +227,34 @@ describe('API handlers return generic 500 or 503 JSON on database errors', () =>
       const deps = { getUserId: async () => SECRET_OWNER, getStore: () => store };
 
       const responses = [
-        await listShares(deps, new Request('http://localhost/api/shares?tournamentId=t1')),
+        await listShares(
+          deps,
+          new Request('http://localhost/api/shares?tournamentId=t1', {
+            headers: { [SHARE_USER_HEADER]: SECRET_OWNER },
+          })
+        ),
         await createShare(
           deps,
           new Request('http://localhost/api/shares', {
             method: 'POST',
-            headers: { Origin: 'http://localhost', 'Content-Type': 'application/json' },
+            headers: {
+              Origin: 'http://localhost',
+              'Content-Type': 'application/json',
+              [SHARE_USER_HEADER]: SECRET_OWNER,
+            },
             body: JSON.stringify({ tournamentId: 't1' }),
+          })
+        ),
+        await revokeShareRequest(
+          deps,
+          new Request('http://localhost/api/shares', {
+            method: 'DELETE',
+            headers: {
+              Origin: 'http://localhost',
+              'Content-Type': 'application/json',
+              [SHARE_USER_HEADER]: SECRET_OWNER,
+            },
+            body: JSON.stringify({ slug: SECRET_SLUG }),
           })
         ),
         await revokeShare(deps, SECRET_SLUG),

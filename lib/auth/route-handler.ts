@@ -25,7 +25,6 @@ export function createBoundedAuthHandler(
 ): AuthMethodHandler {
   return async (request, context) => {
     if (isDeclaredContentLengthOverLimit(request, maxBytes)) {
-      await request.body?.cancel().catch(() => {});
       return jsonError('too-large', 413);
     }
 

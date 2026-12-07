@@ -18,7 +18,15 @@ import {
 import { isGroupStageComplete, isRoundComplete, countQualifiedPlayers, getPlayerRecord } from '@/lib/standings';
 import { useLocalStorage } from '@/hooks/useLocalStorage';
 import { useHydrated } from '@/hooks/useHydrated';
-import { partitionTournaments, sanitizeTournamentFormatConfig } from '@/lib/validators';
+import {
+  checkProjectedScheduleSize,
+  checkTournamentCollectionCounts,
+  formatProjectedScheduleError,
+  getMaxPlayersForFormat,
+  getSwissFixedMaxRounds,
+  partitionTournaments,
+  sanitizeTournamentFormatConfig,
+} from '@/lib/validators';
 import {
   LOCAL_DATA_CHANGED_EVENT,
   STORAGE_KEY,
@@ -352,11 +360,26 @@ function TournamentProviderInner({
         }
       }
       const removed = new Set(remove);
+      const invalidIds = new Set<string>();
+      for (const entry of baseInvalid) {
+        if (
+          entry &&
+          typeof entry === 'object' &&
+          !Array.isArray(entry) &&
+          typeof (entry as { id?: unknown }).id === 'string' &&
+          (entry as { id: string }).id.length > 0
+        ) {
+          invalidIds.add((entry as { id: string }).id);
+        }
+      }
       // Map keeps each existing tournament's position; new ones go last
       const byId = new Map(
         baseValid.filter((t) => !removed.has(t.id)).map((t) => [t.id, t] as const)
       );
-      for (const tournament of upsert) byId.set(tournament.id, tournament);
+      for (const tournament of upsert) {
+        if (invalidIds.has(tournament.id)) continue;
+        byId.set(tournament.id, tournament);
+      }
       const updated = [...byId.values()];
       // Only if saved: sync then knows to keep the revision it had and try again later
       const saved = setRawAccountTournaments(
@@ -417,7 +440,11 @@ function TournamentProviderInner({
   };
 
   const updateTournament = (tournament: Tournament) => {
-    const sanitizedConfig = sanitizeTournamentFormatConfig(tournament.format, tournament.formatConfig);
+    const sanitizedConfig = sanitizeTournamentFormatConfig(
+      tournament.format,
+      tournament.formatConfig,
+      { currentSwissRound: tournament.currentSwissRound, matches: tournament.matches }
+    );
     const normalized =
       sanitizedConfig === tournament.formatConfig
         ? tournament
@@ -455,6 +482,22 @@ function TournamentProviderInner({
   const startTournament = (id: string) => {
     const tournament = findTournament(id);
     if (!tournament || tournament.status !== 'draft') return;
+
+    const scheduleError = checkProjectedScheduleSize(
+      tournament.format,
+      tournament.players.length,
+      tournament.formatConfig
+    );
+    if (scheduleError) {
+      toast.error(
+        formatProjectedScheduleError(
+          tournament.format,
+          scheduleError,
+          getMaxPlayersForFormat(tournament.format, tournament.formatConfig)
+        )
+      );
+      return;
+    }
 
     const matches = generateBracket(
       tournament.players,
@@ -523,6 +566,33 @@ function TournamentProviderInner({
   ) => {
     const tournament = findTournament(tournamentId);
     if (!tournament) return;
+
+    const targetMatch = tournament.matches.find((m) => m.id === matchId);
+    if (targetMatch && targetMatch.bracket === 'group' && targetMatch.groupId) {
+      if (player1Id !== null && player2Id !== null && player1Id === player2Id) {
+        toast.error('Cannot assign the same player to both slots');
+        return;
+      }
+      const playerIds = new Set(tournament.players.map((p) => p.id));
+      const otherGroupPlayers = new Set<string>();
+      for (const player of tournament.players) {
+        if (player.groupId && player.groupId !== targetMatch.groupId) {
+          otherGroupPlayers.add(player.id);
+        }
+      }
+      for (const m of tournament.matches) {
+        if (m.bracket !== 'group' || !m.groupId || m.groupId === targetMatch.groupId) continue;
+        if (m.player1Id) otherGroupPlayers.add(m.player1Id);
+        if (m.player2Id) otherGroupPlayers.add(m.player2Id);
+      }
+      for (const pid of [player1Id, player2Id]) {
+        if (pid === null) continue;
+        if (!playerIds.has(pid) || otherGroupPlayers.has(pid)) {
+          toast.error('Players in a group match must belong to that group');
+          return;
+        }
+      }
+    }
 
     const updatedMatches = overrideMatchPlayersLib(
       tournament.matches,
@@ -598,9 +668,19 @@ function TournamentProviderInner({
         tournament.formatConfig
       );
 
+      const nextMatches = [...tournament.matches, ...newMatches];
+      const countError = checkTournamentCollectionCounts({
+        players: tournament.players,
+        matches: nextMatches,
+      });
+      if (countError) {
+        toast.error(`Cannot generate next round: schedule exceeds maximum of ${countError.max.toLocaleString()} ${countError.field === 'total' ? 'combined items' : countError.field}`);
+        return;
+      }
+
       const updated: Tournament = {
         ...tournament,
-        matches: [...tournament.matches, ...newMatches],
+        matches: nextMatches,
         currentSwissRound: currentRound + 1,
       };
 
@@ -608,8 +688,7 @@ function TournamentProviderInner({
       toast.success(`Qualification Round ${currentRound + 1} generated`);
     } else {
       // Fixed rounds mode
-      const totalRounds = tournament.formatConfig?.numberOfRounds ||
-        Math.ceil(Math.log2(tournament.players.length));
+      const totalRounds = getSwissFixedMaxRounds(tournament.players.length, tournament.formatConfig);
 
       if (currentRound >= totalRounds) {
         toast.info('All Swiss rounds are complete');
@@ -624,9 +703,19 @@ function TournamentProviderInner({
         tournament.formatConfig
       );
 
+      const nextMatches = [...tournament.matches, ...newMatches];
+      const countError = checkTournamentCollectionCounts({
+        players: tournament.players,
+        matches: nextMatches,
+      });
+      if (countError) {
+        toast.error(`Cannot generate next round: schedule exceeds maximum of ${countError.max.toLocaleString()} ${countError.field === 'total' ? 'combined items' : countError.field}`);
+        return;
+      }
+
       const updated: Tournament = {
         ...tournament,
-        matches: [...tournament.matches, ...newMatches],
+        matches: nextMatches,
         currentSwissRound: currentRound + 1,
       };
 
@@ -669,9 +758,19 @@ function TournamentProviderInner({
     // Generate knockout bracket from qualified players
     const knockoutMatches = generateKnockoutFromSwiss(sortedQualifiedPlayers);
 
+    const nextMatches = [...tournament.matches, ...knockoutMatches];
+    const countError = checkTournamentCollectionCounts({
+      players: tournament.players,
+      matches: nextMatches,
+    });
+    if (countError) {
+      toast.error(`Cannot generate knockout bracket: schedule exceeds maximum of ${countError.max.toLocaleString()} ${countError.field === 'total' ? 'combined items' : countError.field}`);
+      return;
+    }
+
     const updated: Tournament = {
       ...tournament,
-      matches: [...tournament.matches, ...knockoutMatches],
+      matches: nextMatches,
       swissQualificationComplete: true,
     };
 
@@ -702,9 +801,19 @@ function TournamentProviderInner({
       tournament.formatConfig
     );
 
+    const nextMatches = [...tournament.matches, ...knockoutMatches];
+    const countError = checkTournamentCollectionCounts({
+      players: tournament.players,
+      matches: nextMatches,
+    });
+    if (countError) {
+      toast.error(`Cannot generate knockout bracket: schedule exceeds maximum of ${countError.max.toLocaleString()} ${countError.field === 'total' ? 'combined items' : countError.field}`);
+      return;
+    }
+
     const updated: Tournament = {
       ...tournament,
-      matches: [...tournament.matches, ...knockoutMatches],
+      matches: nextMatches,
       groupStageComplete: true,
     };
 

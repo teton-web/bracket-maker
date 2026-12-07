@@ -90,6 +90,89 @@ test.describe('Backup and restore', () => {
     });
     await expect(page.getByText(/Failed to import backup/)).toBeVisible();
   });
+
+  test('a malformed player list nested in an otherwise valid backup is rejected with existing data intact', async ({
+    page,
+  }) => {
+    await createTournament(page, { name: 'Keep Existing Cup', format: 'Single Elimination', players: FOUR });
+    await page.evaluate((key) => {
+      localStorage.setItem(
+        key,
+        JSON.stringify([
+          {
+            id: 'existing-list-1',
+            name: 'Keep Existing Roster',
+            players: [{ name: 'Alice' }, { name: 'Bob' }],
+            createdAt: '2026-11-01T12:00:00.000Z',
+            updatedAt: '2026-11-01T12:00:00.000Z',
+          },
+        ])
+      );
+    }, STORAGE_KEYS.PLAYER_LISTS);
+
+    await page.goto('/');
+    const before = await page.evaluate(
+      (keys) => ({
+        tournaments: localStorage.getItem(keys.TOURNAMENTS),
+        playerLists: localStorage.getItem(keys.PLAYER_LISTS),
+      }),
+      STORAGE_KEYS
+    );
+
+    const malformedBackup = JSON.stringify({
+      version: 1,
+      exportedAt: '2026-11-01T12:00:00.000Z',
+      appName: 'bracket-maker',
+      data: {
+        tournaments: [
+          {
+            id: 'incoming-t1',
+            name: 'Incoming Cup',
+            format: 'single-elimination',
+            status: 'draft',
+            players: [
+              { id: 'p1', name: 'Ann', seed: 1 },
+              { id: 'p2', name: 'Bob', seed: 2 },
+            ],
+            matches: [],
+            createdAt: '2026-11-01T12:00:00.000Z',
+            completedAt: null,
+          },
+        ],
+        playerLists: [
+          {
+            id: 'bad-list-1',
+            name: { broken: true },
+            players: [{ name: 'Ann' }],
+            createdAt: '2026-11-01T12:00:00.000Z',
+            updatedAt: '2026-11-01T12:00:00.000Z',
+          },
+        ],
+      },
+    });
+
+    await page.locator('input[type="file"][accept=".json"]').setInputFiles({
+      name: 'malformed-list.json',
+      mimeType: 'application/json',
+      buffer: Buffer.from(malformedBackup),
+    });
+
+    await expect(page.getByText(/Failed to import backup/)).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Restore Backup' })).toHaveCount(0);
+
+    const after = await page.evaluate(
+      (keys) => ({
+        tournaments: localStorage.getItem(keys.TOURNAMENTS),
+        playerLists: localStorage.getItem(keys.PLAYER_LISTS),
+      }),
+      STORAGE_KEYS
+    );
+    expect(after).toEqual(before);
+
+    // Players page still renders cleanly with the original list
+    await page.goto('/players');
+    await expect(page.getByText('Keep Existing Roster')).toBeVisible();
+  });
 });
 
 test.describe('Stored data', () => {

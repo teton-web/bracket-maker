@@ -497,32 +497,57 @@ export function layoutGroupKnockout(
   const nodes: BracketNode[] = [];
   const edges: BracketEdge[] = [];
   
-  const groupMatches = matches.filter(m => m.bracket === 'group');
-  const knockoutMatches = matches.filter(m => m.bracket !== 'group');
-  
-  // Get unique groups
-  const groups = new Set<string>();
-  groupMatches.forEach(m => {
-    if (m.groupId) groups.add(m.groupId);
-  });
-  const sortedGroups = Array.from(groups).sort();
-  
+  const matchesByGroup = new Map<string, Match[]>();
+  const playerIdsByGroup = new Map<string, Set<string>>();
+  const knockoutMatches: Match[] = [];
+
+  for (const match of matches) {
+    if (match.bracket === 'group') {
+      if (!match.groupId) continue;
+      let bucket = matchesByGroup.get(match.groupId);
+      let groupPlayerIds = playerIdsByGroup.get(match.groupId);
+      if (!bucket || !groupPlayerIds) {
+        bucket = [];
+        groupPlayerIds = new Set<string>();
+        matchesByGroup.set(match.groupId, bucket);
+        playerIdsByGroup.set(match.groupId, groupPlayerIds);
+      }
+      bucket.push(match);
+      if (match.player1Id) groupPlayerIds.add(match.player1Id);
+      if (match.player2Id) groupPlayerIds.add(match.player2Id);
+    } else {
+      knockoutMatches.push(match);
+    }
+  }
+
+  const playerById = new Map<string, { player: Player; order: number }>();
+  for (let i = 0; i < players.length; i++) {
+    const player = players[i];
+    playerById.set(player.id, { player, order: i });
+  }
+
+  const sortedGroups = Array.from(matchesByGroup.keys()).sort();
+
   // Layout group nodes
   const groupsPerRow = 2;
   sortedGroups.forEach((groupId, index) => {
     const col = index % groupsPerRow;
     const row = Math.floor(index / groupsPerRow);
-    
+
     const x = col * (GROUP_NODE_WIDTH + HORIZONTAL_SPACING);
     const y = row * (GROUP_NODE_HEIGHT + VERTICAL_SPACING);
-    
-    const groupPlayerIds = new Set<string>();
-    const thisGroupMatches = groupMatches.filter(m => m.groupId === groupId);
-    thisGroupMatches.forEach(m => {
-      if (m.player1Id) groupPlayerIds.add(m.player1Id);
-      if (m.player2Id) groupPlayerIds.add(m.player2Id);
-    });
-    
+
+    const thisGroupMatches = matchesByGroup.get(groupId) ?? [];
+    const groupPlayerIds = playerIdsByGroup.get(groupId);
+    const groupPlayers: { player: Player; order: number }[] = [];
+    if (groupPlayerIds) {
+      for (const playerId of groupPlayerIds) {
+        const entry = playerById.get(playerId);
+        if (entry) groupPlayers.push(entry);
+      }
+      groupPlayers.sort((a, b) => a.order - b.order);
+    }
+
     nodes.push({
       id: `group-${groupId}`,
       type: 'groupNode',
@@ -530,7 +555,7 @@ export function layoutGroupKnockout(
       data: {
         groupId,
         groupMatches: thisGroupMatches,
-        players: players.filter(p => groupPlayerIds.has(p.id)),
+        players: groupPlayers.map((entry) => entry.player),
         ...callbacks,
       },
     });

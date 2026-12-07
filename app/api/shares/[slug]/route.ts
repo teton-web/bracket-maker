@@ -4,7 +4,7 @@ import { serverShareDeps } from '@/lib/share/server';
 
 export const dynamic = 'force-dynamic';
 
-export async function DELETE(_request: NextRequest, context: RouteContext<'/api/shares/[slug]'>) {
+export async function DELETE(request: NextRequest, context: RouteContext<'/api/shares/[slug]'>) {
   const { slug } = await context.params;
-  return revokeShare(serverShareDeps, slug);
+  return revokeShare(serverShareDeps, slug, request);
 }

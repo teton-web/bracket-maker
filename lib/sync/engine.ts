@@ -61,6 +61,8 @@ export interface CollectionSyncState {
   pending: string[];
   /** Guest record ids this account has already imported into its own working copy */
   imported?: string[];
+  /** Legacy unhashed pending record ids awaiting owner confirmation before account import */
+  legacyPending?: string[];
 }
 
 /**
@@ -112,15 +114,20 @@ export function noteLocalChanges(
   local: LocalItem[],
   now: number,
   foreign?: ForeignContent,
-  options?: { preserveExistingOnly?: boolean; preserveReverts?: boolean }
+  options?: {
+    preserveExistingOnly?: boolean;
+    preserveReverts?: boolean;
+    invalidLocalIds?: ReadonlySet<string>;
+  }
 ): CollectionSyncState {
   const items = new Map(local.map((item) => [item.id, item]));
+  const invalidLocalIds = options?.invalidLocalIds;
   const changes: Record<string, LocalChange> = {};
   for (const [id, tracked] of Object.entries(state.tracked)) {
     const previous = state.changes[id];
     const item = items.get(id);
     if (!item) {
-      if (previous?.hash === null) changes[id] = previous;
+      if (previous?.hash === null || (invalidLocalIds?.has(id) && previous)) changes[id] = previous;
       continue;
     }
     const hash = hashRecord(item.data);
@@ -139,10 +146,16 @@ export function noteLocalChanges(
   for (const [id, change] of Object.entries(state.changes)) {
     if (!state.tracked[id] && change.hash === null && !items.has(id)) changes[id] = change;
   }
-  const pending = state.pending.filter((id) => items.has(id) && !state.tracked[id]);
+  const pending = state.pending.filter(
+    (id) => (items.has(id) || Boolean(invalidLocalIds?.has(id))) && !state.tracked[id]
+  );
   for (const id of pending) {
     const previous = state.changes[id];
-    const item = items.get(id)!;
+    const item = items.get(id);
+    if (!item) {
+      if (previous) changes[id] = previous;
+      continue;
+    }
     const hash = hashRecord(item.data);
     if (previous && previous.hash === hash) changes[id] = previous;
     else if (foreign?.(id, hash)) continue;
@@ -209,14 +222,15 @@ export function mergeConcurrentNotes(
     const current = changes[id];
     if (!current || change.at >= current.at) changes[id] = change;
   }
-  const imported = during.imported ?? result.imported;
-  return {
-    ...result,
+  const merged: CollectionSyncState = {
+    tracked: result.tracked,
     changes,
     pending,
     localOnly: during.localOnly,
-    ...(imported && imported.length > 0 ? { imported } : {}),
   };
+  if (during.imported && during.imported.length > 0) merged.imported = during.imported;
+  if (during.legacyPending && during.legacyPending.length > 0) merged.legacyPending = during.legacyPending;
+  return merged;
 }
 
 export type SyncAction =
@@ -240,9 +254,22 @@ export interface PlanInput {
    * working copy) are never uploaded; the account's cloud copy is restored instead.
    */
   requireNotedChanges?: boolean;
+  /**
+   * Ids present in local storage that failed validation (e.g. oversized or unreadable).
+   * Never treated as missing, never uploaded, and never overwritten or removed by sync.
+   */
+  invalidLocalIds?: ReadonlySet<string>;
 }
 
-export function planSync({ local, state, remote, shouldUpload, foreign, requireNotedChanges }: PlanInput): SyncAction[] {
+export function planSync({
+  local,
+  state,
+  remote,
+  shouldUpload,
+  foreign,
+  requireNotedChanges,
+  invalidLocalIds,
+}: PlanInput): SyncAction[] {
   const actions: SyncAction[] = [];
   const localById = new Map(local.map((item) => [item.id, item]));
   const remoteById = new Map(remote.map((record) => [record.id, record]));
@@ -250,6 +277,7 @@ export function planSync({ local, state, remote, shouldUpload, foreign, requireN
   const ids = new Set([...Object.keys(state.tracked), ...remoteById.keys(), ...localById.keys()]);
 
   for (const id of ids) {
+    if (invalidLocalIds?.has(id)) continue;
     const tracked = state.tracked[id];
     const server = remoteById.get(id);
     const item = localById.get(id);

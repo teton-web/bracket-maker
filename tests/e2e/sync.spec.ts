@@ -450,4 +450,168 @@ test.describe('Signed in (mocked session)', () => {
     await expect.poll(() => aliceApi.records.has(`tournaments/${pendingId}`)).toBe(true);
     expect(bobApi.records.has(`tournaments/${pendingId}`)).toBe(false);
   });
+
+  test('switching accounts discards an open new-tournament roster draft and open backup restore modal', async ({
+    page,
+  }) => {
+    test.slow();
+    const USER_B = { id: 'e2e-user-2', email: 'second@example.test' };
+
+    // Seed Account A's player list and Account B's existing tournament
+    await page.evaluate(
+      ({ keys, userA, userB }) => {
+        localStorage.setItem(
+          `${keys.PLAYER_LISTS}:${userA}`,
+          JSON.stringify([
+            {
+              id: 'alice-roster-1',
+              name: 'Alice Private Roster',
+              players: [{ name: 'AlicePlayer1' }, { name: 'AlicePlayer2' }],
+              createdAt: '2026-11-01T12:00:00.000Z',
+              updatedAt: '2026-11-01T12:00:00.000Z',
+            },
+          ])
+        );
+        localStorage.setItem(
+          `${keys.TOURNAMENTS}:${userB}`,
+          JSON.stringify([
+            {
+              id: 'bob-existing-1',
+              name: 'Bob Existing Cup',
+              format: 'single-elimination',
+              status: 'draft',
+              players: [
+                { id: 'bp1', name: 'BobP1', seed: 1 },
+                { id: 'bp2', name: 'BobP2', seed: 2 },
+              ],
+              matches: [],
+              createdAt: '2026-11-01T12:00:00.000Z',
+              completedAt: null,
+            },
+          ])
+        );
+        localStorage.setItem(
+          `bracket-maker-sync:${userA}`,
+          JSON.stringify({
+            importChoice: 'declined',
+            collections: {
+              tournaments: { tracked: {}, changes: {}, localOnly: [], pending: [] },
+              'player-lists': { tracked: {}, changes: {}, localOnly: [], pending: [] },
+            },
+          })
+        );
+        localStorage.setItem(
+          `bracket-maker-sync:${userB}`,
+          JSON.stringify({
+            importChoice: 'declined',
+            collections: {
+              tournaments: { tracked: {}, changes: {}, localOnly: [], pending: [] },
+              'player-lists': { tracked: {}, changes: {}, localOnly: [], pending: [] },
+            },
+          })
+        );
+      },
+      { keys: STORAGE_KEYS, userA: USER.id, userB: USER_B.id }
+    );
+
+    // 1. Account A opens /tournament/new and loads A's roster draft
+    await mockSession(page, USER);
+    await mockSyncApi(page, { userId: USER.id });
+    await page.goto('/tournament/new');
+    await expect(syncStatus(page)).toHaveAttribute('data-status', 'synced');
+    await page.getByLabel('Tournament Name').fill('Alice Draft Cup');
+    await page.locator('select').filter({ hasText: 'Load saved list...' }).selectOption('alice-roster-1');
+    await expect(page.getByText('AlicePlayer1')).toBeVisible();
+    await expect(page.getByText('AlicePlayer2')).toBeVisible();
+
+    // Switch session to Account B while /tournament/new is open (simulating another tab signing in)
+    await mockSession(page, USER_B);
+    await mockSyncApi(page, { userId: USER_B.id });
+    const switchedToB1 = page.waitForResponse(
+      (res) => res.url().includes('/api/auth/get-session') && res.status() === 200
+    );
+    await page.evaluate(() => {
+      window.dispatchEvent(
+        new StorageEvent('storage', {
+          key: 'better-auth.message',
+          newValue: JSON.stringify({ event: 'session', data: { trigger: 'getSession' }, clientId: 'other-tab-1' }),
+        })
+      );
+    });
+    await switchedToB1;
+
+    // Draft clears automatically; A's players and title are gone and nothing is written to B or guest
+    await expect(page.getByText('AlicePlayer1')).toHaveCount(0, { timeout: 10_000 });
+    await expect(page.getByText('AlicePlayer2')).toHaveCount(0);
+    await expect(page.getByLabel('Tournament Name')).toHaveValue('');
+
+    // 2. Account A selects a backup file in Header, then session switches to Account B before confirmation
+    await mockSession(page, USER);
+    await mockSyncApi(page, { userId: USER.id });
+    await page.goto('/');
+    await expect(syncStatus(page)).toHaveAttribute('data-status', 'synced');
+
+    const aliceBackup = JSON.stringify({
+      version: 1,
+      exportedAt: '2026-11-01T12:00:00.000Z',
+      appName: 'bracket-maker',
+      data: {
+        tournaments: [
+          {
+            id: 'alice-backup-t1',
+            name: 'Alice Backup Cup',
+            format: 'single-elimination',
+            status: 'draft',
+            players: [
+              { id: 'ap1', name: 'AP1', seed: 1 },
+              { id: 'ap2', name: 'AP2', seed: 2 },
+            ],
+            matches: [],
+            createdAt: '2026-11-01T12:00:00.000Z',
+            completedAt: null,
+          },
+        ],
+        playerLists: [],
+      },
+    });
+    await page.locator('input[type="file"][accept=".json"]').setInputFiles({
+      name: 'alice-backup.json',
+      mimeType: 'application/json',
+      buffer: Buffer.from(aliceBackup),
+    });
+    await expect(page.getByRole('heading', { name: 'Restore Backup' })).toBeVisible();
+
+    // Switch session to Account B while confirmation modal is open (simulating another tab signing in)
+    await mockSession(page, USER_B);
+    await mockSyncApi(page, { userId: USER_B.id });
+    const switchedToB2 = page.waitForResponse(
+      (res) => res.url().includes('/api/auth/get-session') && res.status() === 200
+    );
+    await page.evaluate(() => {
+      window.dispatchEvent(
+        new StorageEvent('storage', {
+          key: 'better-auth.message',
+          newValue: JSON.stringify({ event: 'session', data: { trigger: 'getSession' }, clientId: 'other-tab-2' }),
+        })
+      );
+    });
+    await switchedToB2;
+
+    // Confirmation dialog closes immediately and neither B nor guest receives A's backup
+    await expect(page.getByRole('heading', { name: 'Restore Backup' })).toHaveCount(0, { timeout: 10_000 });
+    const storedAfter = await page.evaluate(
+      ({ keys, userB }) => ({
+        bobTournaments: localStorage.getItem(`${keys.TOURNAMENTS}:${userB}`) ?? '',
+        guestTournaments: localStorage.getItem(keys.TOURNAMENTS) ?? '',
+        bobLists: localStorage.getItem(`${keys.PLAYER_LISTS}:${userB}`) ?? '',
+        guestLists: localStorage.getItem(keys.PLAYER_LISTS) ?? '',
+      }),
+      { keys: STORAGE_KEYS, userB: USER_B.id }
+    );
+    expect(storedAfter.bobTournaments).toContain('Bob Existing Cup');
+    expect(storedAfter.bobTournaments).not.toContain('Alice Backup Cup');
+    expect(storedAfter.guestTournaments).not.toContain('Alice Backup Cup');
+    expect(storedAfter.bobLists).not.toContain('AlicePlayer1');
+    expect(storedAfter.guestLists).not.toContain('AlicePlayer1');
+  });
 });

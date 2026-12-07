@@ -236,4 +236,56 @@ describe('sparse round grouping in bracket layout', () => {
       expect(Number.isFinite(node.position.y)).toBe(true);
     }
   });
+
+  test('indexes group matches and players once so many-group layout visits remain linear', () => {
+    const groupCount = 200;
+    const players: Player[] = Array.from({ length: groupCount * 2 }, (_, i) => ({
+      id: `p${i + 1}`,
+      name: `Player ${i + 1}`,
+      seed: i + 1,
+    }));
+    const matches: Match[] = Array.from({ length: groupCount }, (_, i) => ({
+      id: `gm-${i + 1}`,
+      bracket: 'group',
+      round: 1,
+      position: i + 1,
+      player1Id: `p${i * 2 + 1}`,
+      player2Id: `p${i * 2 + 2}`,
+      player1Score: null,
+      player2Score: null,
+      winnerId: null,
+      isBye: false,
+      groupId: `group-${String(i + 1).padStart(3, '0')}`,
+      nextMatchId: null,
+      nextMatchPosition: null,
+      loserNextMatchId: null,
+      loserNextMatchPosition: null,
+    }));
+
+    let matchElementVisits = 0;
+    let playerElementVisits = 0;
+    const countedMatches = new Proxy(matches, {
+      get(target, prop, receiver) {
+        if (typeof prop === 'string' && /^\d+$/.test(prop)) matchElementVisits++;
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    const countedPlayers = new Proxy(players, {
+      get(target, prop, receiver) {
+        if (typeof prop === 'string' && /^\d+$/.test(prop)) playerElementVisits++;
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+
+    const { nodes } = layoutGroupKnockout(countedMatches, countedPlayers, undefined, false, null, {});
+    expect(nodes).toHaveLength(groupCount);
+    expect(nodes[0].data.groupId).toBe('group-001');
+    expect(nodes[0].data.players.map((p) => p.id)).toEqual(['p1', 'p2']);
+    expect(nodes[groupCount - 1].data.groupId).toBe('group-200');
+    expect(nodes[groupCount - 1].data.players.map((p) => p.id)).toEqual(['p399', 'p400']);
+
+    // Strictly linear in match and player counts (quadratic scanning would visit 40k+ matches and 80k+ players)
+    expect(matchElementVisits).toBeLessThanOrEqual(matches.length * 2);
+    expect(playerElementVisits).toBeLessThanOrEqual(players.length * 2);
+  });
 });
