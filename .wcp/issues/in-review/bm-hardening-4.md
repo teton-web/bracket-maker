@@ -83,3 +83,4 @@ Verified locally on `bm-hardening-4`:
 - `DATABASE_URL="" bun run test --project=chromium --workers=2 --reporter=line`: 106 passed, 0 failed (baseline 101; +5 new E2E tests, 0 flakes).
 
 - 2026-12-07 10:45 MST: local checks confirmed on 48799ae (lint 0, typechecks, 273 unit, build, 106 e2e). Pushing and opening PR into dev.
+- 2026-12-07 10:50 MST: PR #14 review round 1 fix in `lib/sync/engine.ts` (`mergeConcurrentNotes` preserves removal of `legacyPending` from current notes without retaining removed fields from `result`) with unit tests in `tests/unit/sync-engine.test.ts` and `tests/unit/sync-coordinator.test.ts`.

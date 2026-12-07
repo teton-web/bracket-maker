@@ -201,6 +201,37 @@ describe('mergeConcurrentNotes', () => {
     const before = noteLocalDeletes(notePendingCreates(emptyCollectionState(), ['n']), ['n'], T0);
     expect(mergeConcurrentNotes(before, before, before).changes).toEqual({});
   });
+
+  test('preserves removal of legacyPending entries confirmed during a pass', () => {
+    const before: CollectionSyncState = { ...emptyCollectionState(), legacyPending: ['legacy-1'] };
+    const result: CollectionSyncState = { ...before };
+    const during: CollectionSyncState = {
+      ...emptyCollectionState(),
+      pending: ['legacy-1'],
+      imported: ['legacy-1'],
+    };
+
+    const merged = mergeConcurrentNotes(result, before, during);
+    expect(merged.pending).toEqual(['legacy-1']);
+    expect(merged.imported).toEqual(['legacy-1']);
+    expect(merged.legacyPending).toBeUndefined();
+    expect('legacyPending' in merged).toBe(false);
+
+    const mergedEmpty = mergeConcurrentNotes(result, before, { ...during, legacyPending: [] });
+    expect(mergedEmpty.legacyPending).toBeUndefined();
+    expect('legacyPending' in mergedEmpty).toBe(false);
+
+    const beforeTwo: CollectionSyncState = { ...emptyCollectionState(), legacyPending: ['legacy-1', 'legacy-2'] };
+    const duringOne: CollectionSyncState = {
+      ...emptyCollectionState(),
+      pending: ['legacy-1'],
+      imported: ['legacy-1'],
+      legacyPending: ['legacy-2'],
+    };
+    const mergedPartial = mergeConcurrentNotes({ ...beforeTwo }, beforeTwo, duringOne);
+    expect(mergedPartial.pending).toEqual(['legacy-1']);
+    expect(mergedPartial.legacyPending).toEqual(['legacy-2']);
+  });
 });
 
 describe('planSync', () => {

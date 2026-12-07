@@ -222,16 +222,15 @@ export function mergeConcurrentNotes(
     const current = changes[id];
     if (!current || change.at >= current.at) changes[id] = change;
   }
-  const imported = during.imported ?? result.imported;
-  const legacyPending = during.legacyPending ?? result.legacyPending;
-  return {
-    ...result,
+  const merged: CollectionSyncState = {
+    tracked: result.tracked,
     changes,
     pending,
     localOnly: during.localOnly,
-    ...(imported && imported.length > 0 ? { imported } : {}),
-    ...(legacyPending && legacyPending.length > 0 ? { legacyPending } : {}),
   };
+  if (during.imported && during.imported.length > 0) merged.imported = during.imported;
+  if (during.legacyPending && during.legacyPending.length > 0) merged.legacyPending = during.legacyPending;
+  return merged;
 }
 
 export type SyncAction =

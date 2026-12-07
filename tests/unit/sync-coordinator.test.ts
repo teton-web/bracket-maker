@@ -975,4 +975,91 @@ describe('guest edits and pending record ownership', () => {
     // Unrelated guest record that Alice previously declined is not swept into her account
     expect(await store.get('tournaments', 'alice', 'guest-other')).toBeNull();
   });
+
+  test('confirming the last legacyPending entry during a failed sync pass still allows upload on the next pass', async () => {
+    const store = createMemorySyncStore(() => new Date(clock.now));
+    const b = scopedBrowser();
+
+    b.guest.tournaments.set('legacy-p1', tournamentData('legacy-p1', 'Legacy Pending Cup'));
+
+    const initialMeta = emptySyncMeta();
+    initialMeta.importChoice = 'declined';
+    initialMeta.collections.tournaments.legacyPending = ['legacy-p1'];
+    saveSyncMeta(b.storage, 'alice', initialMeta);
+
+    const alice = b.tab(store, 'alice');
+    expect(importOffer(alice)).toEqual({ tournaments: 1, playerLists: 0 });
+
+    let confirmed = false;
+    const failingPass: SyncSessionDeps = {
+      ...alice,
+      api: {
+        ...alice.api,
+        list: async (collection) => {
+          if (collection === 'tournaments' && !confirmed) {
+            confirmed = true;
+            expect(importAll(alice)).toBe(true);
+            return { ok: false, status: 500 };
+          }
+          return alice.api.list(collection);
+        },
+      },
+    };
+
+    expect(await runSyncPass(failingPass)).toBe('error');
+
+    const afterFailure = loadSyncMeta(b.storage, 'alice').collections.tournaments;
+    expect(afterFailure.pending).toEqual(['legacy-p1']);
+    expect(afterFailure.imported).toEqual(['legacy-p1']);
+    expect(afterFailure.legacyPending).toBeUndefined();
+    expect(importOffer(alice)).toBeNull();
+
+    clock.now += 1000;
+    expect(await runSyncPass(alice)).toBe('synced');
+    expect(nameOf((await store.get('tournaments', 'alice', 'legacy-p1'))?.data)).toBe('Legacy Pending Cup');
+    const settled = loadSyncMeta(b.storage, 'alice').collections.tournaments;
+    expect(settled.tracked['legacy-p1']).toBeDefined();
+    expect(settled.pending).toEqual([]);
+    expect(settled.legacyPending).toBeUndefined();
+  });
+
+  test('confirming the last legacyPending entry after action planning during an in-flight pass still uploads on the next pass', async () => {
+    const store = createMemorySyncStore(() => new Date(clock.now));
+    const b = scopedBrowser();
+
+    b.account('alice').tournaments.set('other-t1', tournamentData('other-t1', 'Other Tournament'));
+    b.guest.tournaments.set('legacy-p1', tournamentData('legacy-p1', 'Legacy Pending Cup'));
+
+    const initialMeta = emptySyncMeta();
+    initialMeta.importChoice = 'declined';
+    initialMeta.collections.tournaments.pending = ['other-t1'];
+    initialMeta.collections.tournaments.legacyPending = ['legacy-p1'];
+    saveSyncMeta(b.storage, 'alice', initialMeta);
+
+    const alice = b.tab(store, 'alice');
+    const racing: SyncSessionDeps = {
+      ...alice,
+      api: whileFirst(alice.api, 'put', () => {
+        expect(importAll(alice)).toBe(true);
+      }),
+    };
+
+    expect(await runSyncPass(racing)).toBe('synced');
+    expect(await store.get('tournaments', 'alice', 'other-t1')).not.toBeNull();
+    expect(await store.get('tournaments', 'alice', 'legacy-p1')).toBeNull();
+
+    const afterFirst = loadSyncMeta(b.storage, 'alice').collections.tournaments;
+    expect(afterFirst.pending).toEqual(['legacy-p1']);
+    expect(afterFirst.imported).toEqual(['legacy-p1']);
+    expect(afterFirst.legacyPending).toBeUndefined();
+    expect(importOffer(alice)).toBeNull();
+
+    clock.now += 1000;
+    expect(await runSyncPass(alice)).toBe('synced');
+    expect(nameOf((await store.get('tournaments', 'alice', 'legacy-p1'))?.data)).toBe('Legacy Pending Cup');
+    const settled = loadSyncMeta(b.storage, 'alice').collections.tournaments;
+    expect(settled.tracked['legacy-p1']).toBeDefined();
+    expect(settled.pending).toEqual([]);
+    expect(settled.legacyPending).toBeUndefined();
+  });
 });
