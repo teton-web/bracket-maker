@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { v4 as uuidv4 } from 'uuid';
 import { toast } from 'sonner';
@@ -69,23 +69,43 @@ export default function NewTournamentPage() {
   const [formatConfig, setFormatConfig] = useState<TournamentFormatConfig>({});
   const [swissMode, setSwissMode] = useState<'fixed' | 'qualification'>('fixed');
   const hydrated = useHydrated();
-  const { userId } = useSync();
+  const { userId, isSessionPending } = useSync();
   const [savedPlayerLists, setSavedPlayerLists] = useState<SavedPlayerList[]>([]);
-  const [savedListsLoadedFor, setSavedListsLoadedFor] = useState<string | null | undefined>(undefined);
+  const [draftOwner, setDraftOwner] = useState<string | null | undefined>(undefined);
   const [showSaveListModal, setShowSaveListModal] = useState(false);
+  const [saveListModalOwner, setSaveListModalOwner] = useState<string | null | undefined>(undefined);
   const [listNameToSave, setListNameToSave] = useState('');
+  const currentUserIdRef = useRef<string | null>(userId);
+  const draftOwnerRef = useRef<string | null | undefined>(draftOwner);
 
-  // Saved lists are in localStorage, which the server render can't see: read them once hydrated
-  if (hydrated && savedListsLoadedFor !== userId) {
-    setSavedListsLoadedFor(userId);
+  // Bind the draft to its initiating account once session resolves, and discard all
+  // in-progress draft state and modals whenever the active account changes.
+  if (hydrated && (draftOwner !== undefined ? draftOwner !== userId : !isSessionPending)) {
+    const accountChanged = draftOwner !== undefined;
+    setDraftOwner(userId);
     setSavedPlayerLists(loadVisiblePlayerLists(userId));
+    if (accountChanged) {
+      setName('');
+      setPlayers([]);
+      setFormat('double-elimination');
+      setFormatConfig({});
+      setSwissMode('fixed');
+      setShowSaveListModal(false);
+      setSaveListModalOwner(undefined);
+      setListNameToSave('');
+    }
   }
 
+  useEffect(() => {
+    currentUserIdRef.current = userId;
+    draftOwnerRef.current = draftOwner;
+  }, [userId, draftOwner]);
+
   // Cloud sync (signed-in users) can bring in lists from other devices, in this tab or another
-  useEffect(
-    () => onSavedDataChange('player-lists', () => setSavedPlayerLists(loadVisiblePlayerLists(userId)), userId),
-    [userId]
-  );
+  useEffect(() => {
+    if (isSessionPending) return;
+    return onSavedDataChange('player-lists', () => setSavedPlayerLists(loadVisiblePlayerLists(userId)), userId);
+  }, [userId, isSessionPending]);
 
   // Calculate default config values based on player count
   const defaultSwissRounds = Math.min(
@@ -238,7 +258,11 @@ export default function NewTournamentPage() {
     return true;
   };
 
+  const hasDraftAccountMismatch = () =>
+    draftOwnerRef.current !== undefined && draftOwnerRef.current !== currentUserIdRef.current;
+
   const handleCreate = () => {
+    if (hasDraftAccountMismatch()) return;
     if (!validateBeforeCreate()) return;
 
     const config = buildFormatConfig();
@@ -247,6 +271,7 @@ export default function NewTournamentPage() {
   };
 
   const handleCreateAndStart = () => {
+    if (hasDraftAccountMismatch()) return;
     if (!validateBeforeCreate()) return;
 
     const config = buildFormatConfig();
@@ -284,6 +309,7 @@ export default function NewTournamentPage() {
   };
 
   const handleLoadPlayerList = (listId: string) => {
+    if (hasDraftAccountMismatch()) return;
     const list = savedPlayerLists.find((l) => l.id === listId);
     if (list) {
       const loadedPlayers: Player[] = list.players.map((p, idx) => ({
@@ -296,6 +322,7 @@ export default function NewTournamentPage() {
   };
 
   const handleSaveAsList = () => {
+    if (hasDraftAccountMismatch()) return;
     if (players.length === 0) {
       toast.error('Please add at least one player before saving');
       return;
@@ -304,11 +331,22 @@ export default function NewTournamentPage() {
       toast.error(`Player lists support at most ${MAX_PLAYER_LIST_PLAYERS} players`);
       return;
     }
+    setSaveListModalOwner(currentUserIdRef.current);
     setShowSaveListModal(true);
     setListNameToSave('');
   };
 
   const handleConfirmSaveList = () => {
+    if (
+      hasDraftAccountMismatch() ||
+      saveListModalOwner === undefined ||
+      saveListModalOwner !== currentUserIdRef.current
+    ) {
+      setShowSaveListModal(false);
+      setSaveListModalOwner(undefined);
+      setListNameToSave('');
+      return;
+    }
     if (!listNameToSave.trim()) {
       toast.error('Please enter a list name');
       return;
@@ -327,12 +365,13 @@ export default function NewTournamentPage() {
       updatedAt: now,
     };
 
-    if (!savePlayerList(playerList, userId)) {
+    if (!savePlayerList(playerList, saveListModalOwner)) {
       toast.error('Could not save player list');
       return;
     }
-    setSavedPlayerLists(loadVisiblePlayerLists(userId));
+    setSavedPlayerLists(loadVisiblePlayerLists(saveListModalOwner));
     setShowSaveListModal(false);
+    setSaveListModalOwner(undefined);
     setListNameToSave('');
     toast.success('Player list saved successfully!');
   };
@@ -707,7 +746,7 @@ export default function NewTournamentPage() {
           </div>
         </div>
 
-        {showSaveListModal && (
+        {showSaveListModal && saveListModalOwner === userId && (
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
             <div className="rounded-lg border border-gray-200 bg-white p-6 dark:border-gray-700 dark:bg-gray-800">
               <h3 className="mb-4 text-xl font-bold">Save Player List</h3>
@@ -730,6 +769,7 @@ export default function NewTournamentPage() {
                     handleConfirmSaveList();
                   } else if (e.key === 'Escape') {
                     setShowSaveListModal(false);
+                    setSaveListModalOwner(undefined);
                   }
                 }}
               />
@@ -745,7 +785,10 @@ export default function NewTournamentPage() {
                   Save
                 </button>
                 <button
-                  onClick={() => setShowSaveListModal(false)}
+                  onClick={() => {
+                    setShowSaveListModal(false);
+                    setSaveListModalOwner(undefined);
+                  }}
                   className={cn(
                     'rounded px-4 py-2 font-medium',
                     'border border-gray-300 bg-white hover:bg-gray-50',

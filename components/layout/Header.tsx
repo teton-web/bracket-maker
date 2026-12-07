@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useRef } from 'react';
+import { useEffect, useState, useRef } from 'react';
 import Link from 'next/link';
 import Image from 'next/image';
 import { motion, AnimatePresence } from 'framer-motion';
@@ -16,11 +16,40 @@ import { useSync } from '@/components/sync/SyncProvider';
 
 export function Header() {
   const { currentTournament } = useTournament();
-  const { userId } = useSync();
+  const { userId, isSessionPending } = useSync();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const [backupModalOpen, setBackupModalOpen] = useState(false);
-  const [backupData, setBackupData] = useState<BackupData | null>(null);
+  const [pendingBackup, setPendingBackup] = useState<{
+    data: BackupData;
+    ownerId: string | null;
+  } | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const currentUserIdRef = useRef<string | null>(userId);
+  const lastOwnerRef = useRef<string | null | undefined>(undefined);
+  const sessionEpochRef = useRef(0);
+  const readTokenRef = useRef(0);
+  const importInitiatorRef = useRef<{ ownerId: string | null; epoch: number } | null>(null);
+
+  // Immediately drop any open confirmation if the active account no longer matches
+  if (pendingBackup && pendingBackup.ownerId !== userId) {
+    setPendingBackup(null);
+  }
+
+  useEffect(() => {
+    currentUserIdRef.current = userId;
+    if (lastOwnerRef.current !== undefined && lastOwnerRef.current !== userId) {
+      sessionEpochRef.current += 1;
+      readTokenRef.current += 1;
+      importInitiatorRef.current = null;
+      if (fileInputRef.current) {
+        fileInputRef.current.value = '';
+      }
+      lastOwnerRef.current = userId;
+      return;
+    }
+    if (!isSessionPending && lastOwnerRef.current === undefined) {
+      lastOwnerRef.current = userId;
+    }
+  }, [userId, isSessionPending]);
 
   const navLinks = [
     { href: '/', label: 'Dashboard', icon: '🏠' },
@@ -40,20 +69,59 @@ export function Header() {
   };
 
   const handleImportClick = () => {
+    importInitiatorRef.current = {
+      ownerId: currentUserIdRef.current,
+      epoch: sessionEpochRef.current,
+    };
     fileInputRef.current?.click();
   };
 
   const handleFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    const initiator = importInitiatorRef.current;
+    importInitiatorRef.current = null;
     if (!file) return;
+
+    if (
+      initiator &&
+      (initiator.ownerId !== currentUserIdRef.current || initiator.epoch !== sessionEpochRef.current)
+    ) {
+      if (fileInputRef.current) {
+        fileInputRef.current.value = '';
+      }
+      return;
+    }
+
+    const initiatingOwner = currentUserIdRef.current;
+    const initiatingEpoch = sessionEpochRef.current;
+    const readToken = ++readTokenRef.current;
 
     try {
       const content = await readFileAsText(file);
+      if (
+        readToken !== readTokenRef.current ||
+        initiatingEpoch !== sessionEpochRef.current ||
+        currentUserIdRef.current !== initiatingOwner
+      ) {
+        return;
+      }
       const backup = parseBackupFile(content);
-      setBackupData(backup);
-      setBackupModalOpen(true);
+      if (
+        readToken !== readTokenRef.current ||
+        initiatingEpoch !== sessionEpochRef.current ||
+        currentUserIdRef.current !== initiatingOwner
+      ) {
+        return;
+      }
+      setPendingBackup({ data: backup, ownerId: initiatingOwner });
     } catch (error) {
-      toast.error(`Failed to import backup: ${error instanceof Error ? error.message : 'Unknown error'}`);
+      if (
+        readToken === readTokenRef.current &&
+        initiatingEpoch === sessionEpochRef.current &&
+        currentUserIdRef.current === initiatingOwner
+      ) {
+        toast.error(`Failed to import backup: ${error instanceof Error ? error.message : 'Unknown error'}`);
+      }
     } finally {
       // Reset file input
       if (fileInputRef.current) {
@@ -305,14 +373,13 @@ export function Header() {
       </AnimatePresence>
 
       {/* Backup Restore Modal */}
-      {backupData && (
+      {pendingBackup && pendingBackup.ownerId === userId && (
         <BackupRestoreModal
-          isOpen={backupModalOpen}
-          onClose={() => {
-            setBackupModalOpen(false);
-            setBackupData(null);
-          }}
-          backup={backupData}
+          key={pendingBackup.ownerId ?? 'guest'}
+          isOpen={true}
+          onClose={() => setPendingBackup(null)}
+          backup={pendingBackup.data}
+          expectedOwnerId={pendingBackup.ownerId}
           onRestoreComplete={handleRestoreComplete}
         />
       )}
