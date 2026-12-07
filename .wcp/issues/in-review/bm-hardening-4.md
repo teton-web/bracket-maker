@@ -84,3 +84,5 @@ Verified locally on `bm-hardening-4`:
 
 - 2026-12-07 10:45 MST: local checks confirmed on 48799ae (lint 0, typechecks, 273 unit, build, 106 e2e). Pushing and opening PR into dev.
 - 2026-12-07 10:50 MST: PR #14 review round 1 fix in `lib/sync/engine.ts` (`mergeConcurrentNotes` preserves removal of `legacyPending` from current notes without retaining removed fields from `result`) with unit tests in `tests/unit/sync-engine.test.ts` and `tests/unit/sync-coordinator.test.ts`.
+
+- 2026-12-07 11:05 MST: PR #14 merged into dev (2668fc4). Codex round 2 clean after P2 fix cf83317.
