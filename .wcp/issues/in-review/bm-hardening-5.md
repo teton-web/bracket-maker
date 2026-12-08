@@ -76,3 +76,5 @@ Verified locally on `bm-hardening-5` (in order):
 - 2026-12-07 18:05 MST: PR #16 merged into dev (49752cd). Codex: no findings. CI green. Old agy pids 1444910/2211949 are long-lived processes (days old), not this round. Rerunning full local checks on dev before release.
 
 - 2026-12-07 18:20 MST: full local checks on dev 49752cd pass (lint 0, typechecks, 286 unit, build, 106/106 e2e). No drizzle/ changes, no new env. Rollback target dpl_6qdVZxieVt7yhHB1dE6EaGk1nBJA. Opening release PR dev->main.
+
+- 2026-12-07 18:15 MST: PR #17 "Release: dev to main" merged to main as 300f565. Prod deploy dpl_72HPpqbGYxAmRP9RGCBDKT1HMw39 Ready. Smoke: www 308, apex 200, sync/shares APIs 401 signed out, /t/missing 404 no LeetLytics, ingest POST 200. Rollback target dpl_6qdVZxieVt7yhHB1dE6EaGk1nBJA.
