@@ -232,6 +232,12 @@ function recordRestoredChanges(
           localOnly: state.localOnly.filter((id) => !restoredIds.has(id)),
         };
       }
+      if (state.legacyDeclined?.some((id) => restoredIds.has(id))) {
+        const remaining = state.legacyDeclined.filter((id) => !restoredIds.has(id));
+        state = { ...state };
+        if (remaining.length > 0) state.legacyDeclined = remaining;
+        else delete state.legacyDeclined;
+      }
       const created = items.map((item) => item.id).filter((id) => !state.tracked[id]);
       state = notePendingCreates(state, created);
       state = noteLocalChanges(state, items, timestamp, undefined, {

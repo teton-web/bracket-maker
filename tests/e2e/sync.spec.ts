@@ -514,19 +514,22 @@ test.describe('Signed in (mocked session)', () => {
       { keys: STORAGE_KEYS, userA: USER.id, userB: USER_B.id }
     );
 
-    // 1. Account A opens /tournament/new and loads A's roster draft
+    // 1. Account A opens /tournament/new, loads A's roster draft, and types an unsubmitted player name
+    const aliceRecords = new Map();
+    const bobRecords = new Map();
     await mockSession(page, USER);
-    await mockSyncApi(page, { userId: USER.id });
+    await mockSyncApi(page, { userId: USER.id, records: aliceRecords });
     await page.goto('/tournament/new');
     await expect(syncStatus(page)).toHaveAttribute('data-status', 'synced');
     await page.getByLabel('Tournament Name').fill('Alice Draft Cup');
     await page.locator('select').filter({ hasText: 'Load saved list...' }).selectOption('alice-roster-1');
     await expect(page.getByText('AlicePlayer1')).toBeVisible();
     await expect(page.getByText('AlicePlayer2')).toBeVisible();
+    await page.getByPlaceholder('Enter player name').fill('Alice Unsubmitted');
 
     // Switch session to Account B while /tournament/new is open (simulating another tab signing in)
     await mockSession(page, USER_B);
-    await mockSyncApi(page, { userId: USER_B.id });
+    await mockSyncApi(page, { userId: USER_B.id, records: bobRecords });
     const switchedToB1 = page.waitForResponse(
       (res) => res.url().includes('/api/auth/get-session') && res.status() === 200
     );
@@ -540,14 +543,17 @@ test.describe('Signed in (mocked session)', () => {
     });
     await switchedToB1;
 
-    // Draft clears automatically; A's players and title are gone and nothing is written to B or guest
+    // Draft and unsubmitted player input clear automatically; A's players and title are gone
     await expect(page.getByText('AlicePlayer1')).toHaveCount(0, { timeout: 10_000 });
     await expect(page.getByText('AlicePlayer2')).toHaveCount(0);
     await expect(page.getByLabel('Tournament Name')).toHaveValue('');
+    await expect(page.getByPlaceholder('Enter player name')).toHaveValue('');
+    await page.getByRole('button', { name: 'Add player' }).click();
+    await expect(page.getByText('Alice Unsubmitted')).toHaveCount(0);
 
-    // 2. Account A selects a backup file in Header, then session switches to Account B before confirmation
+    // 2. Account A opens the native backup file picker, then session switches to Account B before a file is chosen
     await mockSession(page, USER);
-    await mockSyncApi(page, { userId: USER.id });
+    await mockSyncApi(page, { userId: USER.id, records: aliceRecords });
     await page.goto('/');
     await expect(syncStatus(page)).toHaveAttribute('data-status', 'synced');
 
@@ -574,7 +580,47 @@ test.describe('Signed in (mocked session)', () => {
         playerLists: [],
       },
     });
-    await page.locator('input[type="file"][accept=".json"]').setInputFiles({
+
+    const [staleChooser] = await Promise.all([
+      page.waitForEvent('filechooser'),
+      page.getByRole('button', { name: 'Import backup' }).click(),
+    ]);
+
+    await mockSession(page, USER_B);
+    await mockSyncApi(page, { userId: USER_B.id, records: bobRecords });
+    const switchedToBPicker = page.waitForResponse(
+      (res) => res.url().includes('/api/auth/get-session') && res.status() === 200
+    );
+    await page.evaluate(() => {
+      window.dispatchEvent(
+        new StorageEvent('storage', {
+          key: 'better-auth.message',
+          newValue: JSON.stringify({ event: 'session', data: { trigger: 'getSession' }, clientId: 'other-tab-picker' }),
+        })
+      );
+    });
+    await switchedToBPicker;
+    await expect(syncStatus(page)).toHaveAttribute('data-status', 'synced');
+
+    // Selecting a file in Account A's open picker after switching to Account B is discarded
+    await staleChooser.setFiles({
+      name: 'alice-backup.json',
+      mimeType: 'application/json',
+      buffer: Buffer.from(aliceBackup),
+    });
+    await expect(page.getByRole('heading', { name: 'Restore Backup' })).toHaveCount(0);
+
+    // 3. Account A opens a backup confirmation modal, then session switches to Account B before confirmation
+    await mockSession(page, USER);
+    await mockSyncApi(page, { userId: USER.id, records: aliceRecords });
+    await page.goto('/');
+    await expect(syncStatus(page)).toHaveAttribute('data-status', 'synced');
+
+    const [aliceChooser] = await Promise.all([
+      page.waitForEvent('filechooser'),
+      page.getByRole('button', { name: 'Import backup' }).click(),
+    ]);
+    await aliceChooser.setFiles({
       name: 'alice-backup.json',
       mimeType: 'application/json',
       buffer: Buffer.from(aliceBackup),
@@ -583,7 +629,7 @@ test.describe('Signed in (mocked session)', () => {
 
     // Switch session to Account B while confirmation modal is open (simulating another tab signing in)
     await mockSession(page, USER_B);
-    await mockSyncApi(page, { userId: USER_B.id });
+    await mockSyncApi(page, { userId: USER_B.id, records: bobRecords });
     const switchedToB2 = page.waitForResponse(
       (res) => res.url().includes('/api/auth/get-session') && res.status() === 200
     );

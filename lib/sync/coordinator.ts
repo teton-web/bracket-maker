@@ -116,11 +116,16 @@ export function keepLocal(deps: SyncSessionDeps): void {
       const state = next.collections[collection];
       const candidates = importCandidateIds(deps, collection, meta);
       const candidateSet = new Set(candidates);
+      const legacySet = new Set(state.legacyPending ?? []);
+      const declinedLegacy = candidates.filter((id) => legacySet.has(id));
       const localOnly = [...new Set([...state.localOnly, ...candidates])];
       const remainingLegacy = (state.legacyPending ?? []).filter((id) => !candidateSet.has(id));
+      const legacyDeclined = [...new Set([...(state.legacyDeclined ?? []), ...declinedLegacy])];
       const updatedState: CollectionSyncState = { ...state, localOnly };
       if (remainingLegacy.length > 0) updatedState.legacyPending = remainingLegacy;
       else delete updatedState.legacyPending;
+      if (legacyDeclined.length > 0) updatedState.legacyDeclined = legacyDeclined;
+      else delete updatedState.legacyDeclined;
       next = { ...next, collections: { ...next.collections, [collection]: updatedState } };
     }
     return next;
@@ -166,9 +171,12 @@ export function importAll(deps: SyncSessionDeps): boolean {
       let state = notePendingCreates(next.collections[collection], ids);
       const imported = [...new Set([...(state.imported ?? []), ...ids])];
       const remainingLegacy = (state.legacyPending ?? []).filter((id) => !idSet.has(id));
+      const remainingDeclinedLegacy = (state.legacyDeclined ?? []).filter((id) => !idSet.has(id));
       state = { ...state, imported };
       if (remainingLegacy.length > 0) state.legacyPending = remainingLegacy;
       else delete state.legacyPending;
+      if (remainingDeclinedLegacy.length > 0) state.legacyDeclined = remainingDeclinedLegacy;
+      else delete state.legacyDeclined;
       next = { ...next, collections: { ...next.collections, [collection]: state } };
     }
     return next;
@@ -225,6 +233,7 @@ export function recordLocalChange(deps: SyncSessionDeps, collection: SyncCollect
           !state.tracked[id] &&
           !state.localOnly.includes(id) &&
           !state.legacyPending?.includes(id) &&
+          !state.legacyDeclined?.includes(id) &&
           !ownedByOthers?.has(id)
       );
     state = notePendingCreates(state, created);
@@ -272,7 +281,8 @@ export async function runSyncPass(deps: SyncSessionDeps): Promise<SyncOutcome> {
           if (
             exclude?.has(id) ||
             meta.collections[collection].localOnly.includes(id) ||
-            meta.collections[collection].legacyPending?.includes(id)
+            meta.collections[collection].legacyPending?.includes(id) ||
+            meta.collections[collection].legacyDeclined?.includes(id)
           ) {
             return false;
           }
@@ -289,7 +299,9 @@ export async function runSyncPass(deps: SyncSessionDeps): Promise<SyncOutcome> {
         },
       }));
       if (result.outcome === 'cancelled') return 'cancelled';
-      if (result.outcome !== 'synced') {
+      if (result.outcome === 'needs-attention') {
+        if (outcome === 'synced') outcome = 'needs-attention';
+      } else if (result.outcome !== 'synced') {
         outcome = result.outcome;
         if (outcome !== 'error') break;
       }

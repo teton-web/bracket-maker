@@ -1,7 +1,9 @@
 import { describe, expect, test } from 'bun:test';
 import {
+  SYNC_READER_VERSION,
   emptyCollectionState,
   importCandidates,
+  isRejectedRevision,
   lastWriteWins,
   mergeConcurrentNotes,
   noteLocalChanges,
@@ -1338,13 +1340,18 @@ describe('two devices through the sync API', () => {
     expect(laptop.local.items.size).toBe(0);
   });
 
-  test('records this app cannot read are left alone', async () => {
+  test('records this app cannot read are left alone and recorded for recovery', async () => {
     const { store, phone } = setup();
-    await store.insert('tournaments', 'alice', { id: 'future', name: 'x', data: { id: 'future', format: 'from-the-future' } });
+    const row = await store.insert('tournaments', 'alice', { id: 'future', name: 'x', data: { id: 'future', format: 'from-the-future' } });
     phone.write('future', tournamentData('future', 'local copy'));
-    expect(await phone.sync({ shouldUpload: () => false })).toBe('synced');
+    expect(await phone.sync({ shouldUpload: () => false })).toBe('needs-attention');
     expect(phone.name('future')).toBe('local copy');
     expect(phone.state.tracked.future).toBeUndefined();
+    expect(phone.state.rejected?.future).toEqual({
+      version: row!.version,
+      createdAt: row!.createdAt,
+      readerVersion: SYNC_READER_VERSION,
+    });
   });
 
   test('offline, signed out and unconfigured passes keep local data and report why', async () => {
@@ -1535,6 +1542,161 @@ describe('two devices through the sync API', () => {
       const serverAfterTrim = await store.get('player-lists', 'alice', 'l1');
       expect(serverAfterTrim?.version).toBe(2);
       expect(serverAfterTrim?.name).toBe('League Edited Locally');
+    } finally {
+      if (savedWindow) Object.defineProperty(globals, 'window', savedWindow);
+      else delete globals.window;
+      if (savedLocalStorage) Object.defineProperty(globals, 'localStorage', savedLocalStorage);
+      else delete globals.localStorage;
+    }
+  });
+
+  test('rejected cloud rosters are fetched once per revision, surface needs-attention, keep syncing siblings, and retry on revision or reader changes', async () => {
+    const globals = globalThis as unknown as Record<string, unknown>;
+    const savedWindow = Object.getOwnPropertyDescriptor(globals, 'window');
+    const savedLocalStorage = Object.getOwnPropertyDescriptor(globals, 'localStorage');
+    const map = new Map<string, string>();
+    const fakeStorage = {
+      getItem: (key: string) => map.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        map.set(key, String(value));
+      },
+      removeItem: (key: string) => {
+        map.delete(key);
+      },
+      clear: () => {
+        map.clear();
+      },
+      get length() {
+        return map.size;
+      },
+      key: (index: number) => [...map.keys()][index] ?? null,
+    };
+    const winTarget = new EventTarget();
+    globals.localStorage = fakeStorage;
+    globals.window = {
+      localStorage: fakeStorage,
+      addEventListener: winTarget.addEventListener.bind(winTarget),
+      removeEventListener: winTarget.removeEventListener.bind(winTarget),
+      dispatchEvent: winTarget.dispatchEvent.bind(winTarget),
+    };
+
+    try {
+      const store = createMemorySyncStore(() => new Date(T0));
+      const oversizedCloudList = {
+        ...playerListData('l-over', 'Legacy Large Roster'),
+        players: Array.from({ length: MAX_PLAYER_LIST_PLAYERS + 1 }, (_, i) => ({ name: `Player ${i + 1}` })),
+      };
+      const validSibling1 = playerListData('l-good-1', 'Sibling Roster 1');
+      const overRow = await store.insert('player-lists', 'alice', {
+        id: 'l-over',
+        name: oversizedCloudList.name,
+        data: oversizedCloudList,
+      });
+      await store.insert('player-lists', 'alice', {
+        id: 'l-good-1',
+        name: validSibling1.name,
+        data: validSibling1,
+      });
+
+      const baseApi = inProcessApi({ getUserId: async () => 'alice', getStore: () => store }, 'alice');
+      const getCounts = new Map<string, number>();
+      const countingApi: SyncApi = {
+        ...baseApi,
+        get: async (collection, id) => {
+          getCounts.set(id, (getCounts.get(id) ?? 0) + 1);
+          return baseApi.get(collection, id);
+        },
+      };
+
+      const local = localPlayerListsFor('alice');
+
+      // Pass 1: fetches l-over once, rejects it, records revision, surfaces needs-attention, and syncs l-good-1
+      const pass1 = await syncCollection({
+        collection: 'player-lists',
+        api: countingApi,
+        local,
+        state: emptyCollectionState(),
+        now: () => T0 + 1000,
+        shouldUpload: () => true,
+      });
+      expect(pass1.outcome).toBe('needs-attention');
+      expect(getCounts.get('l-over')).toBe(1);
+      expect(pass1.state.rejected?.['l-over']).toEqual({
+        version: overRow!.version,
+        createdAt: overRow!.createdAt,
+        readerVersion: SYNC_READER_VERSION,
+      });
+      expect(local.read().map((item) => item.id)).toEqual(['l-good-1']);
+
+      // Persistence round-trip through parseSyncMeta preserves rejected revisions
+      const roundTripped = parseSyncMeta(
+        JSON.stringify({
+          importChoice: 'declined',
+          collections: { tournaments: emptyCollectionState(), 'player-lists': pass1.state },
+        })
+      ).collections['player-lists'];
+      expect(roundTripped.rejected).toEqual(pass1.state.rejected);
+      expect(isRejectedRevision(roundTripped.rejected?.['l-over'], overRow!, SYNC_READER_VERSION)).toBe(true);
+
+      // Pass 2 over the same rejected revision: does NOT re-fetch l-over, still returns needs-attention,
+      // and still downloads a newly added sibling list
+      const validSibling2 = playerListData('l-good-2', 'Sibling Roster 2');
+      await store.insert('player-lists', 'alice', {
+        id: 'l-good-2',
+        name: validSibling2.name,
+        data: validSibling2,
+      });
+      const pass2 = await syncCollection({
+        collection: 'player-lists',
+        api: countingApi,
+        local,
+        state: roundTripped,
+        now: () => T0 + 2000,
+        shouldUpload: () => true,
+      });
+      expect(pass2.outcome).toBe('needs-attention');
+      expect(getCounts.get('l-over')).toBe(1);
+      expect(local.read().map((item) => item.id).sort()).toEqual(['l-good-1', 'l-good-2']);
+
+      // Reader version upgrade retries l-over once and records the new readerVersion if still unreadable
+      const passReaderUpgrade = await syncCollection({
+        collection: 'player-lists',
+        api: countingApi,
+        local,
+        state: pass2.state,
+        now: () => T0 + 3000,
+        shouldUpload: () => true,
+        readerVersion: SYNC_READER_VERSION + 1,
+      });
+      expect(passReaderUpgrade.outcome).toBe('needs-attention');
+      expect(getCounts.get('l-over')).toBe(2);
+      expect(passReaderUpgrade.state.rejected?.['l-over']?.readerVersion).toBe(SYNC_READER_VERSION + 1);
+
+      // Server revision update (trimmed to fit cap) triggers one fetch, clears rejection, and returns synced
+      const trimmedCloudList = {
+        ...oversizedCloudList,
+        players: oversizedCloudList.players.slice(0, MAX_PLAYER_LIST_PLAYERS),
+      };
+      await store.update(
+        'player-lists',
+        'alice',
+        { id: 'l-over', name: trimmedCloudList.name, data: trimmedCloudList },
+        { version: overRow!.version, createdAt: overRow!.createdAt }
+      );
+      const passRecovered = await syncCollection({
+        collection: 'player-lists',
+        api: countingApi,
+        local,
+        state: passReaderUpgrade.state,
+        now: () => T0 + 4000,
+        shouldUpload: () => true,
+        readerVersion: SYNC_READER_VERSION + 1,
+      });
+      expect(passRecovered.outcome).toBe('synced');
+      expect(getCounts.get('l-over')).toBe(3);
+      expect(passRecovered.state.rejected).toBeUndefined();
+      expect(passRecovered.state.tracked['l-over']?.version).toBe(2);
+      expect(local.read().map((item) => item.id).sort()).toEqual(['l-good-1', 'l-good-2', 'l-over']);
     } finally {
       if (savedWindow) Object.defineProperty(globals, 'window', savedWindow);
       else delete globals.window;

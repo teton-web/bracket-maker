@@ -28,8 +28,8 @@ export const MAX_ADVANCE_PER_GROUP = 4;
 
 /**
  * Maximum players allowed when creating or generating a new round-robin schedule.
- * 64 players produce 63 rounds (<= MAX_MATCH_ROUND) and 2,016 matches (~750 KB JSON),
- * staying well within the 2 MB sync body limit so max-size schedules sync and share.
+ * 64 players produce 63 rounds (<= MAX_MATCH_ROUND) and 2,016 matches,
+ * staying well within the sync body limit so max-size schedules sync and share.
  */
 export const MAX_ROUND_ROBIN_PLAYERS = 64;
 /** Maximum rounds emitted for a new round-robin schedule (64 players -> 63 rounds). */
@@ -757,6 +757,15 @@ function createTournamentSchema(options: { allowLegacy: boolean }) {
               code: 'custom',
               path: ['players', i, 'groupId'],
               message: `Group count exceeds maximum ${maxAllowedGroups}`,
+            });
+            return;
+          }
+          const existingGroup = playerGroup.get(player.id);
+          if (existingGroup !== undefined && existingGroup !== player.groupId) {
+            ctx.addIssue({
+              code: 'custom',
+              path: ['players', i, 'groupId'],
+              message: 'Player belongs to multiple groups',
             });
             return;
           }

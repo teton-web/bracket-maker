@@ -6,6 +6,7 @@ import { useSync, type SyncStatus } from './SyncProvider';
 const LABELS: Record<Exclude<SyncStatus, 'signed-out'>, string> = {
   syncing: 'Syncing…',
   synced: 'Synced',
+  'needs-attention': 'Needs attention',
   offline: 'Offline',
   error: 'Sync error',
   unavailable: 'Sync off',
@@ -14,6 +15,7 @@ const LABELS: Record<Exclude<SyncStatus, 'signed-out'>, string> = {
 const DOT: Record<Exclude<SyncStatus, 'signed-out'>, string> = {
   syncing: 'bg-[var(--neon-cyan)] animate-pulse',
   synced: 'bg-[var(--neon-green)]',
+  'needs-attention': 'bg-amber-400',
   offline: 'bg-[var(--text-muted)]',
   error: 'bg-red-500',
   unavailable: 'bg-[var(--text-muted)]',

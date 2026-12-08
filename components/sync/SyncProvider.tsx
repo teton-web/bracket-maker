@@ -49,7 +49,14 @@ export type { ImportOffer } from '@/lib/sync/coordinator';
  * request named for another account.
  */
 
-export type SyncStatus = 'signed-out' | 'syncing' | 'synced' | 'offline' | 'error' | 'unavailable';
+export type SyncStatus =
+  | 'signed-out'
+  | 'syncing'
+  | 'synced'
+  | 'needs-attention'
+  | 'offline'
+  | 'error'
+  | 'unavailable';
 
 interface SyncView {
   userId: string;
@@ -92,6 +99,8 @@ export function useSync(): SyncContextValue {
 type ReportedOutcome = Exclude<SyncOutcome, 'cancelled'>;
 
 const DETAILS: Record<Exclude<ReportedOutcome, 'synced'>, string> = {
+  'needs-attention':
+    "Some cloud records couldn't be loaded on this device. Other records still sync; update the app or reduce oversized items on another device to recover them.",
   offline: "You're offline. Changes are saved in this browser and sync when you reconnect.",
   unauthorized: 'Your session has expired. Sign in again to sync; changes are saved in this browser.',
   unavailable: "Cloud sync isn't available right now. Your data is saved in this browser.",
@@ -100,6 +109,7 @@ const DETAILS: Record<Exclude<ReportedOutcome, 'synced'>, string> = {
 
 function statusFor(outcome: ReportedOutcome): SyncView['status'] {
   if (outcome === 'synced') return 'synced';
+  if (outcome === 'needs-attention') return 'needs-attention';
   if (outcome === 'offline') return 'offline';
   if (outcome === 'unavailable') return 'unavailable';
   return 'error';
@@ -280,7 +290,7 @@ export function SyncProvider({
       publish({
         status: statusFor(outcome),
         detail: outcome === 'synced' ? null : DETAILS[outcome],
-        ...(outcome === 'synced'
+        ...(outcome === 'synced' || outcome === 'needs-attention'
           ? { lastSyncedAt: Date.now(), offer: dismissed ? null : importOffer(deps) }
           : {}),
         syncedTournamentIds: syncedTournamentIds(deps),

@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import {
   applyRememberedChoice,
   importAll,
+  importCandidateIds,
   importOffer,
   keepLocal,
   recordLocalChange,
@@ -12,11 +13,20 @@ import {
 import { emptyCollectionState } from '@/lib/sync/engine';
 import { hashRecord } from '@/lib/sync/hash';
 import { createMemorySyncStore } from '@/lib/sync/memory-store';
-import { emptySyncMeta, loadSyncMeta, saveSyncMeta, syncMetaKey, type MetaStorage } from '@/lib/sync/meta';
+import {
+  emptySyncMeta,
+  hiddenGuestIdsForUser,
+  idsOwnedByOtherUsers,
+  loadSyncMeta,
+  saveSyncMeta,
+  syncMetaKey,
+  type MetaStorage,
+} from '@/lib/sync/meta';
 import { migrateLegacyAccountStorage, serializeTournament, tournamentsFromRecords } from '@/lib/sync/local-data';
 import { storageKeyFor } from '@/lib/storage';
 import type { LocalCollection, SyncApi } from '@/lib/sync/runner';
 import type { SyncCollection } from '@/lib/sync/types';
+import { MAX_PLAYER_LIST_PLAYERS } from '@/lib/validators';
 import { inProcessApi, playerListData, tournamentData } from './helpers/sync';
 
 // WCP bm-8: per-user sync bookkeeping lives in localStorage and is shared by the user's
@@ -1061,5 +1071,120 @@ describe('guest edits and pending record ownership', () => {
     expect(settled.tracked['legacy-p1']).toBeDefined();
     expect(settled.pending).toEqual([]);
     expect(settled.legacyPending).toBeUndefined();
+  });
+
+  test('declining legacy pending records keeps an owner marker so another account can neither see nor import them while unrelated guest records remain eligible', async () => {
+    for (const initialChoice of ['declined', null] as const) {
+      const store = createMemorySyncStore(() => new Date(clock.now));
+      const b = scopedBrowser();
+
+      const legacyTournament = tournamentData('legacy-t1', 'Alice Legacy Cup');
+      const guestTournament = tournamentData('guest-t1', 'Unrelated Guest Cup');
+      const legacyList = playerListData('legacy-l1', 'Alice Legacy Roster');
+      const guestList = playerListData('guest-l1', 'Unrelated Guest Roster');
+
+      b.guest.tournaments.set('legacy-t1', legacyTournament);
+      b.guest.tournaments.set('guest-t1', guestTournament);
+      b.guest.lists.set('legacy-l1', legacyList);
+      b.guest.lists.set('guest-l1', guestList);
+      b.storage.setItem(storageKeyFor('tournaments', null), JSON.stringify([legacyTournament, guestTournament]));
+      b.storage.setItem(storageKeyFor('player-lists', null), JSON.stringify([legacyList, guestList]));
+
+      const initialMeta = emptySyncMeta();
+      initialMeta.importChoice = initialChoice;
+      initialMeta.collections.tournaments.pending = ['legacy-t1'];
+      initialMeta.collections['player-lists'].pending = ['legacy-l1'];
+      saveSyncMeta(b.storage, 'alice', initialMeta);
+
+      expect(migrateLegacyAccountStorage(b.storage, 'alice', () => clock.now)).toEqual({
+        tournaments: false,
+        playerLists: false,
+      });
+
+      const alice = b.tab(store, 'alice');
+      applyRememberedChoice(alice);
+      keepLocal(alice);
+
+      const aliceMeta = loadSyncMeta(b.storage, 'alice');
+      expect(aliceMeta.collections.tournaments.legacyPending).toBeUndefined();
+      expect(aliceMeta.collections['player-lists'].legacyPending).toBeUndefined();
+      expect(aliceMeta.collections.tournaments.legacyDeclined).toEqual(['legacy-t1']);
+      expect(aliceMeta.collections['player-lists'].legacyDeclined).toEqual(['legacy-l1']);
+      expect(importOffer(alice)).toBeNull();
+      expect(await runSyncPass(alice)).toBe('synced');
+      expect(await store.get('tournaments', 'alice', 'legacy-t1')).toBeNull();
+      expect(await store.get('player-lists', 'alice', 'legacy-l1')).toBeNull();
+
+      // Alice still retains local visibility of her declined legacy records
+      expect(hiddenGuestIdsForUser(b.storage, 'alice', 'tournaments').has('legacy-t1')).toBe(false);
+      expect(hiddenGuestIdsForUser(b.storage, 'alice', 'player-lists').has('legacy-l1')).toBe(false);
+
+      // After Alice signs out, Bob cannot see or import either declined legacy record type,
+      // while unrelated guest records remain visible and eligible for Bob.
+      expect(idsOwnedByOtherUsers(b.storage, 'bob', 'tournaments').has('legacy-t1')).toBe(true);
+      expect(idsOwnedByOtherUsers(b.storage, 'bob', 'tournaments').has('guest-t1')).toBe(false);
+      expect(idsOwnedByOtherUsers(b.storage, 'bob', 'player-lists').has('legacy-l1')).toBe(true);
+      expect(idsOwnedByOtherUsers(b.storage, 'bob', 'player-lists').has('guest-l1')).toBe(false);
+
+      expect(hiddenGuestIdsForUser(b.storage, 'bob', 'tournaments').has('legacy-t1')).toBe(true);
+      expect(hiddenGuestIdsForUser(b.storage, 'bob', 'tournaments').has('guest-t1')).toBe(false);
+      expect(hiddenGuestIdsForUser(b.storage, 'bob', 'player-lists').has('legacy-l1')).toBe(true);
+      expect(hiddenGuestIdsForUser(b.storage, 'bob', 'player-lists').has('guest-l1')).toBe(false);
+
+      const bob = b.tab(store, 'bob');
+      expect(importCandidateIds(bob, 'tournaments')).toEqual(['guest-t1']);
+      expect(importCandidateIds(bob, 'player-lists')).toEqual(['guest-l1']);
+      expect(importOffer(bob)).toEqual({ tournaments: 1, playerLists: 1 });
+      expect(importAll(bob)).toBe(true);
+      expect(await runSyncPass(bob)).toBe('synced');
+
+      expect(await store.get('tournaments', 'bob', 'legacy-t1')).toBeNull();
+      expect(await store.get('player-lists', 'bob', 'legacy-l1')).toBeNull();
+      expect(nameOf((await store.get('tournaments', 'bob', 'guest-t1'))?.data)).toBe('Unrelated Guest Cup');
+      expect(nameOf((await store.get('player-lists', 'bob', 'guest-l1'))?.data)).toBe('Unrelated Guest Roster');
+    }
+  });
+
+  test('runSyncPass surfaces needs-attention across two passes while fetching a rejected cloud record once and syncing sibling collections', async () => {
+    const store = createMemorySyncStore(() => new Date(clock.now));
+    const b = scopedBrowser();
+
+    const badTournament = { id: 't-bad', name: 'Future Cup', format: 'ladder' };
+    const goodTournament = tournamentData('t-good', 'Valid Cup');
+    const goodList = playerListData('l-good', 'Valid Roster');
+    await store.insert('tournaments', 'alice', { id: 't-bad', name: 'Future Cup', data: badTournament });
+    await store.insert('tournaments', 'alice', { id: 't-good', name: 'Valid Cup', data: goodTournament });
+    await store.insert('player-lists', 'alice', { id: 'l-good', name: 'Valid Roster', data: goodList });
+
+    const aliceBase = b.tab(store, 'alice');
+    const getCalls = new Map<string, number>();
+    const countingAlice: SyncSessionDeps = {
+      ...aliceBase,
+      api: {
+        ...aliceBase.api,
+        get: async (collection, id) => {
+          const key = `${collection}/${id}`;
+          getCalls.set(key, (getCalls.get(key) ?? 0) + 1);
+          return aliceBase.api.get(collection, id);
+        },
+      },
+    };
+
+    expect(await runSyncPass(countingAlice)).toBe('needs-attention');
+    expect(getCalls.get('tournaments/t-bad')).toBe(1);
+    expect(b.account('alice').tournaments.has('t-good')).toBe(true);
+    expect(b.account('alice').lists.has('l-good')).toBe(true);
+
+    // Second pass over the same rejected revision does not re-fetch t-bad, still reports needs-attention,
+    // and syncs a newly added sibling player list
+    const secondList = {
+      ...playerListData('l-second', 'Second Roster'),
+      players: Array.from({ length: Math.min(3, MAX_PLAYER_LIST_PLAYERS) }, (_, i) => ({ name: `P${i + 1}` })),
+    };
+    await store.insert('player-lists', 'alice', { id: 'l-second', name: secondList.name, data: secondList });
+
+    expect(await runSyncPass(countingAlice)).toBe('needs-attention');
+    expect(getCalls.get('tournaments/t-bad')).toBe(1);
+    expect(b.account('alice').lists.has('l-second')).toBe(true);
   });
 });

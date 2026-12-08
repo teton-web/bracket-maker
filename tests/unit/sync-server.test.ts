@@ -1,10 +1,17 @@
 import { describe, expect, spyOn, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
-import { generateBracket } from '@/lib/bracket';
+import { v4 as uuidv4 } from 'uuid';
+import {
+  generateBracket,
+  generateKnockoutFromGroups,
+  generateKnockoutFromSwiss,
+  generateSwissNextRound,
+} from '@/lib/bracket';
+import { serializeTournament } from '@/lib/sync/local-data';
 import { deleteRecord, getRecord, listRecords, parseRevision, putRecord, validateSyncData } from '@/lib/sync/handlers';
 import { createMemorySyncStore } from '@/lib/sync/memory-store';
 import type { SyncStore } from '@/lib/sync/store';
-import { MAX_SYNC_BODY_BYTES, SYNC_USER_HEADER } from '@/lib/sync/types';
+import { MAX_SYNC_BODY_BYTES, MAX_SYNC_NAME_LENGTH, SYNC_USER_HEADER } from '@/lib/sync/types';
 import type { Revision } from '@/lib/sync/engine';
 import { sessionUserId } from '@/lib/auth/session-user';
 import {
@@ -17,7 +24,9 @@ import {
   MatchSchema,
   PlayerListEntrySchema,
   PlayerSchema,
+  getMaxPlayersForFormat,
 } from '@/lib/validators';
+import type { Match, Player, Tournament, TournamentFormat, TournamentFormatConfig } from '@/types/tournament';
 import { depsFor, playerListData, request, tournamentData } from './helpers/sync';
 
 // WCP bm-8: the sync API checks the session first (401), only accepts requests named for
@@ -494,6 +503,226 @@ describe('sync validation limits', () => {
       players: maxPlayers.map((p) => ({ name: p.name })),
     };
     expect((await alice.put('player-lists', 'list-max', maxList, null)).status).toBe(201);
+  });
+
+  test('syncs the largest allowed fully scored tournament for every format with UUID ids and max-length names', async () => {
+    expect(MAX_SYNC_BODY_BYTES).toBeLessThan(4_000_000);
+
+    const store = createMemorySyncStore();
+    const deps = depsFor(ALICE, store);
+
+    const makeUuidPlayers = (count: number): Player[] =>
+      Array.from({ length: count }, (_, idx) => ({
+        id: uuidv4(),
+        name: `Player ${String(idx + 1).padStart(4, '0')} ${'A'.repeat(MAX_SYNC_NAME_LENGTH - 12)}`,
+        seed: idx + 1,
+        wins: 10,
+        losses: 10,
+      }));
+
+    const scoreEliminationMatches = (rawMatches: Match[]): Match[] => {
+      const matches = rawMatches.map((m) => ({ ...m }));
+      const byId = new Map(matches.map((m) => [m.id, m]));
+      const place = (source: Match, targetId: string | null, path: 'winner' | 'loser', playerId: string | null) => {
+        if (!targetId || !playerId) return;
+        const target = byId.get(targetId);
+        if (!target) return;
+        if (target.bracket === 'grand-finals') {
+          if (target.round !== 1) return;
+          if (source.bracket === 'winners' && path === 'winner') target.player1Id = playerId;
+          else target.player2Id = playerId;
+          return;
+        }
+        if (target.bracket === 'losers' && target.round % 2 === 0) {
+          if (path === 'loser') target.player2Id = playerId;
+          else target.player1Id = playerId;
+          return;
+        }
+        if (source.position % 2 === 1) target.player1Id = playerId;
+        else target.player2Id = playerId;
+      };
+
+      const bracketOrder: Record<Match['bracket'], number> = {
+        winners: 0,
+        losers: 1,
+        'grand-finals': 2,
+        'round-robin': 0,
+        swiss: 0,
+        group: 0,
+      };
+      const sorted = [...matches].sort(
+        (a, b) => bracketOrder[a.bracket] - bracketOrder[b.bracket] || a.round - b.round || a.position - b.position
+      );
+
+      for (const match of sorted) {
+        if (match.isBye) continue;
+        if (!match.player1Id || !match.player2Id) continue;
+        // Let losers-bracket champion win GF1 so bracket reset (GF2) is also played and scored
+        const losersChampWins = match.bracket === 'grand-finals' && match.round === 1;
+        match.player1Score = losersChampWins ? 88 : 99;
+        match.player2Score = losersChampWins ? 99 : 88;
+        match.winnerId = losersChampWins ? match.player2Id : match.player1Id;
+        match.isForfeited = false;
+        match.notes = '';
+        const loserId = match.winnerId === match.player1Id ? match.player2Id : match.player1Id;
+        place(match, match.nextMatchId, 'winner', match.winnerId);
+        place(match, match.loserNextMatchId, 'loser', loserId);
+        if (match.bracket === 'grand-finals' && match.round === 1 && match.nextMatchId) {
+          const reset = byId.get(match.nextMatchId);
+          if (reset) {
+            reset.player1Id = match.player1Id;
+            reset.player2Id = match.player2Id;
+          }
+        }
+      }
+      return matches;
+    };
+
+    const scoreFlatMatches = (rawMatches: Match[]): Match[] =>
+      rawMatches.map((m) => ({
+        ...m,
+        player1Score: m.isBye ? null : 99,
+        player2Score: m.isBye ? null : 88,
+        winnerId: m.player1Id ?? m.player2Id,
+        isForfeited: false,
+        notes: '',
+      }));
+
+    const buildMaxTournament = (
+      label: string,
+      format: TournamentFormat,
+      formatConfig?: TournamentFormatConfig
+    ): { label: string; tournament: Tournament } => {
+      const maxPlayers = getMaxPlayersForFormat(format, formatConfig);
+      const players = makeUuidPlayers(maxPlayers);
+      let matches: Match[] = [];
+      let extra: Partial<Tournament> = {};
+
+      if (format === 'single-elimination' || format === 'double-elimination') {
+        matches = scoreEliminationMatches(generateBracket(players, format));
+      } else if (format === 'round-robin') {
+        matches = scoreFlatMatches(generateBracket(players, 'round-robin'));
+      } else if (format === 'swiss' && formatConfig?.winsToQualify === undefined) {
+        const totalRounds = formatConfig?.numberOfRounds ?? MAX_SWISS_CONFIGURED_ROUNDS;
+        matches = scoreFlatMatches(generateBracket(players, 'swiss', formatConfig));
+        for (let round = 1; round < totalRounds; round++) {
+          matches = matches.concat(scoreFlatMatches(generateSwissNextRound(players, matches, round, formatConfig)));
+        }
+        extra = { currentSwissRound: totalRounds };
+      } else if (format === 'swiss' && formatConfig?.winsToQualify !== undefined) {
+        const wins = new Map(players.map((p) => [p.id, 0]));
+        const scoreSwissRound = (roundMatches: Match[]): Match[] =>
+          roundMatches.map((m) => {
+            const winnerId = m.player1Id ?? m.player2Id;
+            if (winnerId) wins.set(winnerId, (wins.get(winnerId) ?? 0) + 1);
+            return {
+              ...m,
+              player1Score: m.isBye ? null : 99,
+              player2Score: m.isBye ? null : 88,
+              winnerId,
+              isForfeited: false,
+              notes: '',
+            };
+          });
+        let round = 1;
+        matches = scoreSwissRound(generateBracket(players, 'swiss', formatConfig));
+        const targetQualifiers = formatConfig.qualifyingPlayers ?? 8;
+        while (players.filter((p) => (wins.get(p.id) ?? 0) >= formatConfig.winsToQualify!).length < targetQualifiers) {
+          const next = generateSwissNextRound(players, matches, round, formatConfig);
+          if (next.length === 0) break;
+          round++;
+          matches = matches.concat(scoreSwissRound(next));
+        }
+        const qualified = players.filter((p) => (wins.get(p.id) ?? 0) >= formatConfig.winsToQualify!);
+        const knockout = scoreEliminationMatches(generateKnockoutFromSwiss(qualified));
+        matches = [...matches, ...knockout];
+        extra = { currentSwissRound: round, swissQualificationComplete: true };
+      } else if (format === 'group-knockout') {
+        const groupMatches = scoreFlatMatches(generateBracket(players, 'group-knockout', formatConfig));
+        const groupByPlayer = new Map<string, string>();
+        for (const match of groupMatches) {
+          if (match.groupId) {
+            if (match.player1Id) groupByPlayer.set(match.player1Id, match.groupId);
+            if (match.player2Id) groupByPlayer.set(match.player2Id, match.groupId);
+          }
+        }
+        for (const player of players) {
+          player.groupId = groupByPlayer.get(player.id);
+        }
+        const knockoutMatches = scoreEliminationMatches(
+          generateKnockoutFromGroups(players, groupMatches, formatConfig)
+        );
+        matches = [...groupMatches, ...knockoutMatches];
+        extra = { groupStageComplete: true };
+      }
+
+      const tournament: Tournament = {
+        id: uuidv4(),
+        name: `${label} ${'T'.repeat(MAX_SYNC_NAME_LENGTH - label.length - 1)}`,
+        format,
+        ...(formatConfig ? { formatConfig } : {}),
+        status: 'completed',
+        players,
+        matches,
+        createdAt: new Date('2026-01-01T00:00:00.000Z'),
+        completedAt: new Date('2026-01-02T00:00:00.000Z'),
+        ...extra,
+      };
+      return { label, tournament };
+    };
+
+    const cases = [
+      buildMaxTournament('Single Elim Max', 'single-elimination'),
+      buildMaxTournament('Double Elim Max', 'double-elimination'),
+      buildMaxTournament('Round Robin Max', 'round-robin'),
+      buildMaxTournament('Swiss Fixed Max', 'swiss', { numberOfRounds: MAX_SWISS_CONFIGURED_ROUNDS }),
+      buildMaxTournament('Swiss Qual Max', 'swiss', { winsToQualify: 10, qualifyingPlayers: 8 }),
+      buildMaxTournament('Group KO 4g Max', 'group-knockout', {
+        groupCount: 4,
+        advancePerGroup: 2,
+        knockoutFormat: 'single-elimination',
+      }),
+      buildMaxTournament('Group KO 8g Max', 'group-knockout', {
+        groupCount: 8,
+        advancePerGroup: 4,
+        knockoutFormat: 'single-elimination',
+      }),
+    ];
+
+    for (const { tournament } of cases) {
+      const initialData = serializeTournament({ ...tournament, status: 'draft', completedAt: null, matches: [] });
+      const createRes = await putRecord(
+        deps,
+        'tournaments',
+        tournament.id,
+        request('PUT', path('tournaments', tournament.id), { data: initialData, base: null }, ALICE)
+      );
+      expect(createRes.status).toBe(201);
+      const base = await revisionOf(createRes);
+
+      const fullData = serializeTournament(tournament);
+      const updatePayload = {
+        data: fullData,
+        base,
+        editedAt: '2026-01-02T12:00:00.000Z',
+      };
+      const serializedBody = JSON.stringify(updatePayload);
+      expect(Buffer.byteLength(serializedBody, 'utf8')).toBeLessThan(MAX_SYNC_BODY_BYTES);
+
+      const updateRes = await putRecord(
+        deps,
+        'tournaments',
+        tournament.id,
+        new Request(`http://localhost${path('tournaments', tournament.id)}`, {
+          method: 'PUT',
+          body: serializedBody,
+          headers: { 'Content-Type': 'application/json', [SYNC_USER_HEADER]: ALICE },
+        })
+      );
+      expect(updateRes.status).toBe(200);
+      const stored = await store.get('tournaments', ALICE, tournament.id);
+      expect(stored?.version).toBe(2);
+    }
   });
 });
 

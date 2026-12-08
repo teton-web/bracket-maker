@@ -1,9 +1,13 @@
-import { afterEach, describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, spyOn, test } from 'bun:test';
 import { act, createElement, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
+import { AppRouterContext, type AppRouterInstance } from 'next/dist/shared/lib/app-router-context.shared-runtime';
+import NewTournamentPage from '@/app/tournament/new/page';
 import { BackupRestoreModal } from '@/components/backup/BackupRestoreModal';
+import { Header } from '@/components/layout/Header';
 import { SyncProvider, useSync } from '@/components/sync/SyncProvider';
 import { TournamentProvider } from '@/contexts/TournamentContext';
+import { authClient } from '@/lib/auth/client';
 import type { BackupData } from '@/lib/backup';
 import { PLAYER_LISTS_STORAGE_KEY, STORAGE_KEY, storageKeyFor } from '@/lib/storage';
 import { createMemorySyncStore } from '@/lib/sync/memory-store';
@@ -20,9 +24,13 @@ interface FakeNode {
   firstChild?: FakeNode | null;
   lastChild?: FakeNode | null;
   style?: Record<string, string>;
+  classList?: { add: (...names: string[]) => void; remove: (...names: string[]) => void };
   attributes?: Record<string, string>;
   listeners?: Map<string, Set<(event: unknown) => void>>;
   disabled?: boolean;
+  value?: string;
+  textContent?: string;
+  click?: () => void;
   setAttribute?: (name: string, value: string) => void;
   removeAttribute?: (name: string) => void;
   getAttribute?: (name: string) => string | null;
@@ -51,7 +59,14 @@ interface FakeDocument {
 interface FakeWindow {
   localStorage: Storage;
   document: FakeDocument;
+  location: { href: string };
   HTMLIFrameElement: new () => object;
+  matchMedia: (query: string) => {
+    matches: boolean;
+    media: string;
+    addEventListener: () => void;
+    removeEventListener: () => void;
+  };
   addEventListener: EventTarget['addEventListener'];
   removeEventListener: EventTarget['removeEventListener'];
   dispatchEvent: EventTarget['dispatchEvent'];
@@ -103,8 +118,11 @@ function installBrowserEnv() {
       firstChild: null,
       lastChild: null,
       style: {},
+      classList: { add: () => {}, remove: () => {} },
       attributes,
       listeners,
+      value: '',
+      click() {},
       setAttribute(name: string, value: string) {
         attributes[name] = value;
       },
@@ -151,7 +169,14 @@ function installBrowserEnv() {
   const win: FakeWindow = {
     localStorage: storage,
     document: null as unknown as FakeDocument,
+    location: { href: 'http://localhost/' },
     HTMLIFrameElement: class FakeIFrame {},
+    matchMedia: (query: string) => ({
+      matches: false,
+      media: query,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }),
     addEventListener: winTarget.addEventListener.bind(winTarget),
     removeEventListener: winTarget.removeEventListener.bind(winTarget),
     dispatchEvent: winTarget.dispatchEvent.bind(winTarget),
@@ -322,5 +347,263 @@ describe('account-bound backup confirmation modal', () => {
     await act(async () => {
       root.unmount();
     });
+  });
+});
+
+type InspectedNode = FakeNode & Record<string, unknown>;
+
+function walkNodes(node: InspectedNode, predicate: (n: InspectedNode) => boolean, out: InspectedNode[] = []): InspectedNode[] {
+  if (predicate(node)) out.push(node);
+  for (const child of (node.childNodes ?? []) as InspectedNode[]) {
+    walkNodes(child, predicate, out);
+  }
+  return out;
+}
+
+function textOfNode(node: InspectedNode): string {
+  if (node.nodeType === 3) return node.nodeValue ?? '';
+  const children = ((node.childNodes ?? []) as InspectedNode[]).map(textOfNode).join('');
+  return children || (typeof node.textContent === 'string' ? node.textContent : '');
+}
+
+function reactPropsOf(node: InspectedNode): Record<string, unknown> | null {
+  const key = Object.keys(node).find((k) => k.startsWith('__reactProps$'));
+  return key ? (node[key] as Record<string, unknown>) : null;
+}
+
+function fakeRouter(): AppRouterInstance {
+  return {
+    back: () => {},
+    forward: () => {},
+    refresh: () => {},
+    push: () => {},
+    replace: () => {},
+    prefetch: () => {},
+  };
+}
+
+describe('account-scoped new-tournament PlayerForm and Header backup file picker', () => {
+  test('new-tournament PlayerForm clears an unsubmitted player name when the active account switches', async () => {
+    const env = installBrowserEnv();
+    activeCleanup = env.cleanup;
+
+    const store = createMemorySyncStore();
+    const session = createSessionController({ data: { user: { id: 'alice' } }, isPending: false });
+
+    const root = createRoot(env.container);
+    await act(async () => {
+      root.render(
+        createElement(
+          AppRouterContext.Provider,
+          { value: fakeRouter() },
+          createElement(
+            TournamentProvider,
+            { useSession: session.useSession },
+            createElement(
+              SyncProvider,
+              {
+                useSession: session.useSession,
+                createApi: (userId: string) =>
+                  inProcessApi({ getUserId: async () => userId, getStore: () => store }, userId),
+              },
+              createElement(NewTournamentPage)
+            )
+          )
+        )
+      );
+    });
+
+    const containerNode = env.container as unknown as InspectedNode;
+    const findPlayerInput = () =>
+      walkNodes(
+        containerNode,
+        (n) => n.tagName === 'INPUT' && n.attributes?.placeholder === 'Enter player name'
+      )[0];
+    const findPlayerForm = () => walkNodes(containerNode, (n) => n.tagName === 'FORM')[0];
+
+    const aliceInput = findPlayerInput();
+    expect(aliceInput).toBeDefined();
+
+    // Account A types a player name without submitting it
+    await act(async () => {
+      const onChange = reactPropsOf(aliceInput)?.onChange as ((e: { target: { value: string } }) => void) | undefined;
+      onChange?.({ target: { value: 'Alice Unsubmitted' } });
+    });
+    expect(findPlayerInput()?.value).toBe('Alice Unsubmitted');
+
+    // Account switches to Bob
+    await act(async () => {
+      session.setSession({ data: { user: { id: 'bob' } }, isPending: false });
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+
+    // PlayerForm remounted for Bob with an empty input
+    const bobInput = findPlayerInput();
+    expect(bobInput).toBeDefined();
+    expect(bobInput?.value).toBe('');
+
+    // Submitting the form under Bob does not add Alice's unsubmitted name
+    await act(async () => {
+      const form = findPlayerForm();
+      const onSubmit = reactPropsOf(form)?.onSubmit as ((e: { preventDefault: () => void }) => void) | undefined;
+      onSubmit?.({ preventDefault: () => {} });
+    });
+    expect(textOfNode(containerNode)).not.toContain('Alice Unsubmitted');
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  test('Header discards backup file selections when the initiator is missing or the account switched while the picker was open', async () => {
+    const env = installBrowserEnv();
+    activeCleanup = env.cleanup;
+
+    const store = createMemorySyncStore();
+    const session = createSessionController({ data: { user: { id: 'alice' } }, isPending: false });
+    const useSessionSpy = spyOn(authClient, 'useSession').mockImplementation((() => ({
+      ...session.useSession(),
+      error: null,
+      refetch: async () => {},
+    })) as unknown as typeof authClient.useSession);
+
+    const savedFileReader = Object.getOwnPropertyDescriptor(globalThis, 'FileReader');
+    class SyncFileReader {
+      result: string | null = null;
+      onload: ((e: { target: { result: string } }) => void) | null = null;
+      onerror: (() => void) | null = null;
+      readAsText(file: { text?: () => Promise<string>; _content?: string }) {
+        const content = file._content ?? '';
+        this.result = content;
+        queueMicrotask(() => {
+          this.onload?.({ target: { result: content } });
+        });
+      }
+    }
+    Object.defineProperty(globalThis, 'FileReader', {
+      value: SyncFileReader,
+      configurable: true,
+      writable: true,
+    });
+
+    const aliceBackupJson = JSON.stringify({
+      version: 1,
+      exportedAt: '2026-11-29T10:00:00.000Z',
+      appName: 'bracket-maker',
+      data: {
+        tournaments: [tournamentData('alice-t1', 'Alice Picker Backup')],
+        playerLists: [],
+      },
+    });
+    const bobBackupJson = JSON.stringify({
+      version: 1,
+      exportedAt: '2026-11-29T10:00:00.000Z',
+      appName: 'bracket-maker',
+      data: {
+        tournaments: [tournamentData('bob-t1', 'Bob Fresh Backup')],
+        playerLists: [],
+      },
+    });
+
+    try {
+      const root = createRoot(env.container);
+      await act(async () => {
+        root.render(
+          createElement(
+            TournamentProvider,
+            { useSession: session.useSession },
+            createElement(
+              SyncProvider,
+              {
+                useSession: session.useSession,
+                createApi: (userId: string) =>
+                  inProcessApi({ getUserId: async () => userId, getStore: () => store }, userId),
+              },
+              createElement(Header)
+            )
+          )
+        );
+      });
+
+      const containerNode = env.container as unknown as InspectedNode;
+      const findImportButton = () =>
+        walkNodes(
+          containerNode,
+          (n) =>
+            n.tagName === 'BUTTON' &&
+            (n.attributes?.['aria-label'] === 'Import backup' || reactPropsOf(n)?.['aria-label'] === 'Import backup')
+        )[0];
+      const findFileInput = () =>
+        walkNodes(
+          containerNode,
+          (n) =>
+            n.tagName === 'INPUT' &&
+            (n.type === 'file' || n.attributes?.type === 'file') &&
+            (n.accept === '.json' || n.attributes?.accept === '.json')
+        )[0];
+
+      // 1. Missing initiator: firing file selection without opening via Import backup is discarded
+      await act(async () => {
+        const input = findFileInput();
+        const onChange = reactPropsOf(input)?.onChange as
+          | ((e: { target: { files: unknown[]; value: string } }) => Promise<void>)
+          | undefined;
+        await onChange?.({
+          target: { files: [{ name: 'alice.json', _content: aliceBackupJson }], value: 'alice.json' },
+        });
+      });
+      expect(textOfNode(containerNode)).not.toContain('Restore Backup');
+
+      // 2. Initiated under Alice, then account switches to Bob before a file is picked
+      await act(async () => {
+        const importBtn = findImportButton();
+        const onClick = reactPropsOf(importBtn)?.onClick as (() => void) | undefined;
+        onClick?.();
+      });
+      await act(async () => {
+        session.setSession({ data: { user: { id: 'bob' } }, isPending: false });
+      });
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      });
+      await act(async () => {
+        const input = findFileInput();
+        const target = { files: [{ name: 'alice.json', _content: aliceBackupJson }], value: 'alice.json' };
+        const onChange = reactPropsOf(input)?.onChange as ((e: { target: typeof target }) => Promise<void>) | undefined;
+        await onChange?.({ target });
+        expect(target.value).toBe('');
+      });
+      expect(textOfNode(containerNode)).not.toContain('Restore Backup');
+
+      // 3. Initiated cleanly under Bob: selection is accepted and opens confirmation for Bob
+      await act(async () => {
+        const importBtn = findImportButton();
+        const onClick = reactPropsOf(importBtn)?.onClick as (() => void) | undefined;
+        onClick?.();
+      });
+      await act(async () => {
+        const input = findFileInput();
+        const onChange = reactPropsOf(input)?.onChange as
+          | ((e: { target: { files: unknown[]; value: string } }) => Promise<void>)
+          | undefined;
+        await onChange?.({
+          target: { files: [{ name: 'bob.json', _content: bobBackupJson }], value: 'bob.json' },
+        });
+      });
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      });
+      expect(textOfNode(containerNode)).toContain('Restore Backup');
+
+      await act(async () => {
+        root.unmount();
+      });
+    } finally {
+      useSessionSpy.mockRestore();
+      if (savedFileReader) Object.defineProperty(globalThis, 'FileReader', savedFileReader);
+      else delete (globalThis as unknown as Record<string, unknown>).FileReader;
+    }
   });
 });

@@ -115,6 +115,7 @@ export default function NewTournamentPage() {
   const defaultGroupCount = Math.min(4, Math.max(2, Math.floor(players.length / 3)));
 
   const handleAddPlayer = (player: Player) => {
+    if (hasDraftAccountMismatch()) return false;
     const updatedPlayers = [...players, { ...player, seed: players.length + 1 }];
     setPlayers(updatedPlayers);
   };
@@ -736,7 +737,7 @@ export default function NewTournamentPage() {
               )}
             </div>
           </div>
-          <PlayerForm onAdd={handleAddPlayer} />
+          <PlayerForm key={userId ? `user:${userId}` : 'guest'} onAdd={handleAddPlayer} />
           <div className="mt-6">
             <PlayerList
               players={players}
