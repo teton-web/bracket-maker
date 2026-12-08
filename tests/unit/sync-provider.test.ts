@@ -1,9 +1,17 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { act, createElement, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { SyncProvider, useSync } from '@/components/sync/SyncProvider';
+import { SyncProvider, useSync, type SyncStatus } from '@/components/sync/SyncProvider';
+import { SyncStatusBadge } from '@/components/sync/SyncStatusBadge';
 import { TournamentProvider, useTournament } from '@/contexts/TournamentContext';
-import { PLAYER_LISTS_STORAGE_KEY, STORAGE_KEY, storageKeyFor } from '@/lib/storage';
+import { MAX_PLAYER_LIST_PLAYERS } from '@/lib/validators';
+import {
+  PLAYER_LISTS_STORAGE_KEY,
+  STORAGE_KEY,
+  loadVisiblePlayerLists,
+  loadVisibleTournaments,
+  storageKeyFor,
+} from '@/lib/storage';
 import { hashRecord } from '@/lib/sync/hash';
 import { createMemorySyncStore } from '@/lib/sync/memory-store';
 import { emptySyncMeta, loadSyncMeta, syncMetaKey } from '@/lib/sync/meta';
@@ -547,6 +555,239 @@ describe('legacy storage migration on first sign-in after upgrade', () => {
       { id: 'g1', name: 'Guest Only Cup' },
       { id: 't2', name: 'Distinct Guest Edit' },
     ]);
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  test('declining legacy pending records in SyncProvider keeps them hidden from another account after sign-out while unrelated guest records remain visible', async () => {
+    const env = installBrowserEnv();
+    activeCleanup = env.cleanup;
+
+    const legacyTournament = tournamentData('legacy-t1', 'Alice Legacy Cup');
+    const guestTournament = tournamentData('guest-t1', 'Shared Guest Cup');
+    const legacyList = playerListData('legacy-l1', 'Alice Legacy Roster');
+    const guestList = playerListData('guest-l1', 'Shared Guest Roster');
+    const store = createMemorySyncStore();
+
+    const aliceMeta = emptySyncMeta();
+    aliceMeta.importChoice = 'declined';
+    aliceMeta.collections.tournaments.pending = ['legacy-t1'];
+    aliceMeta.collections['player-lists'].pending = ['legacy-l1'];
+    env.storage.setItem(syncMetaKey('alice'), JSON.stringify(aliceMeta));
+    env.storage.setItem(STORAGE_KEY, JSON.stringify([legacyTournament, guestTournament]));
+    env.storage.setItem(PLAYER_LISTS_STORAGE_KEY, JSON.stringify([legacyList, guestList]));
+
+    const session = createSessionController({ data: { user: { id: 'alice' } }, isPending: false });
+    let observedTournaments: Tournament[] = [];
+
+    function Observer() {
+      const { tournaments } = useTournament();
+      observedTournaments = tournaments;
+      return null;
+    }
+
+    const root = createRoot(env.container);
+    await act(async () => {
+      root.render(
+        createElement(
+          TournamentProvider,
+          { useSession: session.useSession },
+          createElement(
+            SyncProvider,
+            {
+              useSession: session.useSession,
+              createApi: (userId: string) =>
+                inProcessApi({ getUserId: async () => userId, getStore: () => store }, userId),
+            },
+            createElement(Observer)
+          )
+        )
+      );
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    });
+
+    // Find and click "Keep on this device" in ImportPrompt
+    type TreeNode = {
+      tagName?: string;
+      nodeType: number;
+      nodeValue?: string;
+      textContent?: string;
+      childNodes?: TreeNode[];
+      [key: string]: unknown;
+    };
+    const textOf = (node: TreeNode): string => {
+      if (node.nodeType === 3) return node.nodeValue ?? '';
+      const children = (node.childNodes ?? []).map(textOf).join('');
+      return children || (typeof node.textContent === 'string' ? node.textContent : '');
+    };
+    const findButton = (node: TreeNode, label: string): TreeNode | null => {
+      if (node.tagName === 'BUTTON' && textOf(node).includes(label)) return node;
+      for (const child of node.childNodes ?? []) {
+        const hit = findButton(child, label);
+        if (hit) return hit;
+      }
+      return null;
+    };
+    const getReactProps = (node: TreeNode): Record<string, unknown> | null => {
+      const propKey = Object.keys(node).find((k) => k.startsWith('__reactProps$'));
+      return propKey ? (node[propKey] as Record<string, unknown>) : null;
+    };
+
+    const keepBtn = findButton(env.container as unknown as TreeNode, 'Keep on this device');
+    expect(keepBtn).not.toBeNull();
+    const keepProps = getReactProps(keepBtn!);
+    await act(async () => {
+      (keepProps?.onClick as (() => void) | undefined)?.();
+    });
+
+    // Alice signs out, then Bob signs in
+    await act(async () => {
+      session.setSession({ data: null, isPending: false });
+    });
+    await act(async () => {
+      session.setSession({ data: { user: { id: 'bob' } }, isPending: false });
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    });
+
+    // Bob cannot see Alice's declined legacy tournament or player list, but sees unrelated guest records
+    expect(observedTournaments.map((t) => t.id)).toEqual(['guest-t1']);
+    expect(loadVisibleTournaments('bob').map((t) => t.id)).toEqual(['guest-t1']);
+    expect(loadVisiblePlayerLists('bob').map((l) => l.id)).toEqual(['guest-l1']);
+
+    // Bob accepts the import prompt: only unrelated guest records are imported and synced
+    const importBtn = findButton(env.container as unknown as TreeNode, 'Import to my account');
+    expect(importBtn).not.toBeNull();
+    const importProps = getReactProps(importBtn!);
+    await act(async () => {
+      (importProps?.onClick as (() => void) | undefined)?.();
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    });
+
+    expect(await store.get('tournaments', 'bob', 'legacy-t1')).toBeNull();
+    expect(await store.get('player-lists', 'bob', 'legacy-l1')).toBeNull();
+    expect((await store.get('tournaments', 'bob', 'guest-t1'))?.name).toBe('Shared Guest Cup');
+    expect((await store.get('player-lists', 'bob', 'guest-l1'))?.name).toBe('Shared Guest Roster');
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  test('SyncProvider and SyncStatusBadge surface needs-attention across repeated passes while fetching a rejected cloud roster once and syncing siblings', async () => {
+    const env = installBrowserEnv();
+    activeCleanup = env.cleanup;
+
+    const store = createMemorySyncStore();
+    const oversizedCloudList = {
+      ...playerListData('l-over', 'Legacy Large Roster'),
+      players: Array.from({ length: MAX_PLAYER_LIST_PLAYERS + 1 }, (_, i) => ({ name: `Player ${i + 1}` })),
+    };
+    const validList = playerListData('l-good', 'Valid Roster');
+    const validTournament = tournamentData('t-good', 'Valid Cup');
+    await store.insert('player-lists', 'alice', { id: 'l-over', name: oversizedCloudList.name, data: oversizedCloudList });
+    await store.insert('player-lists', 'alice', { id: 'l-good', name: validList.name, data: validList });
+    await store.insert('tournaments', 'alice', { id: 't-good', name: validTournament.name, data: validTournament });
+
+    const getCounts = new Map<string, number>();
+    const createCountingApi = (userId: string) => {
+      const base = inProcessApi({ getUserId: async () => userId, getStore: () => store }, userId);
+      return {
+        ...base,
+        get: async (collection: 'tournaments' | 'player-lists', id: string) => {
+          const key = `${collection}/${id}`;
+          getCounts.set(key, (getCounts.get(key) ?? 0) + 1);
+          return base.get(collection, id);
+        },
+      };
+    };
+
+    const session = createSessionController({ data: { user: { id: 'alice' } }, isPending: false });
+    let observedStatus: SyncStatus = 'signed-out';
+    let observedDetail: string | null = null;
+    let triggerSync: (() => void) | null = null;
+
+    function Observer() {
+      const sync = useSync();
+      observedStatus = sync.status;
+      observedDetail = sync.detail;
+      triggerSync = sync.syncNow;
+      return createElement(SyncStatusBadge);
+    }
+
+    const root = createRoot(env.container);
+    await act(async () => {
+      root.render(
+        createElement(
+          TournamentProvider,
+          { useSession: session.useSession },
+          createElement(
+            SyncProvider,
+            { useSession: session.useSession, createApi: createCountingApi },
+            createElement(Observer)
+          )
+        )
+      );
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    });
+
+    // Pass 1 fetched l-over once, surfaced needs-attention with recovery detail, and synced valid siblings
+    expect(observedStatus).toBe('needs-attention');
+    expect(observedDetail).toContain("couldn't be loaded");
+    expect(getCounts.get('player-lists/l-over')).toBe(1);
+    expect(loadVisiblePlayerLists('alice').map((l) => l.id)).toEqual(['l-good']);
+    expect(loadVisibleTournaments('alice').map((t) => t.id)).toEqual(['t-good']);
+
+    // Add another valid sibling record and trigger pass 2
+    const secondList = playerListData('l-good-2', 'Second Valid Roster');
+    await store.insert('player-lists', 'alice', { id: 'l-good-2', name: secondList.name, data: secondList });
+
+    await act(async () => {
+      triggerSync?.();
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    });
+
+    // Pass 2 does NOT re-fetch l-over, stays in needs-attention, and syncs the new sibling list
+    expect(observedStatus).toBe('needs-attention');
+    expect(getCounts.get('player-lists/l-over')).toBe(1);
+    expect(loadVisiblePlayerLists('alice').map((l) => l.id).sort()).toEqual(['l-good', 'l-good-2']);
+
+    // SyncStatusBadge renders the needs-attention status attribute and label
+    type TreeNode = {
+      tagName?: string;
+      nodeType: number;
+      nodeValue?: string;
+      textContent?: string;
+      attributes?: Record<string, string>;
+      childNodes?: TreeNode[];
+    };
+    const findBadge = (node: TreeNode): TreeNode | null => {
+      if (node.attributes?.['data-testid'] === 'sync-status') return node;
+      for (const child of node.childNodes ?? []) {
+        const hit = findBadge(child);
+        if (hit) return hit;
+      }
+      return null;
+    };
+    const textOf = (node: TreeNode): string => {
+      if (node.nodeType === 3) return node.nodeValue ?? '';
+      const children = (node.childNodes ?? []).map(textOf).join('');
+      return children || (typeof node.textContent === 'string' ? node.textContent : '');
+    };
+    const badge = findBadge(env.container as unknown as TreeNode);
+    expect(badge?.attributes?.['data-status']).toBe('needs-attention');
+    expect(textOf(badge!)).toContain('Needs attention');
 
     await act(async () => {
       root.unmount();
