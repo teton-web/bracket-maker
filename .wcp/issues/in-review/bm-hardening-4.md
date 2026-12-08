@@ -88,3 +88,5 @@ Verified locally on `bm-hardening-4`:
 - 2026-12-07 11:05 MST: PR #14 merged into dev (2668fc4). Codex round 2 clean after P2 fix cf83317.
 
 - 2026-12-07 16:30 MST: release dev->main started (David t20u). Rollback target dpl_EhRXRyLtmWFB4BLBh96yetZdUxyV (main 3555fcb). dev at 3c84f6b, no migrations, no new env. Full local checks pass: lint 0 err, typechecks, 276 unit, build, 106/106 e2e.
+
+- 2026-12-07 16:30 MST: PR #15 "Release: dev to main" merged to main as 636d9b7. Prod deploy dpl_6qdVZxieVt7yhHB1dE6EaGk1nBJA Ready. Smoke: www 308 to apex, apex 200, sync/shares APIs 401 signed out, /t/missing 404 without LeetLytics, ingest POST 200. Rollback target dpl_EhRXRyLtmWFB4BLBh96yetZdUxyV.

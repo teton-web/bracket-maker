@@ -54,6 +54,18 @@ export interface LocalChange {
   hash: string | null;
 }
 
+/**
+ * Reader schema version recorded alongside rejected cloud revisions.
+ * Bump when local validation expands to accept previously rejected records so cached
+ * rejections are retried automatically.
+ */
+export const SYNC_READER_VERSION = 1;
+
+export interface RejectedRemote extends Revision {
+  /** Reader version that rejected this server revision */
+  readerVersion: number;
+}
+
 export interface CollectionSyncState {
   tracked: Record<string, TrackedItem>;
   changes: Record<string, LocalChange>;
@@ -63,6 +75,10 @@ export interface CollectionSyncState {
   imported?: string[];
   /** Legacy unhashed pending record ids awaiting owner confirmation before account import */
   legacyPending?: string[];
+  /** Legacy unhashed pending record ids that the owner chose to keep local on this device */
+  legacyDeclined?: string[];
+  /** Server revisions rejected by the local reader, keyed by record id */
+  rejected?: Record<string, RejectedRemote>;
 }
 
 /**
@@ -87,6 +103,15 @@ export function revisionOf(record: Revision): Revision {
 export function sameRevision(a: Revision, b: Revision): boolean {
   if (a.version !== b.version) return false;
   return a.createdAt === '' || b.createdAt === '' || a.createdAt === b.createdAt;
+}
+
+/** Whether `entry` records a local-reader rejection of `remote` at `readerVersion`. */
+export function isRejectedRevision(
+  entry: RejectedRemote | undefined,
+  remote: Revision,
+  readerVersion: number = SYNC_READER_VERSION
+): boolean {
+  return Boolean(entry && entry.readerVersion === readerVersion && sameRevision(entry, remote));
 }
 
 export type ConflictWinner = 'local' | 'remote';
@@ -230,6 +255,8 @@ export function mergeConcurrentNotes(
   };
   if (during.imported && during.imported.length > 0) merged.imported = during.imported;
   if (during.legacyPending && during.legacyPending.length > 0) merged.legacyPending = during.legacyPending;
+  if (during.legacyDeclined && during.legacyDeclined.length > 0) merged.legacyDeclined = during.legacyDeclined;
+  if (result.rejected && Object.keys(result.rejected).length > 0) merged.rejected = result.rejected;
   return merged;
 }
 
@@ -259,6 +286,8 @@ export interface PlanInput {
    * Never treated as missing, never uploaded, and never overwritten or removed by sync.
    */
   invalidLocalIds?: ReadonlySet<string>;
+  /** Local reader version for comparing cached rejected cloud revisions */
+  readerVersion?: number;
 }
 
 export function planSync({
@@ -269,6 +298,7 @@ export function planSync({
   foreign,
   requireNotedChanges,
   invalidLocalIds,
+  readerVersion = SYNC_READER_VERSION,
 }: PlanInput): SyncAction[] {
   const actions: SyncAction[] = [];
   const localById = new Map(local.map((item) => [item.id, item]));
@@ -326,10 +356,16 @@ export function planSync({
         actions.push({ kind: 'forget', id });
       }
     } else if (server) {
-      // New on the server. A local-only record with the same id is left alone, and so is
-      // another account's edit of it that hasn't uploaded yet.
+      // New on the server. Skip revisions already rejected by this reader version,
+      // a local-only record with the same id, and another account's unsynced edit.
       const held = item ? foreign?.(id, hashRecord(item.data)) : null;
-      if (!(item && localOnly.has(id)) && held !== 'unsynced') actions.push({ kind: 'pull', id });
+      if (
+        !isRejectedRevision(state.rejected?.[id], server, readerVersion) &&
+        !(item && localOnly.has(id)) &&
+        held !== 'unsynced'
+      ) {
+        actions.push({ kind: 'pull', id });
+      }
     } else if (item && !localOnly.has(id) && shouldUpload(id)) {
       actions.push({ kind: 'push', id, base: null });
     }
@@ -343,6 +379,8 @@ export function importCandidates(
   state: CollectionSyncState,
   exclude: ReadonlySet<string>
 ): string[] {
-  const skip = new Set([...state.localOnly, ...state.pending, ...(state.imported ?? [])]);
+  const legacyPendingSet = new Set(state.legacyPending ?? []);
+  const declinedLegacy = (state.legacyDeclined ?? []).filter((id) => !legacyPendingSet.has(id));
+  const skip = new Set([...state.localOnly, ...state.pending, ...(state.imported ?? []), ...declinedLegacy]);
   return local.map((item) => item.id).filter((id) => !state.tracked[id] && !skip.has(id) && !exclude.has(id));
 }

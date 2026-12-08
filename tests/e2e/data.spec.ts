@@ -56,7 +56,11 @@ test.describe('Backup and restore', () => {
     // Replace: a newer tournament disappears, the backed-up one is back
     await createTournament(page, { name: 'After Backup', format: 'Single Elimination', players: FOUR });
     await page.goto('/');
-    await page.locator('input[type="file"][accept=".json"]').setInputFiles({
+    const [replaceChooser] = await Promise.all([
+      page.waitForEvent('filechooser'),
+      page.getByRole('button', { name: 'Import backup' }).click(),
+    ]);
+    await replaceChooser.setFiles({
       name: 'backup.json',
       mimeType: 'application/json',
       buffer: Buffer.from(backup.content),
@@ -72,7 +76,11 @@ test.describe('Backup and restore', () => {
     // Merge: restoring again into a changed state keeps both
     await createTournament(page, { name: 'Brand New', format: 'Single Elimination', players: FOUR });
     await page.goto('/');
-    await page.locator('input[type="file"][accept=".json"]').setInputFiles({
+    const [mergeChooser] = await Promise.all([
+      page.waitForEvent('filechooser'),
+      page.getByRole('button', { name: 'Import backup' }).click(),
+    ]);
+    await mergeChooser.setFiles({
       name: 'backup.json',
       mimeType: 'application/json',
       buffer: Buffer.from(backup.content),
@@ -83,7 +91,11 @@ test.describe('Backup and restore', () => {
   });
 
   test('an invalid backup file is rejected', async ({ page }) => {
-    await page.locator('input[type="file"][accept=".json"]').setInputFiles({
+    const [invalidChooser] = await Promise.all([
+      page.waitForEvent('filechooser'),
+      page.getByRole('button', { name: 'Import backup' }).click(),
+    ]);
+    await invalidChooser.setFiles({
       name: 'broken.json',
       mimeType: 'application/json',
       buffer: Buffer.from('{"not": "a backup"}'),
@@ -151,7 +163,11 @@ test.describe('Backup and restore', () => {
       },
     });
 
-    await page.locator('input[type="file"][accept=".json"]').setInputFiles({
+    const [malformedChooser] = await Promise.all([
+      page.waitForEvent('filechooser'),
+      page.getByRole('button', { name: 'Import backup' }).click(),
+    ]);
+    await malformedChooser.setFiles({
       name: 'malformed-list.json',
       mimeType: 'application/json',
       buffer: Buffer.from(malformedBackup),

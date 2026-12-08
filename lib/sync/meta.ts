@@ -1,4 +1,9 @@
-import { emptyCollectionState, type CollectionSyncState, type ForeignContent } from '@/lib/sync/engine';
+import {
+  emptyCollectionState,
+  type CollectionSyncState,
+  type ForeignContent,
+  type RejectedRemote,
+} from '@/lib/sync/engine';
 import { SYNC_COLLECTIONS, type SyncCollection } from '@/lib/sync/types';
 
 /**
@@ -70,6 +75,28 @@ function parseCollection(value: unknown): CollectionSyncState {
   if (imported.length > 0) state.imported = imported;
   const legacyPending = strings(value.legacyPending);
   if (legacyPending.length > 0) state.legacyPending = legacyPending;
+  const legacyDeclined = strings(value.legacyDeclined);
+  if (legacyDeclined.length > 0) state.legacyDeclined = legacyDeclined;
+  if (isRecord(value.rejected)) {
+    const rejected: Record<string, RejectedRemote> = {};
+    for (const [id, item] of Object.entries(value.rejected)) {
+      if (
+        isRecord(item) &&
+        Number.isInteger(item.version) &&
+        (item.version as number) >= 1 &&
+        typeof item.createdAt === 'string' &&
+        Number.isInteger(item.readerVersion) &&
+        (item.readerVersion as number) >= 1
+      ) {
+        rejected[id] = {
+          version: item.version as number,
+          createdAt: item.createdAt,
+          readerVersion: item.readerVersion as number,
+        };
+      }
+    }
+    if (Object.keys(rejected).length > 0) state.rejected = rejected;
+  }
   return state;
 }
 
@@ -130,6 +157,7 @@ export function idsOwnedByOtherUsers(storage: MetaStorage, userId: string, colle
       ...Object.keys(state.tracked),
       ...state.pending,
       ...(state.legacyPending ?? []),
+      ...(state.legacyDeclined ?? []),
       ...Object.keys(state.changes),
     ])
   );
@@ -186,6 +214,7 @@ export function contentHeldByOtherUsers(storage: MetaStorage, userId: string, co
     for (const [id, change] of Object.entries(state.changes)) if (change.hash) unsynced.add(key(id, change.hash));
     for (const id of state.pending) pendingIds.add(id);
     for (const id of state.legacyPending ?? []) pendingIds.add(id);
+    for (const id of state.legacyDeclined ?? []) pendingIds.add(id);
   }
   return (id, hash) =>
     pendingIds.has(id) || unsynced.has(key(id, hash)) ? 'unsynced' : synced.has(key(id, hash)) ? 'synced' : null;

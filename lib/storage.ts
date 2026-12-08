@@ -255,6 +255,8 @@ export function deletePlayerList(id: string, userId?: string | null): void {
     return;
   }
 
+  const hidden = hiddenGuestIdsForUser(localStorage, userId, 'player-lists');
+  if (hidden.has(id)) return;
   const guestLists = loadPlayerLists(null);
   savePlayerLists(guestLists.filter((l) => l.id !== id), null);
 }

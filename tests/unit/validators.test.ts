@@ -1264,6 +1264,31 @@ describe('match round bounds', () => {
     expect(TournamentSchema.safeParse(conflictingPlayerGroup).success).toBe(false);
     expect(validateTournament(conflictingPlayerGroup)).toBeNull();
 
+    // Two roster entries assigning the same player id to different groups fail closed
+    // even when matches are consistent with the second assignment (or when there are no matches)
+    const duplicatePlayerIdAcrossGroups = {
+      ...validTournament,
+      format: 'group-knockout' as const,
+      status: 'active' as const,
+      players: [
+        { id: 'p1', name: 'Player 1A', seed: 1, groupId: 'group-1' },
+        { id: 'p1', name: 'Player 1B', seed: 2, groupId: 'group-2' },
+        { id: 'p2', name: 'Player 2', seed: 3, groupId: 'group-2' },
+      ],
+      matches: [groupMatch('gm-1', 'group-2', 'p1', 'p2')],
+    };
+    expect(TournamentSchema.safeParse(duplicatePlayerIdAcrossGroups).success).toBe(false);
+    expect(validateTournament(duplicatePlayerIdAcrossGroups)).toBeNull();
+    expect(partitionTournaments([duplicatePlayerIdAcrossGroups]).valid).toEqual([]);
+
+    const duplicatePlayerIdDraft = {
+      ...duplicatePlayerIdAcrossGroups,
+      status: 'draft' as const,
+      matches: [],
+    };
+    expect(TournamentSchema.safeParse(duplicatePlayerIdDraft).success).toBe(false);
+    expect(validateTournament(duplicatePlayerIdDraft)).toBeNull();
+
     // Self-match and invalid winner fail closed
     const selfMatch = {
       ...validTournament,

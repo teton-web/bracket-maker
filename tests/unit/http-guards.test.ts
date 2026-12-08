@@ -358,7 +358,7 @@ describe('share and sync streaming byte limits', () => {
       remove: async () => ((dbCalled = true), false),
     };
 
-    const chunkSize = 256 * 1024; // 256 KiB per chunk; limit is 2_000_000 bytes (~8 chunks)
+    const chunkSize = 256 * 1024; // 256 KiB per chunk; exceeds MAX_SYNC_BODY_BYTES well before 100 chunks
     const src = chunkedStream(chunkSize, 100);
     const req = streamingRequest('http://localhost/api/sync/tournaments/t1', 'PUT', src.stream, {
       [SYNC_USER_HEADER]: ALICE,

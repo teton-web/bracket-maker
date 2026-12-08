@@ -47,6 +47,14 @@ export function Header() {
       return;
     }
     if (!isSessionPending && lastOwnerRef.current === undefined) {
+      if (importInitiatorRef.current && importInitiatorRef.current.ownerId !== userId) {
+        sessionEpochRef.current += 1;
+        readTokenRef.current += 1;
+        importInitiatorRef.current = null;
+        if (fileInputRef.current) {
+          fileInputRef.current.value = '';
+        }
+      }
       lastOwnerRef.current = userId;
     }
   }, [userId, isSessionPending]);
@@ -70,7 +78,7 @@ export function Header() {
 
   const handleImportClick = () => {
     importInitiatorRef.current = {
-      ownerId: currentUserIdRef.current,
+      ownerId: userId,
       epoch: sessionEpochRef.current,
     };
     fileInputRef.current?.click();
@@ -83,17 +91,20 @@ export function Header() {
     if (!file) return;
 
     if (
-      initiator &&
-      (initiator.ownerId !== currentUserIdRef.current || initiator.epoch !== sessionEpochRef.current)
+      !initiator ||
+      initiator.ownerId !== userId ||
+      initiator.ownerId !== currentUserIdRef.current ||
+      initiator.epoch !== sessionEpochRef.current
     ) {
+      e.target.value = '';
       if (fileInputRef.current) {
         fileInputRef.current.value = '';
       }
       return;
     }
 
-    const initiatingOwner = currentUserIdRef.current;
-    const initiatingEpoch = sessionEpochRef.current;
+    const initiatingOwner = initiator.ownerId;
+    const initiatingEpoch = initiator.epoch;
     const readToken = ++readTokenRef.current;
 
     try {
