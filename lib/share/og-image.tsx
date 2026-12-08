@@ -9,13 +9,30 @@ export const OG_IMAGE_ALT = 'Tournament bracket shared from Bracket Magic';
 const MAX_OG_NAME_LENGTH = 80;
 const MAX_OG_CHAMPION_LENGTH = 60;
 const MAX_OG_LABEL_LENGTH = 48;
+/** Maximum UTF-16 code units sliced before Unicode normalization and cleanup. */
+export const MAX_OG_INPUT_CODE_UNITS = 256;
+
+function sliceSurrogateSafe(input: string, maxCodeUnits: number): string {
+  if (input.length <= maxCodeUnits) return input;
+  let end = maxCodeUnits;
+  if (end > 0) {
+    const lastCodeUnit = input.charCodeAt(end - 1);
+    if (lastCodeUnit >= 0xd800 && lastCodeUnit <= 0xdbff) {
+      end -= 1;
+    }
+  }
+  return input.slice(0, end);
+}
 
 /**
  * Normalize dynamic text to printable ASCII supported by the bundled local font so
  * OG image rendering never triggers remote font/emoji lookups or fallback error logs.
+ * Slices a bounded surrogate-safe prefix before normalization so work stays bounded
+ * regardless of stored text length.
  */
 export function sanitizeOgText(input: string, maxLength: number, fallback = ''): string {
-  const normalized = input
+  const bounded = sliceSurrogateSafe(input, MAX_OG_INPUT_CODE_UNITS);
+  const normalized = bounded
     .normalize('NFKD')
     .replace(/\p{M}+/gu, '')
     .replace(/[\u2018\u2019]/g, "'")

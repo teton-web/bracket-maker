@@ -8,7 +8,7 @@ import {
   revokeShareRequest,
 } from '@/lib/share/handlers';
 import { createMemoryShareStore } from '@/lib/share/memory-store';
-import { renderShareImage, sanitizeOgText } from '@/lib/share/og-image';
+import { MAX_OG_INPUT_CODE_UNITS, renderShareImage, sanitizeOgText } from '@/lib/share/og-image';
 import { loadSharedTournament } from '@/lib/share/server';
 import { SHARE_SLUG_BYTES, SHARE_SLUG_PATTERN, createShareSlug, isShareSlug, sharePath } from '@/lib/share/slug';
 import {
@@ -1637,6 +1637,109 @@ describe('local-only OG preview rendering', () => {
       console.error = origError;
       console.warn = origWarn;
       console.log = origLog;
+    }
+  });
+
+  test('share reader fails closed when two roster entries assign one player id to different groups', async () => {
+    const sync = createMemorySyncStore();
+    const shares = createMemoryShareStore(sync);
+    const badGroupTournament = {
+      id: 't-dup-group',
+      name: 'Inconsistent Groups',
+      format: 'group-knockout',
+      formatConfig: { groupCount: 2, advancePerGroup: 1 },
+      status: 'active',
+      players: [
+        { id: 'p1', name: 'Alice A', seed: 1, groupId: 'group-1' },
+        { id: 'p1', name: 'Alice B', seed: 2, groupId: 'group-2' },
+        { id: 'p2', name: 'Bob', seed: 3, groupId: 'group-2' },
+      ],
+      matches: [
+        {
+          id: 'gm-1',
+          bracket: 'group',
+          round: 1,
+          position: 1,
+          player1Id: 'p1',
+          player2Id: 'p2',
+          player1Score: null,
+          player2Score: null,
+          winnerId: null,
+          isBye: false,
+          groupId: 'group-2',
+          nextMatchId: null,
+          nextMatchPosition: null,
+          loserNextMatchId: null,
+          loserNextMatchPosition: null,
+        },
+      ],
+      createdAt: '2026-01-01T00:00:00.000Z',
+      completedAt: null,
+    };
+
+    await sync.insert('tournaments', 'user-alice', {
+      id: 't-dup-group',
+      name: 'Inconsistent Groups',
+      data: badGroupTournament,
+    });
+    const slug = 'BBBBBBBBBBBBBBBBBBBBBB';
+    await shares.create('user-alice', 't-dup-group', slug);
+
+    expect(await loadSharedTournament(slug, () => shares)).toBeNull();
+    const imgRes = await renderShareImage(slug, (s) => loadSharedTournament(s, () => shares));
+    expect(imgRes.status).toBe(404);
+  });
+
+  test('bounds long Unicode titles to a surrogate-safe prefix before normalization while rendering valid previews', async () => {
+    const origNormalize = String.prototype.normalize;
+    const nfkdInputs: string[] = [];
+    const allNormalizeLengths: number[] = [];
+
+    String.prototype.normalize = function (this: string, form?: string) {
+      allNormalizeLengths.push(this.length);
+      if (form === 'NFKD') {
+        nfkdInputs.push(this);
+      }
+      return origNormalize.call(this, form);
+    };
+
+    try {
+      // Surrogate pair straddling MAX_OG_INPUT_CODE_UNITS - 1 must not be split
+      const straddling = `${'A'.repeat(MAX_OG_INPUT_CODE_UNITS - 1)}🏆${'B'.repeat(50_000)}`;
+      const sanitizedStraddling = sanitizeOgText(straddling, 80, 'Shared Tournament');
+      expect(sanitizedStraddling).toBe(`${'A'.repeat(77)}...`);
+      expect(nfkdInputs).toHaveLength(1);
+      expect(nfkdInputs[0].length).toBe(MAX_OG_INPUT_CODE_UNITS - 1);
+      expect(/[\uD800-\uDFFF]/.test(nfkdInputs[0])).toBe(false);
+
+      nfkdInputs.length = 0;
+      allNormalizeLengths.length = 0;
+
+      const base = playedTournament('single-elimination', 4);
+      const longTitle = `Spring Café ${'é'.repeat(50)}${'\uFDFD'.repeat(200_000)}`;
+      const longChampion = `Champion ${'ü'.repeat(40)}${'\uFDFD'.repeat(100_000)}`;
+      const longTournament: Tournament = {
+        ...base,
+        name: longTitle,
+        players: base.players.map((p, idx) => (idx === 0 ? { ...p, name: longChampion } : p)),
+      };
+
+      const res = await renderShareImage('CCCCCCCCCCCCCCCCCCCCCC', async () => longTournament);
+      expect(res.status).toBe(200);
+      expect(res.headers.get('cache-control')).toBe('no-store');
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      expect(bytes.byteLength).toBeGreaterThan(100);
+      expect(Array.from(bytes.slice(0, 4))).toEqual([0x89, 0x50, 0x4e, 0x47]);
+
+      expect(nfkdInputs.length).toBeGreaterThanOrEqual(4);
+      for (const value of nfkdInputs) {
+        expect(value.length).toBeLessThanOrEqual(MAX_OG_INPUT_CODE_UNITS);
+      }
+      for (const len of allNormalizeLengths) {
+        expect(len).toBeLessThanOrEqual(MAX_OG_INPUT_CODE_UNITS);
+      }
+    } finally {
+      String.prototype.normalize = origNormalize;
     }
   });
 });
