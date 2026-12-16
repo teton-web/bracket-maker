@@ -1704,4 +1704,92 @@ describe('two devices through the sync API', () => {
       else delete globals.localStorage;
     }
   });
+
+  test('accumulates many rejected cloud records in a single pass while pruning deleted, 404, and recovered entries', async () => {
+    const store = createMemorySyncStore(() => new Date(T0));
+    const count = 40;
+    for (let i = 0; i < count; i++) {
+      await store.insert('tournaments', 'alice', {
+        id: `bad-${i}`,
+        name: `Future Cup ${i}`,
+        data: { id: `bad-${i}`, format: 'from-the-future' },
+      });
+    }
+    const recovered = tournamentData('recovered-1', 'Recovered Cup');
+    await store.insert('tournaments', 'alice', {
+      id: 'recovered-1',
+      name: recovered.name,
+      data: recovered,
+    });
+    await store.insert('tournaments', 'alice', {
+      id: 'gone-mid-pass',
+      name: 'Vanishing Cup',
+      data: { id: 'gone-mid-pass', format: 'from-the-future' },
+    });
+
+    const items = new Map<string, unknown>();
+    const local: LocalCollection = {
+      read: () => [...items].map(([id, data]) => ({ id, data })),
+      apply({ upsert, remove }) {
+        const { tournaments: valid, rejected } = tournamentsFromRecords(upsert);
+        for (const t of valid) items.set(t.id, serializeTournament(t));
+        for (const id of remove) items.delete(id);
+        return { rejected, saved: true };
+      },
+    };
+
+    const baseApi = inProcessApi({ getUserId: async () => 'alice', getStore: () => store }, 'alice');
+    const getCounts = new Map<string, number>();
+    const api: SyncApi = {
+      ...baseApi,
+      get: async (collection, id) => {
+        getCounts.set(id, (getCounts.get(id) ?? 0) + 1);
+        if (id === 'gone-mid-pass') return { ok: false, status: 404 };
+        return baseApi.get(collection, id);
+      },
+    };
+
+    const initialState: CollectionSyncState = {
+      ...emptyCollectionState(),
+      rejected: {
+        'deleted-before-list': { version: 1, createdAt: C0, readerVersion: SYNC_READER_VERSION },
+        'recovered-1': { version: 1, createdAt: C0, readerVersion: SYNC_READER_VERSION - 1 },
+        'gone-mid-pass': { version: 1, createdAt: C0, readerVersion: SYNC_READER_VERSION - 1 },
+      },
+    };
+
+    const pass1 = await syncCollection({
+      collection: 'tournaments',
+      api,
+      local,
+      state: initialState,
+      now: () => T0 + 1000,
+      shouldUpload: () => true,
+    });
+
+    expect(pass1.outcome).toBe('needs-attention');
+    expect(items.has('recovered-1')).toBe(true);
+    expect(pass1.state.tracked['recovered-1']?.version).toBe(1);
+    expect(Object.keys(pass1.state.rejected ?? {}).sort()).toEqual(
+      Array.from({ length: count }, (_, i) => `bad-${i}`).sort()
+    );
+    expect(pass1.state.rejected?.['deleted-before-list']).toBeUndefined();
+    expect(pass1.state.rejected?.['recovered-1']).toBeUndefined();
+    expect(pass1.state.rejected?.['gone-mid-pass']).toBeUndefined();
+
+    // Second pass skips all recorded rejections and does not re-fetch any of them
+    await store.remove('tournaments', 'alice', 'gone-mid-pass');
+    const pass2 = await syncCollection({
+      collection: 'tournaments',
+      api,
+      local,
+      state: pass1.state,
+      now: () => T0 + 2000,
+      shouldUpload: () => true,
+    });
+    expect(pass2.outcome).toBe('needs-attention');
+    for (let i = 0; i < count; i++) {
+      expect(getCounts.get(`bad-${i}`)).toBe(1);
+    }
+  });
 });
