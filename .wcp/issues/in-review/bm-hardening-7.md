@@ -12,6 +12,8 @@ files:
   - lib/sync/types.ts
   - lib/sync/handlers.ts
   - lib/sync/engine.ts
+  - lib/sync/coordinator.ts
+  - lib/sync/legacy-hashes.ts
   - lib/sync/runner.ts
   - lib/sync/local-data.ts
   - lib/storage.ts
@@ -30,13 +32,13 @@ files:
   - tests/e2e/tournament-creation.spec.ts
   - tests/e2e/player-lists.spec.ts
 created: "2026-12-16T20:45:00Z"
-commit: "e8c0039"
+commit: "c0e6fff"
 reason: ""
 teton_key: ""
 teton_task_id: ""
 ---
 
-Completed on local branch `bm-hardening-7` (commits `3716bbf`, `e8c0039`):
+Completed on local branch `bm-hardening-7` (commits `3716bbf`, `e8c0039`, `c0e6fff`):
 
 - **Shared name cap, validators, storage, imports, backups, and sync (`3716bbf`)**:
   - Defined `MAX_NAME_LENGTH = 200`, `clampName`, `normalizeNameInput`, and `clampRecordNames` in `lib/validators.ts`, and derived `MAX_SYNC_NAME_LENGTH = MAX_NAME_LENGTH` in `lib/sync/types.ts` with no duplicated 200-character name constants. `clampName` caps to UTF-16 code units, trims trailing high surrogates when a non-high-surrogate prefix exists so surrogate pairs are not split at the boundary, and never returns an empty string for a non-empty input.
@@ -47,11 +49,19 @@ Completed on local branch `bm-hardening-7` (commits `3716bbf`, `e8c0039`):
 - **UI inputs and tournament context (`e8c0039`)**:
   - Added `maxLength={MAX_NAME_LENGTH}` plus change/submit clamping to `components/player/PlayerForm.tsx`, `app/tournament/new/page.tsx` (`#tournament-name`, Save Player List modal `#list-name`, and create/save/load handlers), `components/player/PlayerListManager.tsx` (`#player-list-name` for both create and rename, CSV filename import, and player list save/load handlers), `components/player/ImportExportButtons.tsx`, and `contexts/TournamentContext.tsx` (`createTournament`, `updateTournament`), keeping UX unchanged for normal names.
   - Added E2E coverage in `tests/e2e/tournament-creation.spec.ts` and `tests/e2e/player-lists.spec.ts`.
+- **Legacy hash rebasing, guest-write isolation before migration, and storage loader guards (`c0e6fff`)**:
+  - Added `rebaseLegacyHashes` in `lib/sync/engine.ts` and called it from `noteLocalChanges` and `runSyncPass` (`lib/sync/coordinator.ts`) so matching pre-clamp `tracked` and `changes` hashes transition to the clamped content hash while keeping revisions and edit timestamps intact.
+  - Added `lib/sync/legacy-hashes.ts` (`rebaseAccountLegacyHashes`, `preserveAccountLegacyEntries`, `preserveUnmigratedGuestEntries`) and wired collection writes across `lib/storage.ts` (`saveTournaments`, `savePlayerLists`), `contexts/TournamentContext.tsx` (`writeAccountTournaments`, `writeGuestTournaments`, `applySyncedTournaments`), and `lib/sync/local-data.ts` (`localPlayerListsFor.apply`). Account-key writes rebase matching legacy hashes before rewriting clamped records (falling back to preserving raw untouched entries if persisting sync metadata fails), so saving an unrelated list/tournament or merging a backup never stamps untouched legacy records as new edits or bumps queued offline edit timestamps.
+  - Updated `migrateCollection` in `lib/sync/local-data.ts` to call `rebaseLegacyHashes` across migrated entries, rebinding both `tracked` hashes (preserving revision `version` and `createdAt`) and queued `changes` hashes so remotely deleted legacy records drop locally on the first sync pass and never re-upload.
+  - Guest-key writes preserve raw untouched over-long entries still referenced by an unmigrated account's sync bookkeeping without modifying any account's sync state; if a guest edits such an entry, the clamped hash differs so the guest edit is written clamped and never mixed into the owner's account on later migration.
+  - Updated `loadTournaments` and `loadPlayerLists` in `lib/storage.ts` to skip non-object and malformed entries (`isStoredRecord`) so callers such as `loadVisiblePlayerLists` and `loadVisibleTournaments` never receive `null` or non-record items.
+  - Confirmed `parseJSON` in `lib/playerListIO.ts` returning `{ name, players }` matches every caller (`components/player/PlayerListManager.tsx`, `components/player/ImportExportButtons.tsx`) and `ImportedPlayerList`, with nothing depending on extra parsed properties.
+  - Added regression tests across `tests/unit/sync-engine.test.ts`, `tests/unit/sync-coordinator.test.ts`, `tests/unit/backup.test.ts`, and `tests/unit/validators.test.ts`.
 
 Verified locally on `bm-hardening-7` (in order):
 - `bun run lint`: 0 errors (1 pre-existing warning in `components/auth/AccountMenu.tsx`).
 - `bun run typecheck`: passed.
 - `bun run test:typecheck`: passed.
-- `bun test`: 302 passed, 0 failed across 19 files (baseline 292; +10 new unit tests, 0 dropped).
+- `bun test`: 308 passed, 0 failed across 19 files (up from 302; +6 new unit tests, 0 dropped).
 - `DATABASE_URL="" NEON_AUTH_BASE_URL="" NEON_AUTH_COOKIE_SECRET="" bun run build`: passed.
-- `DATABASE_URL="" bun run test --project=chromium --workers=2 --reporter=line`: 109 passed, 0 failed (baseline 107; +2 new E2E tests, 0 flakes).
+- `DATABASE_URL="" bun run test --project=chromium --workers=2 --reporter=line`: 109 passed, 0 failed (0 flakes).
