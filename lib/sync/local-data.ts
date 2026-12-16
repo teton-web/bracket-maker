@@ -1,6 +1,7 @@
 import type { PlayerList, Tournament } from '@/types/tournament';
 import {
   PlayerListSchema,
+  clampName,
   partitionPlayerLists,
   partitionTournaments,
   validateTournament,
@@ -20,6 +21,11 @@ import type { SyncCollection, SyncRecord } from '@/lib/sync/types';
 export function serializeTournament(tournament: Tournament): Record<string, unknown> {
   return {
     ...tournament,
+    name: clampName(tournament.name),
+    players: tournament.players.map((player) => ({
+      ...player,
+      name: clampName(player.name),
+    })),
     createdAt: tournament.createdAt.toISOString(),
     completedAt: tournament.completedAt?.toISOString() || null,
   };
@@ -28,8 +34,8 @@ export function serializeTournament(tournament: Tournament): Record<string, unkn
 export function serializePlayerList(list: PlayerList): Record<string, unknown> {
   return {
     id: list.id,
-    name: list.name,
-    players: list.players.map((player) => ({ name: player.name })),
+    name: clampName(list.name),
+    players: list.players.map((player) => ({ name: clampName(player.name) })),
     createdAt: list.createdAt.toISOString(),
     updatedAt: list.updatedAt.toISOString(),
   };
@@ -69,12 +75,81 @@ function extractRawIds(entries: readonly unknown[]): Set<string> {
   return ids;
 }
 
+/**
+ * When reading legacy storage shortened any name on `raw`, return the hash of the
+ * pre-clamp serialized record so sync still recognizes unchanged tracked copies and
+ * queued pre-upgrade offline edits. Returns undefined when no name changed.
+ */
+function legacyPreClampHash(raw: unknown, serialized: Record<string, unknown>): string | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const record = raw as { name?: unknown; players?: unknown };
+  const rawName = typeof record.name === 'string' ? record.name : undefined;
+  let changed = rawName !== undefined && rawName !== serialized.name;
+
+  const serializedPlayers = Array.isArray(serialized.players)
+    ? (serialized.players as Array<Record<string, unknown>>)
+    : null;
+  const rawPlayers = Array.isArray(record.players) ? record.players : null;
+  let restoredPlayers = serializedPlayers;
+
+  if (serializedPlayers && rawPlayers && rawPlayers.length === serializedPlayers.length) {
+    let playersChanged = false;
+    const mapped = serializedPlayers.map((player, index) => {
+      const rawPlayer = rawPlayers[index];
+      if (
+        rawPlayer &&
+        typeof rawPlayer === 'object' &&
+        !Array.isArray(rawPlayer) &&
+        typeof (rawPlayer as { name?: unknown }).name === 'string'
+      ) {
+        const rawPlayerName = (rawPlayer as { name: string }).name;
+        if (rawPlayerName !== player.name) {
+          playersChanged = true;
+          return { ...player, name: rawPlayerName };
+        }
+      }
+      return player;
+    });
+    if (playersChanged) {
+      restoredPlayers = mapped;
+      changed = true;
+    }
+  }
+
+  if (!changed) return undefined;
+  return hashRecord({
+    ...serialized,
+    ...(rawName !== undefined ? { name: rawName } : {}),
+    ...(restoredPlayers !== null ? { players: restoredPlayers } : {}),
+  });
+}
+
+function parseLocalTournamentItem(entry: unknown): (LocalItem & { data: Record<string, unknown> }) | null {
+  const tournament = partitionTournaments([entry]).valid[0];
+  if (!tournament) return null;
+  const data = serializeTournament(tournament);
+  const legacyHash = legacyPreClampHash(entry, data);
+  return legacyHash ? { id: tournament.id, data, legacyHash } : { id: tournament.id, data };
+}
+
+function parseLocalPlayerListItem(entry: unknown): (LocalItem & { data: Record<string, unknown> }) | null {
+  const list = partitionPlayerLists([entry]).valid[0];
+  if (!list) return null;
+  const data = serializePlayerList(list);
+  const legacyHash = legacyPreClampHash(entry, data);
+  return legacyHash ? { id: list.id, data, legacyHash } : { id: list.id, data };
+}
+
 /** Valid saved tournaments, serialized. Entries that fail validation are never synced. */
 export function readLocalTournaments(userId?: string | null): LocalItem[] {
-  return partitionTournaments(readJson(storageKeyFor('tournaments', userId))).valid.map((t) => ({
-    id: t.id,
-    data: serializeTournament(t),
-  }));
+  const raw = readJson(storageKeyFor('tournaments', userId));
+  if (!Array.isArray(raw)) return [];
+  const items: LocalItem[] = [];
+  for (const entry of raw) {
+    const item = parseLocalTournamentItem(entry);
+    if (item) items.push(item);
+  }
+  return items;
 }
 
 /** Ids of saved tournaments that failed validation and must be left untouched by sync. */
@@ -111,10 +186,14 @@ function saveRawPlayerLists(entries: unknown[], userId?: string | null): boolean
 }
 
 export function readLocalPlayerLists(userId?: string | null): LocalItem[] {
-  return partitionPlayerLists(readJson(storageKeyFor('player-lists', userId))).valid.map((list) => ({
-    id: list.id,
-    data: serializePlayerList(list),
-  }));
+  const raw = readJson(storageKeyFor('player-lists', userId));
+  if (!Array.isArray(raw)) return [];
+  const items: LocalItem[] = [];
+  for (const entry of raw) {
+    const item = parseLocalPlayerListItem(entry);
+    if (item) items.push(item);
+  }
+  return items;
 }
 
 /** Ids of saved player lists that failed validation and must be left untouched by sync. */
@@ -191,7 +270,7 @@ function migrateCollection(
   userId: string,
   collection: SyncCollection,
   state: CollectionSyncState,
-  parseValidItem: (entry: unknown) => { id: string; data: Record<string, unknown> } | null
+  parseValidItem: (entry: unknown) => { id: string; data: Record<string, unknown>; legacyHash?: string } | null
 ): { migrated: boolean; nextState: CollectionSyncState; stateChanged: boolean } {
   const accountKey = storageKeyFor(collection, userId);
   const accountExists = storage.getItem(accountKey) !== null;
@@ -228,19 +307,21 @@ function migrateCollection(
 
   const toAdd: Record<string, unknown>[] = [];
   const deferredLegacyPending: string[] = [];
-  const migratedEntries: { index: number; id: string; hash: string }[] = [];
+  const migratedEntries: { index: number; id: string; hash: string; legacyHash?: string }[] = [];
   const seenIds = new Set<string>(existingIds);
 
   for (let i = 0; i < rawGuest.length; i++) {
     const parsed = parseValidItem(rawGuest[i]);
     if (!parsed) continue;
-    const { id, data } = parsed;
+    const { id, data, legacyHash } = parsed;
     if (seenIds.has(id)) continue;
     const hash = hashRecord(data);
-    if (!accountExists && matchesSignedInHash(state, id, hash)) {
+    const matched =
+      matchesSignedInHash(state, id, hash) || (legacyHash !== undefined && matchesSignedInHash(state, id, legacyHash));
+    if (!accountExists && matched) {
       seenIds.add(id);
       toAdd.push(data);
-      migratedEntries.push({ index: i, id, hash });
+      migratedEntries.push({ index: i, id, hash, legacyHash });
       continue;
     }
     if (isLegacyPendingWithoutHash(state, id, ownedByOthers)) {
@@ -271,7 +352,10 @@ function migrateCollection(
     const foreign = contentHeldByOtherUsers(storage, userId, collection);
     const indicesToRemove = new Set<number>();
     for (const entry of migratedEntries) {
-      if (foreign(entry.id, entry.hash) === 'unsynced') {
+      const heldUnsynced =
+        foreign(entry.id, entry.hash) === 'unsynced' ||
+        (entry.legacyHash !== undefined && foreign(entry.id, entry.legacyHash) === 'unsynced');
+      if (heldUnsynced) {
         unremovedIds.push(entry.id);
       } else {
         indicesToRemove.add(entry.index);
@@ -293,6 +377,22 @@ function migrateCollection(
 
   let nextState = state;
   let stateChanged = false;
+
+  // When a migrated record had a queued pre-upgrade edit matching its pre-clamp hash,
+  // rebind the change hash to the clamped copy now stored in the account key.
+  let updatedChanges: Record<string, CollectionSyncState['changes'][string]> | null = null;
+  for (const entry of migratedEntries) {
+    if (!entry.legacyHash) continue;
+    const change = nextState.changes[entry.id];
+    if (change && change.hash === entry.legacyHash) {
+      updatedChanges = updatedChanges ?? { ...nextState.changes };
+      updatedChanges[entry.id] = { at: change.at, hash: entry.hash };
+    }
+  }
+  if (updatedChanges) {
+    nextState = { ...nextState, changes: updatedChanges };
+    stateChanged = true;
+  }
 
   if (deferredLegacyPending.length > 0) {
     const deferredSet = new Set(deferredLegacyPending);
@@ -343,10 +443,7 @@ export function migrateLegacyAccountStorage(
     userId,
     'tournaments',
     meta.collections.tournaments,
-    (entry) => {
-      const tournament = partitionTournaments([entry]).valid[0];
-      return tournament ? { id: tournament.id, data: serializeTournament(tournament) } : null;
-    }
+    parseLocalTournamentItem
   );
 
   const playerListsResult = migrateCollection(
@@ -354,10 +451,7 @@ export function migrateLegacyAccountStorage(
     userId,
     'player-lists',
     meta.collections['player-lists'],
-    (entry) => {
-      const list = parsePlayerList(entry);
-      return list ? { id: list.id, data: serializePlayerList(list) } : null;
-    }
+    parseLocalPlayerListItem
   );
 
   if (tournamentsResult.stateChanged || playerListsResult.stateChanged) {

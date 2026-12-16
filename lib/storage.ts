@@ -1,6 +1,6 @@
 import type { Tournament, PlayerList } from '@/types/tournament';
 import { bindPendingRecord, hiddenGuestIdsForUser, syncMetaKey } from '@/lib/sync/meta';
-import { MAX_PLAYER_LIST_PLAYERS } from '@/lib/validators';
+import { MAX_PLAYER_LIST_PLAYERS, clampRecordNames } from '@/lib/validators';
 
 export const STORAGE_KEY = 'bracket-maker-tournaments';
 export const PLAYER_LISTS_STORAGE_KEY = 'bracket-maker-player-lists';
@@ -94,7 +94,7 @@ export function onSavedDataChange(
 export function saveTournaments(tournaments: Tournament[], userId?: string | null): boolean {
   if (typeof window === 'undefined') return false;
   try {
-    const serialized = JSON.stringify(tournaments);
+    const serialized = JSON.stringify(tournaments.map((t) => clampRecordNames(t)));
     localStorage.setItem(storageKeyFor('tournaments', userId), serialized);
     return true;
   } catch (error) {
@@ -108,13 +108,17 @@ export function loadTournaments(userId?: string | null): Tournament[] {
   try {
     const serialized = localStorage.getItem(storageKeyFor('tournaments', userId));
     if (!serialized) return [];
-    const tournaments = JSON.parse(serialized) as Tournament[];
-    // Convert date strings back to Date objects
-    return tournaments.map((t) => ({
-      ...t,
-      createdAt: new Date(t.createdAt),
-      completedAt: t.completedAt ? new Date(t.completedAt) : null,
-    }));
+    const parsed = JSON.parse(serialized);
+    if (!Array.isArray(parsed)) return [];
+    // Convert date strings back to Date objects and clamp over-long names
+    return (parsed as Tournament[]).map((t) => {
+      if (!t || typeof t !== 'object') return t;
+      return clampRecordNames({
+        ...t,
+        createdAt: new Date(t.createdAt),
+        completedAt: t.completedAt ? new Date(t.completedAt) : null,
+      });
+    });
   } catch (error) {
     console.error('Failed to load tournaments:', error);
     return [];
@@ -156,7 +160,7 @@ export function deleteTournament(id: string, userId?: string | null): void {
 export function savePlayerLists(playerLists: PlayerList[], userId?: string | null): boolean {
   if (typeof window === 'undefined') return false;
   try {
-    const serialized = JSON.stringify(playerLists);
+    const serialized = JSON.stringify(playerLists.map((list) => clampRecordNames(list)));
     localStorage.setItem(storageKeyFor('player-lists', userId), serialized);
     return true;
   } catch (error) {
@@ -170,13 +174,17 @@ export function loadPlayerLists(userId?: string | null): PlayerList[] {
   try {
     const serialized = localStorage.getItem(storageKeyFor('player-lists', userId));
     if (!serialized) return [];
-    const playerLists = JSON.parse(serialized) as PlayerList[];
-    // Convert date strings back to Date objects
-    return playerLists.map((list) => ({
-      ...list,
-      createdAt: new Date(list.createdAt),
-      updatedAt: new Date(list.updatedAt),
-    }));
+    const parsed = JSON.parse(serialized);
+    if (!Array.isArray(parsed)) return [];
+    // Convert date strings back to Date objects and clamp over-long names
+    return (parsed as PlayerList[]).map((list) => {
+      if (!list || typeof list !== 'object') return list;
+      return clampRecordNames({
+        ...list,
+        createdAt: new Date(list.createdAt),
+        updatedAt: new Date(list.updatedAt),
+      });
+    });
   } catch (error) {
     console.error('Failed to load player lists:', error);
     return [];
@@ -197,39 +205,40 @@ export function savePlayerList(playerList: PlayerList, userId?: string | null): 
   if (playerList.players.length > MAX_PLAYER_LIST_PLAYERS) {
     return false;
   }
+  const normalizedList = clampRecordNames(playerList);
 
   if (!userId) {
     const playerLists = loadPlayerLists(null);
-    const index = playerLists.findIndex((l) => l.id === playerList.id);
-    if (index >= 0) playerLists[index] = playerList;
-    else playerLists.push(playerList);
+    const index = playerLists.findIndex((l) => l.id === normalizedList.id);
+    if (index >= 0) playerLists[index] = normalizedList;
+    else playerLists.push(normalizedList);
     const saved = savePlayerLists(playerLists, null);
     if (saved) announceDataChange(LOCAL_DATA_CHANGED_EVENT, 'player-lists', undefined, null);
     return saved;
   }
 
   const accountLists = loadPlayerLists(userId);
-  const accountIndex = accountLists.findIndex((l) => l.id === playerList.id);
+  const accountIndex = accountLists.findIndex((l) => l.id === normalizedList.id);
   const hidden = hiddenGuestIdsForUser(localStorage, userId, 'player-lists');
   const guestLists = loadPlayerLists(null);
-  const guestIndex = guestLists.findIndex((l) => l.id === playerList.id);
+  const guestIndex = guestLists.findIndex((l) => l.id === normalizedList.id);
 
   // Editing a guest list that was kept local on this device updates guest storage only
-  if (accountIndex < 0 && guestIndex >= 0 && !hidden.has(playerList.id)) {
-    guestLists[guestIndex] = playerList;
+  if (accountIndex < 0 && guestIndex >= 0 && !hidden.has(normalizedList.id)) {
+    guestLists[guestIndex] = normalizedList;
     return savePlayerLists(guestLists, null);
   }
 
   const isNewAccountList = accountIndex < 0;
   if (accountIndex >= 0) {
-    accountLists[accountIndex] = playerList;
+    accountLists[accountIndex] = normalizedList;
   } else {
-    accountLists.push(playerList);
+    accountLists.push(normalizedList);
   }
   const saved = savePlayerLists(accountLists, userId);
   if (!saved) return false;
   if (isNewAccountList) {
-    bindPendingRecord(localStorage, userId, 'player-lists', playerList.id);
+    bindPendingRecord(localStorage, userId, 'player-lists', normalizedList.id);
   }
   announceDataChange(LOCAL_DATA_CHANGED_EVENT, 'player-lists', undefined, userId);
   return true;

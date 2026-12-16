@@ -12,9 +12,20 @@ import {
 import { countQualifiedPlayers, getPlayerRecord } from '@/lib/standings';
 import { validateSyncData } from '@/lib/sync/handlers';
 import {
+  PLAYER_LISTS_STORAGE_KEY,
+  STORAGE_KEY,
+  loadPlayerLists,
+  loadTournaments,
+  savePlayerList,
+  savePlayerLists,
+  saveTournaments,
+} from '@/lib/storage';
+import { MAX_SYNC_NAME_LENGTH } from '@/lib/sync/types';
+import {
   MAX_GROUP_COUNT,
   MAX_LEGACY_ROUND_ROBIN_PLAYERS,
   MAX_MATCH_ROUND,
+  MAX_NAME_LENGTH,
   MAX_PLAYER_LIST_PLAYERS,
   MAX_ROUND_ROBIN_PLAYERS,
   MAX_ROUND_ROBIN_ROUNDS,
@@ -31,6 +42,8 @@ import {
   checkPlayerListCollectionCounts,
   checkProjectedScheduleSize,
   checkTournamentCollectionCounts,
+  clampName,
+  clampRecordNames,
   getEliminationMaxRounds,
   getMaxPlayersForFormat,
   getMaxRoundForMatch,
@@ -39,9 +52,11 @@ import {
   getSwissQualificationMaxRounds,
   isValidRoundRobinPlayerCount,
   isValidSwissConfiguredRounds,
+  normalizeNameInput,
   partitionPlayerLists,
   partitionTournaments,
   sanitizeTournamentFormatConfig,
+  validatePlayerList,
   validateTournament,
 } from '@/lib/validators';
 import type { Player, TournamentFormat } from '@/types/tournament';
@@ -1309,5 +1324,268 @@ describe('match round bounds', () => {
     };
     expect(TournamentSchema.safeParse(invalidWinner).success).toBe(false);
     expect(validateTournament(invalidWinner)).toBeNull();
+  });
+});
+
+describe('name length cap helpers and schemas', () => {
+  test('shares one 200-character constant and clamps strings cleanly at UTF-16 and surrogate boundaries', () => {
+    expect(MAX_NAME_LENGTH).toBe(200);
+    expect(MAX_SYNC_NAME_LENGTH).toBe(MAX_NAME_LENGTH);
+
+    // Short and exact-length inputs stay unchanged
+    expect(clampName('')).toBe('');
+    expect(clampName('Alice')).toBe('Alice');
+    const exact = 'a'.repeat(MAX_NAME_LENGTH);
+    expect(clampName(exact)).toBe(exact);
+
+    // Over-length ASCII clamps to MAX_NAME_LENGTH
+    const over = 'x'.repeat(MAX_NAME_LENGTH + 75);
+    const clampedOver = clampName(over);
+    expect(clampedOver).toBe('x'.repeat(MAX_NAME_LENGTH));
+    expect(clampName(clampedOver)).toBe(clampedOver);
+
+    // Surrogate pair spanning the boundary drops the trailing high surrogate
+    const emojiSplit = `${'a'.repeat(MAX_NAME_LENGTH - 1)}😀tail`;
+    const clampedEmojiSplit = clampName(emojiSplit);
+    expect(clampedEmojiSplit).toBe('a'.repeat(MAX_NAME_LENGTH - 1));
+    expect(clampedEmojiSplit.length).toBe(MAX_NAME_LENGTH - 1);
+
+    // Surrogate pair ending exactly on the boundary stays intact
+    const emojiFits = `${'a'.repeat(MAX_NAME_LENGTH - 2)}😀tail`;
+    const clampedEmojiFits = clampName(emojiFits);
+    expect(clampedEmojiFits).toBe(`${'a'.repeat(MAX_NAME_LENGTH - 2)}😀`);
+    expect(clampedEmojiFits.length).toBe(MAX_NAME_LENGTH);
+
+    // Consecutive trailing lone high surrogates before the boundary are stripped when a prefix exists
+    const loneHighs = `${'a'.repeat(MAX_NAME_LENGTH - 2)}\uD83D\uD83Dtail`;
+    expect(clampName(loneHighs)).toBe('a'.repeat(MAX_NAME_LENGTH - 2));
+
+    // Never returns empty for a non-empty input, even when only high surrogates exist within the cap
+    expect(clampName('😀', 1).length).toBe(1);
+    expect(clampName('\uD83D'.repeat(MAX_NAME_LENGTH + 5)).length).toBe(MAX_NAME_LENGTH);
+
+    // normalizeNameInput trims before clamping and drops trailing whitespace exposed by clamping
+    expect(normalizeNameInput('   ')).toBe('');
+    expect(normalizeNameInput(`   ${'b'.repeat(MAX_NAME_LENGTH + 20)}   `)).toBe('b'.repeat(MAX_NAME_LENGTH));
+    expect(normalizeNameInput(`${'c'.repeat(MAX_NAME_LENGTH - 1)} d`)).toBe('c'.repeat(MAX_NAME_LENGTH - 1));
+  });
+
+  test('clampRecordNames leaves within-cap records untouched and clamps over-long names', () => {
+    const withinCap = {
+      id: 't1',
+      name: 'Friday Cup',
+      players: [{ id: 'p1', name: 'Alice', seed: 1 }],
+    };
+    expect(clampRecordNames(withinCap)).toBe(withinCap);
+
+    const overCap = {
+      id: 't2',
+      name: `${'T'.repeat(MAX_NAME_LENGTH - 1)}🏆extra`,
+      players: [
+        { id: 'p1', name: 'P'.repeat(MAX_NAME_LENGTH + 50), seed: 1 },
+        { id: 'p2', name: 'Bob', seed: 2 },
+      ],
+    };
+    const clamped = clampRecordNames(overCap);
+    expect(clamped).not.toBe(overCap);
+    expect(clamped.name).toBe('T'.repeat(MAX_NAME_LENGTH - 1));
+    expect(clamped.players[0].name).toBe('P'.repeat(MAX_NAME_LENGTH));
+    expect(clamped.players[1].name).toBe('Bob');
+  });
+
+  test('schemas and validators clamp over-long names without dropping legacy records', () => {
+    const longTournamentName = `${'T'.repeat(MAX_NAME_LENGTH - 1)}🏆overflow`;
+    const longPlayerName = 'P'.repeat(MAX_NAME_LENGTH + 40);
+    const longWhitespaceName = ' '.repeat(MAX_NAME_LENGTH + 20);
+    const legacyTournament = {
+      ...validTournament,
+      id: 't-legacy-names',
+      name: longTournamentName,
+      players: [
+        { id: 'p1', name: longPlayerName, seed: 1 },
+        { id: 'p2', name: longWhitespaceName, seed: 2 },
+      ],
+    };
+
+    const parsedTournament = TournamentSchema.safeParse(legacyTournament);
+    expect(parsedTournament.success).toBe(true);
+    if (parsedTournament.success) {
+      expect(parsedTournament.data.name).toBe('T'.repeat(MAX_NAME_LENGTH - 1));
+      expect(parsedTournament.data.players[0].name).toBe('P'.repeat(MAX_NAME_LENGTH));
+      expect(parsedTournament.data.players[1].name).toBe(' '.repeat(MAX_NAME_LENGTH));
+    }
+
+    const validatedTournament = validateTournament(legacyTournament);
+    expect(validatedTournament?.name).toBe('T'.repeat(MAX_NAME_LENGTH - 1));
+    expect(validatedTournament?.players[0].name).toBe('P'.repeat(MAX_NAME_LENGTH));
+    expect(validatedTournament?.players[1].name).toBe(' '.repeat(MAX_NAME_LENGTH));
+
+    const partitionedTournaments = partitionTournaments([legacyTournament]);
+    expect(partitionedTournaments.invalid).toEqual([]);
+    expect(partitionedTournaments.valid).toHaveLength(1);
+    expect(partitionedTournaments.valid[0].name.length).toBeLessThanOrEqual(MAX_NAME_LENGTH);
+
+    const legacyList = {
+      id: 'l-legacy-names',
+      name: 'L'.repeat(MAX_NAME_LENGTH + 30),
+      players: [
+        { name: `${'Q'.repeat(MAX_NAME_LENGTH - 1)}😀end` },
+        { name: longWhitespaceName },
+      ],
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    };
+
+    const parsedList = PlayerListSchema.safeParse(legacyList);
+    expect(parsedList.success).toBe(true);
+    if (parsedList.success) {
+      expect(parsedList.data.name).toBe('L'.repeat(MAX_NAME_LENGTH));
+      expect(parsedList.data.players[0].name).toBe('Q'.repeat(MAX_NAME_LENGTH - 1));
+      expect(parsedList.data.players[1].name).toBe(' '.repeat(MAX_NAME_LENGTH));
+    }
+
+    const validatedList = validatePlayerList(legacyList);
+    expect(validatedList?.name).toBe('L'.repeat(MAX_NAME_LENGTH));
+    expect(validatedList?.players[0].name).toBe('Q'.repeat(MAX_NAME_LENGTH - 1));
+
+    const partitionedLists = partitionPlayerLists([legacyList]);
+    expect(partitionedLists.invalid).toEqual([]);
+    expect(partitionedLists.valid).toHaveLength(1);
+    expect(partitionedLists.valid[0].name).toBe('L'.repeat(MAX_NAME_LENGTH));
+
+    // Empty names remain rejected
+    expect(PlayerSchema.safeParse({ id: 'p1', name: '', seed: 1 }).success).toBe(false);
+    expect(PlayerListEntrySchema.safeParse({ name: '' }).success).toBe(false);
+    expect(TournamentSchema.safeParse({ ...validTournament, name: '' }).success).toBe(false);
+    expect(PlayerListSchema.safeParse({ ...legacyList, name: '' }).success).toBe(false);
+  });
+
+  test('storage load and save paths clamp over-long names while keeping legacy records', () => {
+    const globals = globalThis as unknown as Record<string, unknown>;
+    const savedWindow = Object.getOwnPropertyDescriptor(globals, 'window');
+    const savedLocalStorage = Object.getOwnPropertyDescriptor(globals, 'localStorage');
+    const map = new Map<string, string>();
+    const storage: Storage = {
+      getItem: (key) => map.get(key) ?? null,
+      setItem: (key, value) => {
+        map.set(key, String(value));
+      },
+      removeItem: (key) => {
+        map.delete(key);
+      },
+      clear: () => {
+        map.clear();
+      },
+      get length() {
+        return map.size;
+      },
+      key: (index) => [...map.keys()][index] ?? null,
+    };
+    const winTarget = new EventTarget();
+    globals.localStorage = storage;
+    globals.window = {
+      localStorage: storage,
+      addEventListener: winTarget.addEventListener.bind(winTarget),
+      removeEventListener: winTarget.removeEventListener.bind(winTarget),
+      dispatchEvent: winTarget.dispatchEvent.bind(winTarget),
+    };
+
+    try {
+      const legacyTournament = {
+        ...validTournament,
+        id: 't-storage',
+        name: 'S'.repeat(MAX_NAME_LENGTH + 50),
+        players: [
+          { id: 'p1', name: `${'A'.repeat(MAX_NAME_LENGTH - 1)}😀more`, seed: 1 },
+          { id: 'p2', name: 'Bob', seed: 2 },
+        ],
+      };
+      const legacyList = {
+        id: 'l-storage',
+        name: 'R'.repeat(MAX_NAME_LENGTH + 60),
+        players: [{ name: 'P'.repeat(MAX_NAME_LENGTH + 10) }],
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      };
+      storage.setItem(STORAGE_KEY, JSON.stringify([legacyTournament]));
+      storage.setItem(PLAYER_LISTS_STORAGE_KEY, JSON.stringify([legacyList]));
+
+      const loadedTournaments = loadTournaments(null);
+      expect(loadedTournaments).toHaveLength(1);
+      expect(loadedTournaments[0].id).toBe('t-storage');
+      expect(loadedTournaments[0].name).toBe('S'.repeat(MAX_NAME_LENGTH));
+      expect(loadedTournaments[0].players[0].name).toBe('A'.repeat(MAX_NAME_LENGTH - 1));
+      expect(loadedTournaments[0].players[1].name).toBe('Bob');
+
+      const loadedLists = loadPlayerLists(null);
+      expect(loadedLists).toHaveLength(1);
+      expect(loadedLists[0].id).toBe('l-storage');
+      expect(loadedLists[0].name).toBe('R'.repeat(MAX_NAME_LENGTH));
+      expect(loadedLists[0].players[0].name).toBe('P'.repeat(MAX_NAME_LENGTH));
+
+      // Saving clamps names before persisting
+      saveTournaments(
+        [
+          {
+            ...loadedTournaments[0],
+            name: 'Z'.repeat(MAX_NAME_LENGTH + 25),
+            players: [
+              { id: 'p1', name: 'Y'.repeat(MAX_NAME_LENGTH + 25), seed: 1 },
+              { id: 'p2', name: 'Bob', seed: 2 },
+            ],
+          },
+        ],
+        null
+      );
+      const persistedTournaments = JSON.parse(storage.getItem(STORAGE_KEY) ?? '[]') as Array<{
+        name: string;
+        players: Array<{ name: string }>;
+      }>;
+      expect(persistedTournaments[0].name).toBe('Z'.repeat(MAX_NAME_LENGTH));
+      expect(persistedTournaments[0].players[0].name).toBe('Y'.repeat(MAX_NAME_LENGTH));
+
+      savePlayerLists(
+        [
+          {
+            ...loadedLists[0],
+            name: 'K'.repeat(MAX_NAME_LENGTH + 25),
+            players: [{ name: 'M'.repeat(MAX_NAME_LENGTH + 25) }],
+          },
+        ],
+        null
+      );
+      const persistedLists = JSON.parse(storage.getItem(PLAYER_LISTS_STORAGE_KEY) ?? '[]') as Array<{
+        name: string;
+        players: Array<{ name: string }>;
+      }>;
+      expect(persistedLists[0].name).toBe('K'.repeat(MAX_NAME_LENGTH));
+      expect(persistedLists[0].players[0].name).toBe('M'.repeat(MAX_NAME_LENGTH));
+
+      expect(
+        savePlayerList(
+          {
+            id: 'l-saved',
+            name: 'N'.repeat(MAX_NAME_LENGTH + 35),
+            players: [{ name: 'W'.repeat(MAX_NAME_LENGTH + 35) }],
+            createdAt: new Date('2026-01-01T00:00:00.000Z'),
+            updatedAt: new Date('2026-01-01T00:00:00.000Z'),
+          },
+          null
+        )
+      ).toBe(true);
+      const afterSingleSave = JSON.parse(storage.getItem(PLAYER_LISTS_STORAGE_KEY) ?? '[]') as Array<{
+        id: string;
+        name: string;
+        players: Array<{ name: string }>;
+      }>;
+      const savedOne = afterSingleSave.find((entry) => entry.id === 'l-saved');
+      expect(savedOne?.name).toBe('N'.repeat(MAX_NAME_LENGTH));
+      expect(savedOne?.players[0].name).toBe('W'.repeat(MAX_NAME_LENGTH));
+    } finally {
+      if (savedWindow) Object.defineProperty(globals, 'window', savedWindow);
+      else delete globals.window;
+      if (savedLocalStorage) Object.defineProperty(globals, 'localStorage', savedLocalStorage);
+      else delete globals.localStorage;
+    }
   });
 });

@@ -1,4 +1,5 @@
 /** Shared shapes for the sync API (app/api/sync) and the client sync engine (BM-8). */
+import { MAX_NAME_LENGTH } from '@/lib/validators';
 
 export const SYNC_COLLECTIONS = ['tournaments', 'player-lists'] as const;
 export type SyncCollection = (typeof SYNC_COLLECTIONS)[number];
@@ -40,5 +41,5 @@ export const SYNC_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
  */
 export const MAX_SYNC_BODY_BYTES = 3_500_000;
 
-/** Longest name kept in the `name` column; the full name stays in `data`. */
-export const MAX_SYNC_NAME_LENGTH = 200;
+/** Maximum length (UTF-16 code units) for synced names in both the `name` column and stored `data`. */
+export const MAX_SYNC_NAME_LENGTH = MAX_NAME_LENGTH;

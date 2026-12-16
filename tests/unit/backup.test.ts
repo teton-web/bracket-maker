@@ -33,6 +33,7 @@ import {
   storageKeyFor,
 } from '@/lib/storage';
 import type { LocalCollection } from '@/lib/sync/runner';
+import { MAX_NAME_LENGTH } from '@/lib/validators';
 import { inProcessApi, playerListData, tournamentData } from './helpers/sync';
 
 const T0 = Date.parse('2026-11-29T10:00:00.000Z');
@@ -468,5 +469,83 @@ describe('backup schema validation before storage writes', () => {
         expect(env.storage.getItem(PLAYER_LISTS_STORAGE_KEY)).toBe(existingListsRaw);
       }
     }
+  });
+
+  test('clamps over-long tournament, player, and player-list names during backup parse and restore', async () => {
+    const env = installStorageEnv();
+    activeCleanup = env.cleanup;
+
+    const clock = { now: T0 };
+    const store = createMemorySyncStore(() => new Date(clock.now));
+
+    const overTournament = tournamentData('t-long', `${'T'.repeat(MAX_NAME_LENGTH - 1)}🏆extra`, {
+      players: [
+        { id: 'p1', name: 'P'.repeat(MAX_NAME_LENGTH + 40), seed: 1 },
+        { id: 'p2', name: 'Bob', seed: 2 },
+      ],
+    });
+    const overList = {
+      ...playerListData('l-long', 'L'.repeat(MAX_NAME_LENGTH + 35)),
+      players: [{ name: `${'Q'.repeat(MAX_NAME_LENGTH - 1)}😀end` }, { name: 'Ann' }],
+    };
+
+    const rawBackup = {
+      version: 1,
+      exportedAt: new Date(T0).toISOString(),
+      appName: 'bracket-maker',
+      data: {
+        tournaments: [overTournament],
+        playerLists: [overList],
+      },
+    };
+
+    const parsed = parseBackupFile(JSON.stringify(rawBackup));
+    expect(parsed.data.tournaments[0].name).toBe('T'.repeat(MAX_NAME_LENGTH - 1));
+    expect(parsed.data.tournaments[0].players[0].name).toBe('P'.repeat(MAX_NAME_LENGTH));
+    expect(parsed.data.playerLists[0].name).toBe('L'.repeat(MAX_NAME_LENGTH));
+    expect(parsed.data.playerLists[0].players[0].name).toBe('Q'.repeat(MAX_NAME_LENGTH - 1));
+
+    // Also test restoreBackup directly with unclamped BackupData in both replace and merge modes
+    restoreBackup(rawBackup as unknown as BackupData, 'replace', 'alice', () => clock.now);
+    const storedTournaments = JSON.parse(
+      env.storage.getItem(storageKeyFor('tournaments', 'alice')) ?? '[]'
+    ) as Array<{ id: string; name: string; players: Array<{ name: string }> }>;
+    const storedLists = JSON.parse(
+      env.storage.getItem(storageKeyFor('player-lists', 'alice')) ?? '[]'
+    ) as Array<{ id: string; name: string; players: Array<{ name: string }> }>;
+    expect(storedTournaments[0].name).toBe('T'.repeat(MAX_NAME_LENGTH - 1));
+    expect(storedTournaments[0].players[0].name).toBe('P'.repeat(MAX_NAME_LENGTH));
+    expect(storedLists[0].name).toBe('L'.repeat(MAX_NAME_LENGTH));
+    expect(storedLists[0].players[0].name).toBe('Q'.repeat(MAX_NAME_LENGTH - 1));
+
+    // Restored clamped records sync to cloud cleanly
+    clock.now += 1000;
+    expect(await runSyncPass(accountSyncDeps(env.storage, store, 'alice', clock))).toBe('synced');
+    const serverT = await store.get('tournaments', 'alice', 't-long');
+    const serverL = await store.get('player-lists', 'alice', 'l-long');
+    expect(serverT?.name).toBe('T'.repeat(MAX_NAME_LENGTH - 1));
+    expect((serverT?.data as { players: Array<{ name: string }> }).players[0].name).toBe('P'.repeat(MAX_NAME_LENGTH));
+    expect(serverL?.name).toBe('L'.repeat(MAX_NAME_LENGTH));
+    expect((serverL?.data as { players: Array<{ name: string }> }).players[0].name).toBe('Q'.repeat(MAX_NAME_LENGTH - 1));
+
+    // Merge mode clamps newly merged entries as well
+    const mergedBackup = {
+      version: 1,
+      exportedAt: new Date(clock.now).toISOString(),
+      appName: 'bracket-maker',
+      data: {
+        tournaments: [tournamentData('t-merge-long', 'M'.repeat(MAX_NAME_LENGTH + 25))],
+        playerLists: [playerListData('l-merge-long', 'N'.repeat(MAX_NAME_LENGTH + 25))],
+      },
+    };
+    restoreBackup(mergedBackup as unknown as BackupData, 'merge', 'alice', () => clock.now + 1000);
+    const mergedTournaments = JSON.parse(
+      env.storage.getItem(storageKeyFor('tournaments', 'alice')) ?? '[]'
+    ) as Array<{ id: string; name: string }>;
+    const mergedLists = JSON.parse(
+      env.storage.getItem(storageKeyFor('player-lists', 'alice')) ?? '[]'
+    ) as Array<{ id: string; name: string }>;
+    expect(mergedTournaments.find((t) => t.id === 't-merge-long')?.name).toBe('M'.repeat(MAX_NAME_LENGTH));
+    expect(mergedLists.find((l) => l.id === 'l-merge-long')?.name).toBe('N'.repeat(MAX_NAME_LENGTH));
   });
 });

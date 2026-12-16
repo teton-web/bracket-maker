@@ -189,6 +189,14 @@ export async function syncCollection(input: SyncCollectionInput): Promise<{ stat
     const item = findLocal(id);
     return item ? hashRecord(item.data) : null;
   };
+  const matchesTrackedHash = (id: string, trackedHash: string) => {
+    const item = findLocal(id);
+    if (!item) return false;
+    return (
+      hashRecord(item.data) === trackedHash ||
+      (item.legacyHash !== undefined && item.legacyHash === trackedHash)
+    );
+  };
 
   const clearRejected = (id: string) => {
     rejectedMap.delete(id);
@@ -310,7 +318,7 @@ export async function syncCollection(input: SyncCollectionInput): Promise<{ stat
           // Deleted since the list: drop an unchanged local copy, keep anything else for the next pass
           clearRejected(action.id);
           const tracked = state.tracked[action.id];
-          if (tracked && localHash(action.id) === tracked.hash) return dropLocal(action.id);
+          if (tracked && matchesTrackedHash(action.id, tracked.hash)) return dropLocal(action.id);
           return 'synced';
         }
         return outcomeForStatus(result.status);
@@ -320,7 +328,7 @@ export async function syncCollection(input: SyncCollectionInput): Promise<{ stat
       case 'delete-local': {
         // Only an unchanged copy; an edit made since planning is uploaded by the next pass
         const tracked = state.tracked[action.id];
-        if (tracked && localHash(action.id) === tracked.hash) return dropLocal(action.id);
+        if (tracked && matchesTrackedHash(action.id, tracked.hash)) return dropLocal(action.id);
         return 'synced';
       }
       case 'forget':

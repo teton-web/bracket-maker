@@ -1,7 +1,8 @@
 import { describe, expect, test } from 'bun:test';
 import { parseCsvRows, serializeCsv, serializeCsvCell } from '@/lib/csv';
 import { exportToCSV as exportTournamentToCSV } from '@/lib/exportTournament';
-import { exportToCSV as exportPlayerListToCSV, parseCSV } from '@/lib/playerListIO';
+import { exportToCSV as exportPlayerListToCSV, parseCSV, parseJSON } from '@/lib/playerListIO';
+import { MAX_NAME_LENGTH } from '@/lib/validators';
 import type { PlayerList, Tournament } from '@/types/tournament';
 
 describe('shared CSV serializer', () => {
@@ -110,6 +111,36 @@ describe('player-list CSV export and import', () => {
       'Bob "Ace" Jones',
       'Alice',
     ]);
+  });
+
+  test('parseCSV and parseJSON clamp over-long player and list names to MAX_NAME_LENGTH', () => {
+    const longAscii = 'A'.repeat(MAX_NAME_LENGTH + 45);
+    const splitEmoji = `${'B'.repeat(MAX_NAME_LENGTH - 1)}😀extra`;
+    const padded = `   ${'C'.repeat(MAX_NAME_LENGTH + 15)}   `;
+    const spaceAtBoundary = `${'D'.repeat(MAX_NAME_LENGTH - 1)} tail`;
+
+    expect(parseCSV(`name\n${longAscii}\n${splitEmoji}\n${padded}\n${spaceAtBoundary}\nAlice\n`)).toEqual([
+      'A'.repeat(MAX_NAME_LENGTH),
+      'B'.repeat(MAX_NAME_LENGTH - 1),
+      'C'.repeat(MAX_NAME_LENGTH),
+      'D'.repeat(MAX_NAME_LENGTH - 1),
+      'Alice',
+    ]);
+
+    const parsedJson = parseJSON(
+      JSON.stringify({
+        name: `  ${'L'.repeat(MAX_NAME_LENGTH - 1)}🏆suffix  `,
+        players: [longAscii, splitEmoji, '   ', 'Alice'],
+      })
+    );
+    expect(parsedJson).toEqual({
+      name: 'L'.repeat(MAX_NAME_LENGTH - 1),
+      players: ['A'.repeat(MAX_NAME_LENGTH), 'B'.repeat(MAX_NAME_LENGTH - 1), 'Alice'],
+    });
+
+    expect(() => parseJSON(JSON.stringify({ name: '   ', players: ['Alice'] }))).toThrow(
+      /missing or invalid "name" field/
+    );
   });
 });
 
