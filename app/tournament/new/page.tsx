@@ -15,6 +15,7 @@ import { useSync } from '@/components/sync/SyncProvider';
 import {
   MAX_ADVANCE_PER_GROUP,
   MAX_GROUP_COUNT,
+  MAX_NAME_LENGTH,
   MAX_PLAYER_LIST_PLAYERS,
   MAX_ROUND_ROBIN_PLAYERS,
   MAX_SWISS_CONFIGURED_ROUNDS,
@@ -24,9 +25,11 @@ import {
   MIN_SWISS_CONFIGURED_ROUNDS,
   MIN_SWISS_WINS_TO_QUALIFY,
   checkProjectedScheduleSize,
+  clampName,
   formatProjectedScheduleError,
   getMaxPlayersForFormat,
   isValidSwissConfiguredRounds,
+  normalizeNameInput,
   sanitizeTournamentFormatConfig,
 } from '@/lib/validators';
 import type { PlayerList as SavedPlayerList } from '@/types/tournament';
@@ -116,7 +119,10 @@ export default function NewTournamentPage() {
 
   const handleAddPlayer = (player: Player) => {
     if (hasDraftAccountMismatch()) return false;
-    const updatedPlayers = [...players, { ...player, seed: players.length + 1 }];
+    const updatedPlayers = [
+      ...players,
+      { ...player, name: clampName(player.name), seed: players.length + 1 },
+    ];
     setPlayers(updatedPlayers);
   };
 
@@ -184,7 +190,7 @@ export default function NewTournamentPage() {
       : null;
 
   const validateBeforeCreate = (): boolean => {
-    if (!name.trim()) {
+    if (!normalizeNameInput(name)) {
       toast.error('Please enter a tournament name');
       return false;
     }
@@ -267,7 +273,8 @@ export default function NewTournamentPage() {
     if (!validateBeforeCreate()) return;
 
     const config = buildFormatConfig();
-    const tournament = createTournament(name.trim(), players, format, config);
+    const clampedPlayers = players.map((p) => ({ ...p, name: clampName(p.name) }));
+    const tournament = createTournament(normalizeNameInput(name), clampedPlayers, format, config);
     router.push(`/tournament/${tournament.id}`);
   };
 
@@ -276,7 +283,8 @@ export default function NewTournamentPage() {
     if (!validateBeforeCreate()) return;
 
     const config = buildFormatConfig();
-    const tournament = createTournament(name.trim(), players, format, config);
+    const clampedPlayers = players.map((p) => ({ ...p, name: clampName(p.name) }));
+    const tournament = createTournament(normalizeNameInput(name), clampedPlayers, format, config);
     startTournament(tournament.id);
     router.push(`/tournament/${tournament.id}`);
   };
@@ -315,7 +323,7 @@ export default function NewTournamentPage() {
     if (list) {
       const loadedPlayers: Player[] = list.players.map((p, idx) => ({
         id: uuidv4(),
-        name: p.name,
+        name: clampName(p?.name),
         seed: idx + 1,
       }));
       setPlayers(loadedPlayers);
@@ -348,7 +356,8 @@ export default function NewTournamentPage() {
       setListNameToSave('');
       return;
     }
-    if (!listNameToSave.trim()) {
+    const trimmedListName = normalizeNameInput(listNameToSave);
+    if (!trimmedListName) {
       toast.error('Please enter a list name');
       return;
     }
@@ -360,8 +369,8 @@ export default function NewTournamentPage() {
     const now = new Date();
     const playerList: SavedPlayerList = {
       id: uuidv4(),
-      name: listNameToSave.trim(),
-      players: players.map((p) => ({ name: p.name })),
+      name: trimmedListName,
+      players: players.map((p) => ({ name: clampName(p.name) })),
       createdAt: now,
       updatedAt: now,
     };
@@ -390,7 +399,8 @@ export default function NewTournamentPage() {
             id="tournament-name"
             type="text"
             value={name}
-            onChange={(e) => setName(e.target.value)}
+            onChange={(e) => setName(clampName(e.target.value))}
+            maxLength={MAX_NAME_LENGTH}
             placeholder="Enter tournament name"
             className={cn(
               'w-full rounded border border-gray-300 px-4 py-2',
@@ -758,7 +768,8 @@ export default function NewTournamentPage() {
                 id="list-name"
                 type="text"
                 value={listNameToSave}
-                onChange={(e) => setListNameToSave(e.target.value)}
+                onChange={(e) => setListNameToSave(clampName(e.target.value))}
+                maxLength={MAX_NAME_LENGTH}
                 placeholder="Enter list name"
                 className={cn(
                   'mb-4 w-full rounded border border-gray-300 px-4 py-2',

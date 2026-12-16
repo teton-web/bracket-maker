@@ -13,7 +13,7 @@ import {
   type ImportedPlayerList,
 } from '@/lib/playerListIO';
 import { cn } from '@/lib/utils';
-import { MAX_PLAYER_LIST_PLAYERS } from '@/lib/validators';
+import { MAX_PLAYER_LIST_PLAYERS, clampName } from '@/lib/validators';
 
 interface ImportExportButtonsProps {
   playerList: PlayerList;
@@ -51,7 +51,7 @@ export function ImportExportButtons({
       if (filename.endsWith('.csv')) {
         const playerNames = parseCSV(content);
         imported = {
-          name: playerList.name,
+          name: clampName(playerList.name),
           players: playerNames,
         };
       } else if (filename.endsWith('.json')) {

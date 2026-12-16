@@ -35,6 +35,12 @@ import type { SyncSummary } from '@/lib/sync/types';
 export interface LocalItem {
   id: string;
   data: unknown;
+  /**
+   * Hash of the pre-clamp serialized record when reading legacy local storage
+   * shortened an over-long name. Lets sync recognize unchanged tracked copies
+   * and queued offline edits without marking records dirty on load.
+   */
+  legacyHash?: string;
 }
 
 /** Identifies one server row: its version, and createdAt to tell a re-created row apart. */
@@ -156,17 +162,24 @@ export function noteLocalChanges(
       continue;
     }
     const hash = hashRecord(item.data);
-    if (hash === tracked.hash) {
+    const legacyHash = item.legacyHash;
+    const storedHash = legacyHash ?? hash;
+    if (hash === tracked.hash || (legacyHash !== undefined && legacyHash === tracked.hash)) {
       if (options?.preserveReverts && previous) {
-        changes[id] = previous.hash === hash ? previous : { at: now, hash };
+        changes[id] =
+          previous.hash === hash || (legacyHash !== undefined && previous.hash === legacyHash)
+            ? previous
+            : { at: now, hash: tracked.hash };
       }
       continue;
     }
     if (previous && previous.hash === hash) changes[id] = previous;
-    else if (foreign?.(id, hash)) continue;
+    else if (previous && legacyHash !== undefined && previous.hash === legacyHash) {
+      changes[id] = previous;
+    } else if (foreign?.(id, hash) || (legacyHash !== undefined && foreign?.(id, legacyHash))) continue;
     // hash '' is an edit noted by older bookkeeping without its content: keep its time
-    else if (previous && previous.hash === '') changes[id] = { at: previous.at, hash };
-    else if (!options?.preserveExistingOnly) changes[id] = { at: now, hash };
+    else if (previous && previous.hash === '') changes[id] = { at: previous.at, hash: storedHash };
+    else if (!options?.preserveExistingOnly) changes[id] = { at: now, hash: storedHash };
   }
   for (const [id, change] of Object.entries(state.changes)) {
     if (!state.tracked[id] && change.hash === null && !items.has(id)) changes[id] = change;
@@ -182,10 +195,14 @@ export function noteLocalChanges(
       continue;
     }
     const hash = hashRecord(item.data);
+    const legacyHash = item.legacyHash;
+    const storedHash = legacyHash ?? hash;
     if (previous && previous.hash === hash) changes[id] = previous;
-    else if (foreign?.(id, hash)) continue;
-    else if (previous && previous.hash === '') changes[id] = { at: previous.at, hash };
-    else if (!options?.preserveExistingOnly) changes[id] = { at: now, hash };
+    else if (previous && legacyHash !== undefined && previous.hash === legacyHash) {
+      changes[id] = previous;
+    } else if (foreign?.(id, hash) || (legacyHash !== undefined && foreign?.(id, legacyHash))) continue;
+    else if (previous && previous.hash === '') changes[id] = { at: previous.at, hash: storedHash };
+    else if (!options?.preserveExistingOnly) changes[id] = { at: now, hash: storedHash };
   }
   return { ...state, changes, pending };
 }
@@ -315,10 +332,18 @@ export function planSync({
     if (tracked) {
       const change = state.changes[id];
       const hash = item ? hashRecord(item.data) : null;
+      const legacyHash = item?.legacyHash;
       const deletedHere = !item && change?.hash === null;
-      const differs = hash !== null && hash !== tracked.hash;
-      const notedEdit = change !== undefined && (change.hash === hash || change.hash === '');
-      const held = differs && !notedEdit ? foreign?.(id, hash) : null;
+      const matchesTracked =
+        hash !== null && (hash === tracked.hash || (legacyHash !== undefined && legacyHash === tracked.hash));
+      const differs = hash !== null && !matchesTracked;
+      const notedEdit =
+        change !== undefined &&
+        (change.hash === hash || (legacyHash !== undefined && change.hash === legacyHash) || change.hash === '');
+      const held =
+        differs && !notedEdit
+          ? (foreign?.(id, hash) ?? (legacyHash !== undefined ? foreign?.(id, legacyHash) : null))
+          : null;
       if (held) {
         // Another account's copy (an account switch downloaded it here), not an edit: never
         // send it. Take this account's copy once that account has its own on its server.
@@ -358,7 +383,10 @@ export function planSync({
     } else if (server) {
       // New on the server. Skip revisions already rejected by this reader version,
       // a local-only record with the same id, and another account's unsynced edit.
-      const held = item ? foreign?.(id, hashRecord(item.data)) : null;
+      const held = item
+        ? (foreign?.(id, hashRecord(item.data)) ??
+            (item.legacyHash !== undefined ? foreign?.(id, item.legacyHash) : null))
+        : null;
       if (
         !isRejectedRevision(state.rejected?.[id], server, readerVersion) &&
         !(item && localOnly.has(id)) &&

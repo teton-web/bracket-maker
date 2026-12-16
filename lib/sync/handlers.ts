@@ -1,6 +1,12 @@
 import { storeErrorResponse } from '@/lib/db/errors';
 import { readTextWithLimit } from '@/lib/http/body-limit';
-import { PlayerListSchema, TournamentSchema, checkSyncCollectionCounts } from '@/lib/validators';
+import {
+  PlayerListSchema,
+  TournamentSchema,
+  checkSyncCollectionCounts,
+  clampName,
+  clampRecordNames,
+} from '@/lib/validators';
 import type { Revision } from '@/lib/sync/engine';
 import type { SyncStore } from '@/lib/sync/store';
 import {
@@ -63,12 +69,28 @@ async function open(deps: SyncDeps, collection: string, request: Request): Promi
   return { ...auth, store };
 }
 
-/** The record's display name, or null when `data` isn't a valid record with this id. */
-export function validateSyncData(collection: SyncCollection, id: string, data: unknown): string | null {
+/**
+ * Validate `data` for `collection` and `id`, clamping tournament, player, and
+ * player-list names to `MAX_SYNC_NAME_LENGTH` in both the display column and
+ * stored `data`. Returns null when `data` isn't a valid record with this id.
+ */
+export function normalizeSyncData(
+  collection: SyncCollection,
+  id: string,
+  data: unknown
+): { name: string; data: unknown } | null {
   if (checkSyncCollectionCounts(collection, data)) return null;
   const result = collection === 'tournaments' ? TournamentSchema.safeParse(data) : PlayerListSchema.safeParse(data);
   if (!result.success || result.data.id !== id) return null;
-  return result.data.name.slice(0, MAX_SYNC_NAME_LENGTH);
+  return {
+    name: clampName(result.data.name, MAX_SYNC_NAME_LENGTH),
+    data: clampRecordNames(data),
+  };
+}
+
+/** The record's display name, or null when `data` isn't a valid record with this id. */
+export function validateSyncData(collection: SyncCollection, id: string, data: unknown): string | null {
+  return normalizeSyncData(collection, id, data)?.name ?? null;
 }
 
 /** A revision from the client: a positive integer version and an ISO createdAt. */
@@ -143,13 +165,13 @@ export async function putRecord(deps: SyncDeps, collection: string, id: string, 
   const body = parsePutBody(read.text);
   if (body instanceof Response) return body;
   if (checkSyncCollectionCounts(auth.collection, body.data)) return error('too-large', 413);
-  const name = validateSyncData(auth.collection, id, body.data);
-  if (name === null) return error('invalid-data', 400);
+  const normalized = normalizeSyncData(auth.collection, id, body.data);
+  if (normalized === null) return error('invalid-data', 400);
 
   const store = deps.getStore();
   if (!store) return error('sync-unavailable', 503);
 
-  const write = { id, name, data: body.data, editedAt: body.editedAt };
+  const write = { id, name: normalized.name, data: normalized.data, editedAt: body.editedAt };
   const { collection: c, ownerId } = auth;
 
   try {

@@ -18,7 +18,12 @@ import {
   parseJSON,
   readFileAsText,
 } from '@/lib/playerListIO';
-import { MAX_PLAYER_LIST_PLAYERS } from '@/lib/validators';
+import {
+  MAX_NAME_LENGTH,
+  MAX_PLAYER_LIST_PLAYERS,
+  clampName,
+  normalizeNameInput,
+} from '@/lib/validators';
 
 export function PlayerListManager() {
   const { userId } = useSync();
@@ -70,11 +75,11 @@ function PlayerListManagerScope({ userId }: { userId: string | null }) {
   };
 
   const loadEditor = (list: PlayerList) => {
-    setListName(list.name);
+    setListName(clampName(list.name));
     setPlayers(
       list.players.map((p, idx) => ({
         id: uuidv4(),
-        name: p.name,
+        name: clampName(p?.name),
         seed: idx + 1,
       }))
     );
@@ -91,7 +96,8 @@ function PlayerListManagerScope({ userId }: { userId: string | null }) {
   };
 
   const handleSave = () => {
-    if (!listName.trim()) {
+    const trimmedName = normalizeNameInput(listName);
+    if (!trimmedName) {
       toast.error('Please enter a list name');
       return;
     }
@@ -109,8 +115,8 @@ function PlayerListManagerScope({ userId }: { userId: string | null }) {
     const now = new Date();
     const playerList: PlayerList = {
       id: selectedListId || uuidv4(),
-      name: listName.trim(),
-      players: players.map((p) => ({ name: p.name })),
+      name: trimmedName,
+      players: players.map((p) => ({ name: clampName(p.name) })),
       createdAt: selectedList?.createdAt || now,
       updatedAt: now,
     };
@@ -156,7 +162,10 @@ function PlayerListManagerScope({ userId }: { userId: string | null }) {
       toast.error(message);
       return false;
     }
-    const updatedPlayers = [...players, { ...player, seed: players.length + 1 }];
+    const updatedPlayers = [
+      ...players,
+      { ...player, name: clampName(player.name), seed: players.length + 1 },
+    ];
     setPlayers(updatedPlayers);
     setErrorMessage(null);
     return true;
@@ -183,13 +192,16 @@ function PlayerListManagerScope({ userId }: { userId: string | null }) {
       toast.error(message);
       return;
     }
-    setListName(imported.name);
+    setListName(clampName(imported.name));
     setPlayers(
-      imported.players.map((name, idx) => ({
-        id: uuidv4(),
-        name: name.trim(),
-        seed: idx + 1,
-      }))
+      imported.players
+        .map((name) => normalizeNameInput(name))
+        .filter((name) => name.length > 0)
+        .map((name, idx) => ({
+          id: uuidv4(),
+          name,
+          seed: idx + 1,
+        }))
     );
     setErrorMessage(null);
     setIsEditing(true);
@@ -208,7 +220,7 @@ function PlayerListManagerScope({ userId }: { userId: string | null }) {
       if (filename.endsWith('.csv')) {
         const playerNames = parseCSV(content);
         imported = {
-          name: file.name.replace(/\.(csv|json)$/i, ''),
+          name: clampName(file.name.replace(/\.(csv|json)$/i, '')),
           players: playerNames,
         };
       } else if (filename.endsWith('.json')) {
@@ -351,7 +363,8 @@ function PlayerListManagerScope({ userId }: { userId: string | null }) {
                 id="player-list-name"
                 type="text"
                 value={listName}
-                onChange={(e) => setListName(e.target.value)}
+                onChange={(e) => setListName(clampName(e.target.value))}
+                maxLength={MAX_NAME_LENGTH}
                 placeholder="Enter list name"
                 className={cn(
                   'w-full rounded border border-gray-300 px-4 py-2',
@@ -423,7 +436,7 @@ function PlayerListManagerScope({ userId }: { userId: string | null }) {
                   >
                     {idx + 1}
                   </div>
-                  <span className="font-medium">{p.name}</span>
+                  <span className="font-medium">{p?.name ?? ''}</span>
                 </div>
               ))}
             </div>

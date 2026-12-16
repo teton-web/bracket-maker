@@ -12,32 +12,34 @@ import {
 } from '@/lib/storage';
 import type { CollectionSyncState, LocalItem } from '@/lib/sync/engine';
 import { hashRecord } from '@/lib/sync/hash';
+import {
+  parseLocalPlayerListItem,
+  parseLocalTournamentItem,
+  preserveAccountLegacyEntries,
+  preserveUnmigratedGuestEntries,
+  restoreLegacyRecordNames,
+  serializePlayerList,
+  serializeTournament,
+} from '@/lib/sync/legacy-hashes';
 import { contentHeldByOtherUsers, idsOwnedByOtherUsers, loadSyncMeta, saveSyncMeta, type MetaStorage } from '@/lib/sync/meta';
 import type { LocalCollection } from '@/lib/sync/runner';
 import type { SyncCollection, SyncRecord } from '@/lib/sync/types';
 
-/** The JSON form stored in localStorage and sent to the sync API. */
-export function serializeTournament(tournament: Tournament): Record<string, unknown> {
-  return {
-    ...tournament,
-    createdAt: tournament.createdAt.toISOString(),
-    completedAt: tournament.completedAt?.toISOString() || null,
-  };
-}
+export { serializePlayerList, serializeTournament };
 
-export function serializePlayerList(list: PlayerList): Record<string, unknown> {
-  return {
-    id: list.id,
-    name: list.name,
-    players: list.players.map((player) => ({ name: player.name })),
-    createdAt: list.createdAt.toISOString(),
-    updatedAt: list.updatedAt.toISOString(),
-  };
+function getLocalStorage(): Storage | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    return window.localStorage;
+  } catch {
+    return null;
+  }
 }
 
 function readJson(key: string): unknown {
   try {
-    const raw = window.localStorage.getItem(key);
+    const storage = getLocalStorage();
+    const raw = storage?.getItem(key) ?? null;
     return raw ? JSON.parse(raw) : null;
   } catch {
     return null;
@@ -71,10 +73,14 @@ function extractRawIds(entries: readonly unknown[]): Set<string> {
 
 /** Valid saved tournaments, serialized. Entries that fail validation are never synced. */
 export function readLocalTournaments(userId?: string | null): LocalItem[] {
-  return partitionTournaments(readJson(storageKeyFor('tournaments', userId))).valid.map((t) => ({
-    id: t.id,
-    data: serializeTournament(t),
-  }));
+  const raw = readJson(storageKeyFor('tournaments', userId));
+  if (!Array.isArray(raw)) return [];
+  const items: LocalItem[] = [];
+  for (const entry of raw) {
+    const item = parseLocalTournamentItem(entry);
+    if (item) items.push(item);
+  }
+  return items;
 }
 
 /** Ids of saved tournaments that failed validation and must be left untouched by sync. */
@@ -111,10 +117,14 @@ function saveRawPlayerLists(entries: unknown[], userId?: string | null): boolean
 }
 
 export function readLocalPlayerLists(userId?: string | null): LocalItem[] {
-  return partitionPlayerLists(readJson(storageKeyFor('player-lists', userId))).valid.map((list) => ({
-    id: list.id,
-    data: serializePlayerList(list),
-  }));
+  const raw = readJson(storageKeyFor('player-lists', userId));
+  if (!Array.isArray(raw)) return [];
+  const items: LocalItem[] = [];
+  for (const entry of raw) {
+    const item = parseLocalPlayerListItem(entry);
+    if (item) items.push(item);
+  }
+  return items;
 }
 
 /** Ids of saved player lists that failed validation and must be left untouched by sync. */
@@ -142,7 +152,33 @@ export function localPlayerListsFor(userId?: string | null): LocalCollection {
         if (invalidIds.has(id)) continue;
         byId.delete(id);
       }
-      const nextEntries = [...[...byId.values()].map(serializePlayerList), ...invalid];
+      const serializedValid = [...byId.values()].map(serializePlayerList);
+      let entriesToStore: unknown[] = serializedValid;
+      const storage = getLocalStorage();
+      if (storage) {
+        const upsertedIds = new Set(upsert.map((record) => record.id));
+        if (userId) {
+          const accountKey = storageKeyFor('player-lists', userId);
+          entriesToStore = preserveAccountLegacyEntries(
+            storage,
+            userId,
+            'player-lists',
+            accountKey,
+            serializedValid,
+            upsertedIds
+          );
+        } else {
+          entriesToStore = preserveUnmigratedGuestEntries(
+            storage,
+            'player-lists',
+            storageKeyFor('player-lists', null),
+            (uid) => storageKeyFor('player-lists', uid),
+            serializedValid,
+            upsertedIds
+          );
+        }
+      }
+      const nextEntries = [...entriesToStore, ...invalid];
       if (!saveRawPlayerLists(nextEntries, userId)) return { rejected, saved: false };
       announceDataChange(SYNCED_DATA_APPLIED_EVENT, 'player-lists', undefined, userId);
       return { rejected, saved: true };
@@ -191,7 +227,7 @@ function migrateCollection(
   userId: string,
   collection: SyncCollection,
   state: CollectionSyncState,
-  parseValidItem: (entry: unknown) => { id: string; data: Record<string, unknown> } | null
+  parseValidItem: (entry: unknown) => { id: string; data: Record<string, unknown>; legacyHash?: string } | null
 ): { migrated: boolean; nextState: CollectionSyncState; stateChanged: boolean } {
   const accountKey = storageKeyFor(collection, userId);
   const accountExists = storage.getItem(accountKey) !== null;
@@ -228,19 +264,31 @@ function migrateCollection(
 
   const toAdd: Record<string, unknown>[] = [];
   const deferredLegacyPending: string[] = [];
-  const migratedEntries: { index: number; id: string; hash: string }[] = [];
+  const migratedEntries: {
+    index: number;
+    id: string;
+    data: Record<string, unknown>;
+    hash: string;
+    legacyHash?: string;
+  }[] = [];
   const seenIds = new Set<string>(existingIds);
 
   for (let i = 0; i < rawGuest.length; i++) {
     const parsed = parseValidItem(rawGuest[i]);
     if (!parsed) continue;
-    const { id, data } = parsed;
+    const { id, data, legacyHash } = parsed;
     if (seenIds.has(id)) continue;
     const hash = hashRecord(data);
-    if (!accountExists && matchesSignedInHash(state, id, hash)) {
+    const matchedClamped = matchesSignedInHash(state, id, hash);
+    const matchedLegacy = legacyHash !== undefined && matchesSignedInHash(state, id, legacyHash);
+    if (!accountExists && (matchedClamped || matchedLegacy)) {
       seenIds.add(id);
-      toAdd.push(data);
-      migratedEntries.push({ index: i, id, hash });
+      const entryToStore =
+        matchedLegacy && !matchedClamped
+          ? (restoreLegacyRecordNames(rawGuest[i], data) ?? data)
+          : data;
+      toAdd.push(entryToStore);
+      migratedEntries.push({ index: i, id, data, hash, legacyHash });
       continue;
     }
     if (isLegacyPendingWithoutHash(state, id, ownedByOthers)) {
@@ -271,7 +319,10 @@ function migrateCollection(
     const foreign = contentHeldByOtherUsers(storage, userId, collection);
     const indicesToRemove = new Set<number>();
     for (const entry of migratedEntries) {
-      if (foreign(entry.id, entry.hash) === 'unsynced') {
+      const heldUnsynced =
+        foreign(entry.id, entry.hash) === 'unsynced' ||
+        (entry.legacyHash !== undefined && foreign(entry.id, entry.legacyHash) === 'unsynced');
+      if (heldUnsynced) {
         unremovedIds.push(entry.id);
       } else {
         indicesToRemove.add(entry.index);
@@ -343,10 +394,7 @@ export function migrateLegacyAccountStorage(
     userId,
     'tournaments',
     meta.collections.tournaments,
-    (entry) => {
-      const tournament = partitionTournaments([entry]).valid[0];
-      return tournament ? { id: tournament.id, data: serializeTournament(tournament) } : null;
-    }
+    parseLocalTournamentItem
   );
 
   const playerListsResult = migrateCollection(
@@ -354,10 +402,7 @@ export function migrateLegacyAccountStorage(
     userId,
     'player-lists',
     meta.collections['player-lists'],
-    (entry) => {
-      const list = parsePlayerList(entry);
-      return list ? { id: list.id, data: serializePlayerList(list) } : null;
-    }
+    parseLocalPlayerListItem
   );
 
   if (tournamentsResult.stateChanged || playerListsResult.stateChanged) {

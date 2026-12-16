@@ -26,13 +26,15 @@ import {
 import {
   localPlayerListsFor,
   migrateLegacyAccountStorage,
+  readLocalPlayerLists,
+  readLocalTournaments,
   serializeTournament,
   tournamentsFromRecords,
 } from '@/lib/sync/local-data';
-import { storageKeyFor } from '@/lib/storage';
+import { savePlayerList, saveTournament, storageKeyFor } from '@/lib/storage';
 import type { LocalCollection, SyncApi } from '@/lib/sync/runner';
 import type { SyncCollection } from '@/lib/sync/types';
-import { MAX_PLAYER_LIST_PLAYERS } from '@/lib/validators';
+import { MAX_NAME_LENGTH, MAX_PLAYER_LIST_PLAYERS } from '@/lib/validators';
 import { inProcessApi, playerListData, tournamentData } from './helpers/sync';
 
 // WCP bm-8: per-user sync bookkeeping lives in localStorage and is shared by the user's
@@ -1414,6 +1416,1112 @@ describe('guest edits and pending record ownership', () => {
       expect(loadSyncMeta(throwingStorage, 'alice').collections['player-lists'].rejected?.['l-over']).toBeDefined();
     } finally {
       console.error = originalConsoleError;
+      if (savedWindow) Object.defineProperty(globals, 'window', savedWindow);
+      else delete globals.window;
+      if (savedLocalStorage) Object.defineProperty(globals, 'localStorage', savedLocalStorage);
+      else delete globals.localStorage;
+    }
+  });
+
+  test('legacy localStorage records with over-long names survive without dirty loops, preserve offline edits, honor remote deletes, and migrate cleanly', async () => {
+    const globals = globalThis as unknown as Record<string, unknown>;
+    const savedWindow = Object.getOwnPropertyDescriptor(globals, 'window');
+    const savedLocalStorage = Object.getOwnPropertyDescriptor(globals, 'localStorage');
+
+    const map = new Map<string, string>();
+    const storage: Storage = {
+      getItem: (key) => map.get(key) ?? null,
+      setItem: (key, value) => {
+        map.set(key, String(value));
+      },
+      removeItem: (key) => {
+        map.delete(key);
+      },
+      clear: () => {
+        map.clear();
+      },
+      get length() {
+        return map.size;
+      },
+      key: (index) => [...map.keys()][index] ?? null,
+    };
+    const winTarget = new EventTarget();
+    globals.localStorage = storage;
+    globals.window = {
+      localStorage: storage,
+      addEventListener: winTarget.addEventListener.bind(winTarget),
+      removeEventListener: winTarget.removeEventListener.bind(winTarget),
+      dispatchEvent: winTarget.dispatchEvent.bind(winTarget),
+    };
+
+    try {
+      const store = createMemorySyncStore(() => new Date(clock.now));
+
+      // 1. Legacy tracked records already in localStorage before the 200-char cap
+      const legacyUntouchedT = tournamentData('t-untouched', 'U'.repeat(MAX_NAME_LENGTH + 50), {
+        players: [
+          { id: 'p1', name: 'P'.repeat(MAX_NAME_LENGTH + 30), seed: 1 },
+          { id: 'p2', name: 'Bob', seed: 2 },
+        ],
+      });
+      const legacyOfflineEditedTBase = tournamentData('t-offline', 'Original Cup');
+      const legacyOfflineEditedTLocal = tournamentData('t-offline', 'E'.repeat(MAX_NAME_LENGTH + 40), {
+        players: [
+          { id: 'p1', name: 'Q'.repeat(MAX_NAME_LENGTH + 40), seed: 1 },
+          { id: 'p2', name: 'Bob', seed: 2 },
+        ],
+      });
+      const legacyRemoteDeletedT = tournamentData('t-deleted-remote', 'D'.repeat(MAX_NAME_LENGTH + 30));
+      const legacyUntouchedL = {
+        ...playerListData('l-untouched', 'L'.repeat(MAX_NAME_LENGTH + 50)),
+        players: [{ name: 'R'.repeat(MAX_NAME_LENGTH + 25) }, { name: 'Ann' }],
+      };
+
+      const rowUntouchedT = await store.insert('tournaments', 'alice', {
+        id: legacyUntouchedT.id,
+        name: legacyUntouchedT.name.slice(0, MAX_NAME_LENGTH),
+        data: legacyUntouchedT,
+      });
+      const rowOfflineT = await store.insert('tournaments', 'alice', {
+        id: legacyOfflineEditedTBase.id,
+        name: legacyOfflineEditedTBase.name,
+        data: legacyOfflineEditedTBase,
+      });
+      const rowUntouchedL = await store.insert('player-lists', 'alice', {
+        id: legacyUntouchedL.id,
+        name: legacyUntouchedL.name.slice(0, MAX_NAME_LENGTH),
+        data: legacyUntouchedL,
+      });
+
+      storage.setItem(
+        storageKeyFor('tournaments', 'alice'),
+        JSON.stringify([legacyUntouchedT, legacyOfflineEditedTLocal, legacyRemoteDeletedT])
+      );
+      storage.setItem(storageKeyFor('player-lists', 'alice'), JSON.stringify([legacyUntouchedL]));
+
+      // Tracked hashes and queued offline edit hash reflect pre-clamp content from older build
+      const offlineEditTime = clock.now + 500;
+      const meta = emptySyncMeta();
+      meta.importChoice = 'declined';
+      meta.collections.tournaments.tracked['t-untouched'] = {
+        version: rowUntouchedT!.version,
+        createdAt: rowUntouchedT!.createdAt,
+        hash: hashRecord(legacyUntouchedT),
+      };
+      meta.collections.tournaments.tracked['t-offline'] = {
+        version: rowOfflineT!.version,
+        createdAt: rowOfflineT!.createdAt,
+        hash: hashRecord(legacyOfflineEditedTBase),
+      };
+      meta.collections.tournaments.changes['t-offline'] = {
+        at: offlineEditTime,
+        hash: hashRecord(legacyOfflineEditedTLocal),
+      };
+      meta.collections.tournaments.tracked['t-deleted-remote'] = {
+        version: 1,
+        createdAt: new Date(clock.now).toISOString(),
+        hash: hashRecord(legacyRemoteDeletedT),
+      };
+      meta.collections['player-lists'].tracked['l-untouched'] = {
+        version: rowUntouchedL!.version,
+        createdAt: rowUntouchedL!.createdAt,
+        hash: hashRecord(legacyUntouchedL),
+      };
+      saveSyncMeta(storage, 'alice', meta);
+
+      const baseApi = inProcessApi({ getUserId: async () => 'alice', getStore: () => store }, 'alice');
+      const calls: { method: string; collection: string; id: string }[] = [];
+      const api: SyncApi = {
+        list: (c) => baseApi.list(c),
+        get: (c, id) => {
+          calls.push({ method: 'get', collection: c, id });
+          return baseApi.get(c, id);
+        },
+        put: (c, id, data, base, editedAt) => {
+          calls.push({ method: 'put', collection: c, id });
+          return baseApi.put(c, id, data, base, editedAt);
+        },
+        remove: (c, id, base) => {
+          calls.push({ method: 'remove', collection: c, id });
+          return baseApi.remove(c, id, base);
+        },
+      };
+
+      const tournamentsLocal: LocalCollection = {
+        read: () => readLocalTournaments('alice'),
+        apply({ upsert, remove }) {
+          const { tournaments: valid, rejected } = tournamentsFromRecords(upsert);
+          const removed = new Set(remove);
+          const raw = JSON.parse(storage.getItem(storageKeyFor('tournaments', 'alice')) ?? '[]') as Array<{
+            id: string;
+          }>;
+          const byId = new Map<string, unknown>(raw.filter((e) => !removed.has(e.id)).map((e) => [e.id, e]));
+          for (const t of valid) byId.set(t.id, serializeTournament(t));
+          storage.setItem(storageKeyFor('tournaments', 'alice'), JSON.stringify([...byId.values()]));
+          return { rejected, saved: true };
+        },
+      };
+
+      const makeDeps = (): SyncSessionDeps => ({
+        storage,
+        userId: 'alice',
+        api,
+        locals: {
+          tournaments: tournamentsLocal,
+          'player-lists': localPlayerListsFor('alice'),
+        },
+        guestLocals: {
+          tournaments: { read: () => readLocalTournaments(null) },
+          'player-lists': { read: () => readLocalPlayerLists(null) },
+        },
+        baseline: { tournaments: new Set(), 'player-lists': new Set() },
+        now: () => clock.now,
+        isActive: () => true,
+        withLock: (pass) => pass(),
+      });
+
+      // Reading clamps names in memory without marking untouched legacy records dirty
+      expect(readLocalTournaments('alice').find((i) => i.id === 't-untouched')?.data).toMatchObject({
+        name: 'U'.repeat(MAX_NAME_LENGTH),
+      });
+      expect(readLocalPlayerLists('alice')[0]?.data).toMatchObject({
+        name: 'L'.repeat(MAX_NAME_LENGTH),
+      });
+
+      clock.now += 1000;
+      expect(await runSyncPass(makeDeps())).toBe('synced');
+
+      // Untouched legacy records triggered zero PUTs and zero GETs; offline edit uploaded clamped; remote delete dropped locally
+      expect(calls).toEqual([{ method: 'put', collection: 'tournaments', id: 't-offline' }]);
+      expect(readLocalTournaments('alice').map((i) => i.id).sort()).toEqual(['t-offline', 't-untouched']);
+      const uploadedOffline = await store.get('tournaments', 'alice', 't-offline');
+      expect(uploadedOffline?.version).toBe(2);
+      expect(uploadedOffline?.updatedAt).toBe(new Date(offlineEditTime).toISOString());
+      expect(uploadedOffline?.name).toBe('E'.repeat(MAX_NAME_LENGTH));
+      expect((uploadedOffline?.data as { players: Array<{ name: string }> }).players[0].name).toBe(
+        'Q'.repeat(MAX_NAME_LENGTH)
+      );
+
+      // Second pass does nothing at all (no dirty marks, no loop)
+      calls.length = 0;
+      clock.now += 1000;
+      expect(await runSyncPass(makeDeps())).toBe('synced');
+      expect(calls).toEqual([]);
+
+      // Later local edit to the untouched legacy record syncs the clamped copy once and settles
+      clock.now += 1000;
+      const editedUntouched = {
+        ...legacyUntouchedT,
+        name: 'U'.repeat(MAX_NAME_LENGTH),
+        status: 'active' as const,
+      };
+      storage.setItem(
+        storageKeyFor('tournaments', 'alice'),
+        JSON.stringify([editedUntouched, uploadedOffline!.data])
+      );
+      recordLocalChange(makeDeps(), 'tournaments');
+      expect(await runSyncPass(makeDeps())).toBe('synced');
+      expect(calls).toEqual([{ method: 'put', collection: 'tournaments', id: 't-untouched' }]);
+      expect((await store.get('tournaments', 'alice', 't-untouched'))?.version).toBe(2);
+
+      calls.length = 0;
+      clock.now += 1000;
+      expect(await runSyncPass(makeDeps())).toBe('synced');
+      expect(calls).toEqual([]);
+
+      // 2. Legacy guest-key migration preserves pre-clamp hashes and exposes clamped names on read
+      const guestLegacyT = tournamentData('t-migrate-long', 'G'.repeat(MAX_NAME_LENGTH + 45));
+      const guestLegacyL = playerListData('l-migrate-long', 'H'.repeat(MAX_NAME_LENGTH + 45));
+      storage.setItem(storageKeyFor('tournaments', null), JSON.stringify([guestLegacyT]));
+      storage.setItem(storageKeyFor('player-lists', null), JSON.stringify([guestLegacyL]));
+
+      const bobMeta = emptySyncMeta();
+      bobMeta.collections.tournaments.tracked['t-migrate-long'] = {
+        version: 1,
+        createdAt: new Date(T0).toISOString(),
+        hash: hashRecord(tournamentData('t-migrate-long', 'Earlier Name')),
+      };
+      bobMeta.collections.tournaments.changes['t-migrate-long'] = {
+        at: T0 + 250,
+        hash: hashRecord(guestLegacyT),
+      };
+      bobMeta.collections['player-lists'].tracked['l-migrate-long'] = {
+        version: 1,
+        createdAt: new Date(T0).toISOString(),
+        hash: hashRecord(guestLegacyL),
+      };
+      saveSyncMeta(storage, 'bob', bobMeta);
+
+      expect(migrateLegacyAccountStorage(storage, 'bob')).toEqual({
+        tournaments: true,
+        playerLists: true,
+      });
+      const migratedBobT = readLocalTournaments('bob');
+      expect(migratedBobT).toHaveLength(1);
+      expect(migratedBobT[0].data).toMatchObject({ name: 'G'.repeat(MAX_NAME_LENGTH) });
+      expect(migratedBobT[0].legacyHash).toBe(hashRecord(guestLegacyT));
+      const migratedBobMeta = loadSyncMeta(storage, 'bob');
+      expect(migratedBobMeta.collections.tournaments.changes['t-migrate-long']).toEqual({
+        at: T0 + 250,
+        hash: hashRecord(guestLegacyT),
+      });
+      expect(readLocalPlayerLists('bob')[0]?.data).toMatchObject({ name: 'H'.repeat(MAX_NAME_LENGTH) });
+    } finally {
+      if (savedWindow) Object.defineProperty(globals, 'window', savedWindow);
+      else delete globals.window;
+      if (savedLocalStorage) Object.defineProperty(globals, 'localStorage', savedLocalStorage);
+      else delete globals.localStorage;
+    }
+  });
+
+  test('saving an unrelated list or tournament does not mark untouched legacy over-long records dirty or overwrite newer cloud copies', async () => {
+    const globals = globalThis as unknown as Record<string, unknown>;
+    const savedWindow = Object.getOwnPropertyDescriptor(globals, 'window');
+    const savedLocalStorage = Object.getOwnPropertyDescriptor(globals, 'localStorage');
+
+    const map = new Map<string, string>();
+    const storage: Storage = {
+      getItem: (key) => map.get(key) ?? null,
+      setItem: (key, value) => {
+        map.set(key, String(value));
+      },
+      removeItem: (key) => {
+        map.delete(key);
+      },
+      clear: () => {
+        map.clear();
+      },
+      get length() {
+        return map.size;
+      },
+      key: (index) => [...map.keys()][index] ?? null,
+    };
+    const winTarget = new EventTarget();
+    globals.localStorage = storage;
+    globals.window = {
+      localStorage: storage,
+      addEventListener: winTarget.addEventListener.bind(winTarget),
+      removeEventListener: winTarget.removeEventListener.bind(winTarget),
+      dispatchEvent: winTarget.dispatchEvent.bind(winTarget),
+    };
+
+    try {
+      const clock = { now: T0 };
+      const store = createMemorySyncStore(() => new Date(clock.now));
+
+      const legacyL1 = {
+        ...playerListData('l1', 'L'.repeat(MAX_NAME_LENGTH + 40)),
+        players: [{ name: 'Old Player' }],
+      };
+      const legacyLOfflineBase = playerListData('l-off', 'Offline Base');
+      const legacyLOfflineLocal = {
+        ...playerListData('l-off', 'O'.repeat(MAX_NAME_LENGTH + 40)),
+        players: [{ name: 'Stale Offline Roster' }],
+      };
+      const legacyT1 = tournamentData('t1', 'T'.repeat(MAX_NAME_LENGTH + 40));
+
+      const rowL1v1 = await store.insert('player-lists', 'alice', {
+        id: legacyL1.id,
+        name: legacyL1.name.slice(0, MAX_NAME_LENGTH),
+        data: legacyL1,
+      });
+      const rowLOffv1 = await store.insert('player-lists', 'alice', {
+        id: legacyLOfflineBase.id,
+        name: legacyLOfflineBase.name,
+        data: legacyLOfflineBase,
+      });
+      const rowT1v1 = await store.insert('tournaments', 'alice', {
+        id: legacyT1.id,
+        name: legacyT1.name.slice(0, MAX_NAME_LENGTH),
+        data: legacyT1,
+      });
+
+      // Another device edits l1, l-off, and t1 at T0 + 1000
+      clock.now = T0 + 1000;
+      const remoteL1v2 = {
+        ...playerListData('l1', 'Remote Newer Roster'),
+        players: [{ name: 'Fresh Cloud Player' }],
+      };
+      const remoteLOffv2 = {
+        ...playerListData('l-off', 'Remote Newer Offline Winner'),
+        players: [{ name: 'Cloud Winner Player' }],
+      };
+      const remoteT1v2 = tournamentData('t1', 'Remote Newer Tournament');
+      await store.update(
+        'player-lists',
+        'alice',
+        { id: 'l1', name: remoteL1v2.name, data: remoteL1v2, editedAt: new Date(clock.now) },
+        { version: rowL1v1!.version, createdAt: rowL1v1!.createdAt }
+      );
+      await store.update(
+        'player-lists',
+        'alice',
+        { id: 'l-off', name: remoteLOffv2.name, data: remoteLOffv2, editedAt: new Date(clock.now) },
+        { version: rowLOffv1!.version, createdAt: rowLOffv1!.createdAt }
+      );
+      await store.update(
+        'tournaments',
+        'alice',
+        { id: 't1', name: remoteT1v2.name, data: remoteT1v2, editedAt: new Date(clock.now) },
+        { version: rowT1v1!.version, createdAt: rowT1v1!.createdAt }
+      );
+
+      // This device still has legacy v1 copies (plus an older T0 + 500 offline edit on l-off)
+      storage.setItem(storageKeyFor('player-lists', 'alice'), JSON.stringify([legacyL1, legacyLOfflineLocal]));
+      storage.setItem(storageKeyFor('tournaments', 'alice'), JSON.stringify([legacyT1]));
+
+      const meta = emptySyncMeta();
+      meta.importChoice = 'declined';
+      meta.collections['player-lists'].tracked.l1 = {
+        version: rowL1v1!.version,
+        createdAt: rowL1v1!.createdAt,
+        hash: hashRecord(legacyL1),
+      };
+      meta.collections['player-lists'].tracked['l-off'] = {
+        version: rowLOffv1!.version,
+        createdAt: rowLOffv1!.createdAt,
+        hash: hashRecord(legacyLOfflineBase),
+      };
+      meta.collections['player-lists'].changes['l-off'] = {
+        at: T0 + 500,
+        hash: hashRecord(legacyLOfflineLocal),
+      };
+      meta.collections.tournaments.tracked.t1 = {
+        version: rowT1v1!.version,
+        createdAt: rowT1v1!.createdAt,
+        hash: hashRecord(legacyT1),
+      };
+      saveSyncMeta(storage, 'alice', meta);
+
+      const tournamentsLocal: LocalCollection = {
+        read: () => readLocalTournaments('alice'),
+        apply({ upsert, remove }) {
+          const { tournaments: valid, rejected } = tournamentsFromRecords(upsert);
+          const removed = new Set(remove);
+          const raw = JSON.parse(storage.getItem(storageKeyFor('tournaments', 'alice')) ?? '[]') as Array<{
+            id: string;
+          }>;
+          const byId = new Map<string, unknown>(raw.filter((e) => !removed.has(e.id)).map((e) => [e.id, e]));
+          for (const t of valid) byId.set(t.id, serializeTournament(t));
+          storage.setItem(storageKeyFor('tournaments', 'alice'), JSON.stringify([...byId.values()]));
+          return { rejected, saved: true };
+        },
+      };
+
+      const makeDeps = (): SyncSessionDeps => ({
+        storage,
+        userId: 'alice',
+        api: inProcessApi({ getUserId: async () => 'alice', getStore: () => store }, 'alice'),
+        locals: {
+          tournaments: tournamentsLocal,
+          'player-lists': localPlayerListsFor('alice'),
+        },
+        guestLocals: {
+          tournaments: { read: () => readLocalTournaments(null) },
+          'player-lists': { read: () => readLocalPlayerLists(null) },
+        },
+        baseline: { tournaments: new Set(), 'player-lists': new Set() },
+        now: () => clock.now,
+        isActive: () => true,
+        withLock: (pass) => pass(),
+      });
+
+      // At T0 + 2000 (later than remote edits), user saves an unrelated list and tournament
+      clock.now = T0 + 2000;
+      expect(
+        savePlayerList(
+          {
+            id: 'l2',
+            name: 'Unrelated New Roster',
+            players: [{ name: 'Zed' }],
+            createdAt: new Date(clock.now),
+            updatedAt: new Date(clock.now),
+          },
+          'alice'
+        )
+      ).toBe(true);
+      recordLocalChange(makeDeps(), 'player-lists');
+
+      const t2Data = tournamentData('t2', 'Unrelated New Cup');
+      saveTournament(
+        {
+          ...(t2Data as unknown as Parameters<typeof saveTournament>[0]),
+          createdAt: new Date(t2Data.createdAt),
+          completedAt: null,
+        },
+        'alice'
+      );
+      recordLocalChange(makeDeps(), 'tournaments');
+
+      // Untouched legacy records must NOT be stamped with T0 + 2000; l-off must keep T0 + 500
+      const afterUnrelatedSave = loadSyncMeta(storage, 'alice');
+      expect(afterUnrelatedSave.collections['player-lists'].changes.l1).toBeUndefined();
+      expect(afterUnrelatedSave.collections['player-lists'].changes['l-off']?.at).toBe(T0 + 500);
+      expect(afterUnrelatedSave.collections.tournaments.changes.t1).toBeUndefined();
+
+      // Next sync pass pulls the newer remote copies instead of overwriting them
+      clock.now = T0 + 3000;
+      expect(await runSyncPass(makeDeps())).toBe('synced');
+
+      expect((await store.get('player-lists', 'alice', 'l1'))?.name).toBe('Remote Newer Roster');
+      expect((await store.get('player-lists', 'alice', 'l-off'))?.name).toBe('Remote Newer Offline Winner');
+      expect((await store.get('player-lists', 'alice', 'l2'))?.name).toBe('Unrelated New Roster');
+      expect((await store.get('tournaments', 'alice', 't1'))?.name).toBe('Remote Newer Tournament');
+      expect((await store.get('tournaments', 'alice', 't2'))?.name).toBe('Unrelated New Cup');
+
+      expect(readLocalPlayerLists('alice').find((i) => i.id === 'l1')?.data).toMatchObject({
+        name: 'Remote Newer Roster',
+      });
+      expect(readLocalPlayerLists('alice').find((i) => i.id === 'l-off')?.data).toMatchObject({
+        name: 'Remote Newer Offline Winner',
+      });
+      expect(readLocalTournaments('alice').find((i) => i.id === 't1')?.data).toMatchObject({
+        name: 'Remote Newer Tournament',
+      });
+    } finally {
+      if (savedWindow) Object.defineProperty(globals, 'window', savedWindow);
+      else delete globals.window;
+      if (savedLocalStorage) Object.defineProperty(globals, 'localStorage', savedLocalStorage);
+      else delete globals.localStorage;
+    }
+  });
+
+  test('migrating unchanged legacy over-long records rebinds tracked hashes so remotely deleted records stay deleted', async () => {
+    const globals = globalThis as unknown as Record<string, unknown>;
+    const savedWindow = Object.getOwnPropertyDescriptor(globals, 'window');
+    const savedLocalStorage = Object.getOwnPropertyDescriptor(globals, 'localStorage');
+
+    const map = new Map<string, string>();
+    const storage: Storage = {
+      getItem: (key) => map.get(key) ?? null,
+      setItem: (key, value) => {
+        map.set(key, String(value));
+      },
+      removeItem: (key) => {
+        map.delete(key);
+      },
+      clear: () => {
+        map.clear();
+      },
+      get length() {
+        return map.size;
+      },
+      key: (index) => [...map.keys()][index] ?? null,
+    };
+    const winTarget = new EventTarget();
+    globals.localStorage = storage;
+    globals.window = {
+      localStorage: storage,
+      addEventListener: winTarget.addEventListener.bind(winTarget),
+      removeEventListener: winTarget.removeEventListener.bind(winTarget),
+      dispatchEvent: winTarget.dispatchEvent.bind(winTarget),
+    };
+
+    try {
+      const clock = { now: T0 };
+      const store = createMemorySyncStore(() => new Date(clock.now));
+
+      const deletedList = {
+        ...playerListData('l-del', 'D'.repeat(MAX_NAME_LENGTH + 45)),
+        players: [{ name: 'P'.repeat(MAX_NAME_LENGTH + 20) }],
+      };
+      const deletedTournament = tournamentData('t-del', 'X'.repeat(MAX_NAME_LENGTH + 45));
+      const createdAt = new Date(T0).toISOString();
+
+      storage.setItem(storageKeyFor('player-lists', null), JSON.stringify([deletedList]));
+      storage.setItem(storageKeyFor('tournaments', null), JSON.stringify([deletedTournament]));
+
+      const meta = emptySyncMeta();
+      meta.importChoice = 'declined';
+      meta.collections['player-lists'].tracked['l-del'] = {
+        version: 3,
+        createdAt,
+        hash: hashRecord(deletedList),
+      };
+      meta.collections.tournaments.tracked['t-del'] = {
+        version: 2,
+        createdAt,
+        hash: hashRecord(deletedTournament),
+      };
+      saveSyncMeta(storage, 'alice', meta);
+
+      expect(migrateLegacyAccountStorage(storage, 'alice')).toEqual({
+        tournaments: true,
+        playerLists: true,
+      });
+
+      const migratedList = readLocalPlayerLists('alice')[0];
+      const migratedTournament = readLocalTournaments('alice')[0];
+      const migratedMeta = loadSyncMeta(storage, 'alice');
+      expect(migratedList.legacyHash).toBe(hashRecord(deletedList));
+      expect(migratedTournament.legacyHash).toBe(hashRecord(deletedTournament));
+      expect(migratedMeta.collections['player-lists'].tracked['l-del']).toEqual({
+        version: 3,
+        createdAt,
+        hash: hashRecord(deletedList),
+      });
+      expect(migratedMeta.collections.tournaments.tracked['t-del']).toEqual({
+        version: 2,
+        createdAt,
+        hash: hashRecord(deletedTournament),
+      });
+
+      const tournamentsLocal: LocalCollection = {
+        read: () => readLocalTournaments('alice'),
+        apply({ upsert, remove }) {
+          const { tournaments: valid, rejected } = tournamentsFromRecords(upsert);
+          const removed = new Set(remove);
+          const raw = JSON.parse(storage.getItem(storageKeyFor('tournaments', 'alice')) ?? '[]') as Array<{
+            id: string;
+          }>;
+          const byId = new Map<string, unknown>(raw.filter((e) => !removed.has(e.id)).map((e) => [e.id, e]));
+          for (const t of valid) byId.set(t.id, serializeTournament(t));
+          storage.setItem(storageKeyFor('tournaments', 'alice'), JSON.stringify([...byId.values()]));
+          return { rejected, saved: true };
+        },
+      };
+
+      const makeDeps = (): SyncSessionDeps => ({
+        storage,
+        userId: 'alice',
+        api: inProcessApi({ getUserId: async () => 'alice', getStore: () => store }, 'alice'),
+        locals: {
+          tournaments: tournamentsLocal,
+          'player-lists': localPlayerListsFor('alice'),
+        },
+        guestLocals: {
+          tournaments: { read: () => readLocalTournaments(null) },
+          'player-lists': { read: () => readLocalPlayerLists(null) },
+        },
+        baseline: { tournaments: new Set(), 'player-lists': new Set() },
+        now: () => clock.now,
+        isActive: () => true,
+        withLock: (pass) => pass(),
+      });
+
+      // Server has already deleted both records; two sync passes must drop them and never re-upload
+      clock.now += 1000;
+      expect(await runSyncPass(makeDeps())).toBe('synced');
+      expect(readLocalPlayerLists('alice')).toEqual([]);
+      expect(readLocalTournaments('alice')).toEqual([]);
+      expect(await store.list('player-lists', 'alice')).toEqual([]);
+      expect(await store.list('tournaments', 'alice')).toEqual([]);
+
+      clock.now += 1000;
+      expect(await runSyncPass(makeDeps())).toBe('synced');
+      expect(readLocalPlayerLists('alice')).toEqual([]);
+      expect(readLocalTournaments('alice')).toEqual([]);
+      expect(await store.list('player-lists', 'alice')).toEqual([]);
+      expect(await store.list('tournaments', 'alice')).toEqual([]);
+    } finally {
+      if (savedWindow) Object.defineProperty(globals, 'window', savedWindow);
+      else delete globals.window;
+      if (savedLocalStorage) Object.defineProperty(globals, 'localStorage', savedLocalStorage);
+      else delete globals.localStorage;
+    }
+  });
+
+  test('saving unrelated guest records before account migration preserves queued over-long account edits without mixing guest edits', async () => {
+    const globals = globalThis as unknown as Record<string, unknown>;
+    const savedWindow = Object.getOwnPropertyDescriptor(globals, 'window');
+    const savedLocalStorage = Object.getOwnPropertyDescriptor(globals, 'localStorage');
+
+    const map = new Map<string, string>();
+    const storage: Storage = {
+      getItem: (key) => map.get(key) ?? null,
+      setItem: (key, value) => {
+        map.set(key, String(value));
+      },
+      removeItem: (key) => {
+        map.delete(key);
+      },
+      clear: () => {
+        map.clear();
+      },
+      get length() {
+        return map.size;
+      },
+      key: (index) => [...map.keys()][index] ?? null,
+    };
+    const winTarget = new EventTarget();
+    globals.localStorage = storage;
+    globals.window = {
+      localStorage: storage,
+      addEventListener: winTarget.addEventListener.bind(winTarget),
+      removeEventListener: winTarget.removeEventListener.bind(winTarget),
+      dispatchEvent: winTarget.dispatchEvent.bind(winTarget),
+    };
+
+    try {
+      const clock = { now: T0 };
+      const store = createMemorySyncStore(() => new Date(clock.now));
+
+      // Alice synced under an older shared-storage build and queued offline edits with over-long names
+      const cloudListV1 = playerListData('alice-l1', 'Cloud Roster v1');
+      const aliceEditedList = {
+        ...playerListData('alice-l1', 'A'.repeat(MAX_NAME_LENGTH + 45)),
+        players: [{ name: 'Alice Edited Player' }],
+      };
+      const cloudTournamentV1 = tournamentData('alice-t1', 'Cloud Cup v1');
+      const aliceEditedTournament = tournamentData('alice-t1', 'B'.repeat(MAX_NAME_LENGTH + 45));
+
+      const rowL1 = await store.insert('player-lists', 'alice', {
+        id: cloudListV1.id,
+        name: cloudListV1.name,
+        data: cloudListV1,
+      });
+      const rowT1 = await store.insert('tournaments', 'alice', {
+        id: cloudTournamentV1.id,
+        name: cloudTournamentV1.name,
+        data: cloudTournamentV1,
+      });
+
+      // Also seed a second Alice record that a guest will actually edit (must NOT be mixed into Alice's account)
+      const cloudListV2Base = playerListData('alice-l-guest-edited', 'Alice Cloud Original');
+      const aliceEditedList2 = {
+        ...playerListData('alice-l-guest-edited', 'C'.repeat(MAX_NAME_LENGTH + 45)),
+        players: [{ name: 'Alice Original Edit' }],
+      };
+      const rowL2 = await store.insert('player-lists', 'alice', {
+        id: cloudListV2Base.id,
+        name: cloudListV2Base.name,
+        data: cloudListV2Base,
+      });
+
+      storage.setItem(storageKeyFor('player-lists', null), JSON.stringify([aliceEditedList, aliceEditedList2]));
+      storage.setItem(storageKeyFor('tournaments', null), JSON.stringify([aliceEditedTournament]));
+
+      const aliceMeta = emptySyncMeta();
+      aliceMeta.importChoice = 'declined';
+      aliceMeta.collections['player-lists'].tracked['alice-l1'] = {
+        version: rowL1!.version,
+        createdAt: rowL1!.createdAt,
+        hash: hashRecord(cloudListV1),
+      };
+      aliceMeta.collections['player-lists'].changes['alice-l1'] = {
+        at: T0 + 500,
+        hash: hashRecord(aliceEditedList),
+      };
+      aliceMeta.collections['player-lists'].tracked['alice-l-guest-edited'] = {
+        version: rowL2!.version,
+        createdAt: rowL2!.createdAt,
+        hash: hashRecord(cloudListV2Base),
+      };
+      aliceMeta.collections['player-lists'].changes['alice-l-guest-edited'] = {
+        at: T0 + 500,
+        hash: hashRecord(aliceEditedList2),
+      };
+      aliceMeta.collections.tournaments.tracked['alice-t1'] = {
+        version: rowT1!.version,
+        createdAt: rowT1!.createdAt,
+        hash: hashRecord(cloudTournamentV1),
+      };
+      aliceMeta.collections.tournaments.changes['alice-t1'] = {
+        at: T0 + 500,
+        hash: hashRecord(aliceEditedTournament),
+      };
+      saveSyncMeta(storage, 'alice', aliceMeta);
+
+      // Before Alice signs in, a guest saves an unrelated guest list and tournament, and edits alice-l-guest-edited
+      clock.now = T0 + 1500;
+      expect(
+        savePlayerList(
+          {
+            id: 'guest-l1',
+            name: 'Guest Unrelated List',
+            players: [{ name: 'Guest One' }],
+            createdAt: new Date(clock.now),
+            updatedAt: new Date(clock.now),
+          },
+          null
+        )
+      ).toBe(true);
+      expect(
+        savePlayerList(
+          {
+            id: 'alice-l-guest-edited',
+            name: 'Guest Overwrote This List',
+            players: [{ name: 'Guest Intruder' }],
+            createdAt: new Date(T0),
+            updatedAt: new Date(clock.now),
+          },
+          null
+        )
+      ).toBe(true);
+      const guestT = tournamentData('guest-t1', 'Guest Unrelated Cup');
+      saveTournament(
+        {
+          ...(guestT as unknown as Parameters<typeof saveTournament>[0]),
+          createdAt: new Date(guestT.createdAt),
+          completedAt: null,
+        },
+        null
+      );
+
+      // Alice now signs in and migrates legacy shared storage
+      clock.now = T0 + 2500;
+      expect(migrateLegacyAccountStorage(storage, 'alice')).toEqual({
+        tournaments: true,
+        playerLists: true,
+      });
+
+      const tournamentsLocal: LocalCollection = {
+        read: () => readLocalTournaments('alice'),
+        apply({ upsert, remove }) {
+          const { tournaments: valid, rejected } = tournamentsFromRecords(upsert);
+          const removed = new Set(remove);
+          const raw = JSON.parse(storage.getItem(storageKeyFor('tournaments', 'alice')) ?? '[]') as Array<{
+            id: string;
+          }>;
+          const byId = new Map<string, unknown>(raw.filter((e) => !removed.has(e.id)).map((e) => [e.id, e]));
+          for (const t of valid) byId.set(t.id, serializeTournament(t));
+          storage.setItem(storageKeyFor('tournaments', 'alice'), JSON.stringify([...byId.values()]));
+          return { rejected, saved: true };
+        },
+      };
+
+      const aliceDeps: SyncSessionDeps = {
+        storage,
+        userId: 'alice',
+        api: inProcessApi({ getUserId: async () => 'alice', getStore: () => store }, 'alice'),
+        locals: {
+          tournaments: tournamentsLocal,
+          'player-lists': localPlayerListsFor('alice'),
+        },
+        guestLocals: {
+          tournaments: { read: () => readLocalTournaments(null) },
+          'player-lists': { read: () => readLocalPlayerLists(null) },
+        },
+        baseline: {
+          tournaments: new Set(readLocalTournaments(null).map((i) => i.id)),
+          'player-lists': new Set(readLocalPlayerLists(null).map((i) => i.id)),
+        },
+        now: () => clock.now,
+        isActive: () => true,
+        withLock: (pass) => pass(),
+      };
+
+      expect(await runSyncPass(aliceDeps)).toBe('synced');
+
+      // Alice's untouched queued edits survived and uploaded clamped with their original edit timestamp
+      const syncedList = await store.get('player-lists', 'alice', 'alice-l1');
+      expect(syncedList?.version).toBe(2);
+      expect(syncedList?.name).toBe('A'.repeat(MAX_NAME_LENGTH));
+      expect(syncedList?.updatedAt).toBe(new Date(T0 + 500).toISOString());
+
+      const syncedTournament = await store.get('tournaments', 'alice', 'alice-t1');
+      expect(syncedTournament?.version).toBe(2);
+      expect(syncedTournament?.name).toBe('B'.repeat(MAX_NAME_LENGTH));
+      expect(syncedTournament?.updatedAt).toBe(new Date(T0 + 500).toISOString());
+
+      // The list edited by the guest was NOT uploaded to Alice's cloud account; Alice restored her cloud copy
+      const untouchedCloudList = await store.get('player-lists', 'alice', 'alice-l-guest-edited');
+      expect(untouchedCloudList?.version).toBe(1);
+      expect(untouchedCloudList?.name).toBe('Alice Cloud Original');
+      expect(readLocalPlayerLists('alice').find((i) => i.id === 'alice-l-guest-edited')?.data).toMatchObject({
+        name: 'Alice Cloud Original',
+      });
+
+      // Guest records stayed in guest storage and were never uploaded to Alice's account
+      expect(await store.get('player-lists', 'alice', 'guest-l1')).toBeNull();
+      expect(await store.get('tournaments', 'alice', 'guest-t1')).toBeNull();
+      expect(readLocalPlayerLists(null).map((i) => i.id).sort()).toEqual(['alice-l-guest-edited', 'guest-l1']);
+      expect(readLocalTournaments(null).map((i) => i.id)).toEqual(['guest-t1']);
+    } finally {
+      if (savedWindow) Object.defineProperty(globals, 'window', savedWindow);
+      else delete globals.window;
+      if (savedLocalStorage) Object.defineProperty(globals, 'localStorage', savedLocalStorage);
+      else delete globals.localStorage;
+    }
+  });
+
+  test('upgraded tab does not rebase shared bookkeeping ahead of storage or break older tabs', async () => {
+    const globals = globalThis as unknown as Record<string, unknown>;
+    const savedWindow = Object.getOwnPropertyDescriptor(globals, 'window');
+    const savedLocalStorage = Object.getOwnPropertyDescriptor(globals, 'localStorage');
+
+    const map = new Map<string, string>();
+    const storage: Storage = {
+      getItem: (key) => map.get(key) ?? null,
+      setItem: (key, value) => {
+        map.set(key, String(value));
+      },
+      removeItem: (key) => {
+        map.delete(key);
+      },
+      clear: () => {
+        map.clear();
+      },
+      get length() {
+        return map.size;
+      },
+      key: (index) => [...map.keys()][index] ?? null,
+    };
+    const winTarget = new EventTarget();
+    globals.localStorage = storage;
+    globals.window = {
+      localStorage: storage,
+      addEventListener: winTarget.addEventListener.bind(winTarget),
+      removeEventListener: winTarget.removeEventListener.bind(winTarget),
+      dispatchEvent: winTarget.dispatchEvent.bind(winTarget),
+    };
+
+    try {
+      const clock = { now: T0 };
+      const store = createMemorySyncStore(() => new Date(clock.now));
+
+      // 1A: Clean synced legacy record shared between an upgraded tab and an older pre-upgrade tab
+      const legacyClean = {
+        ...playerListData('l-clean', 'C'.repeat(MAX_NAME_LENGTH + 40)),
+        players: [{ name: 'Alice' }],
+      };
+      const rowClean = await store.insert('player-lists', 'alice', {
+        id: legacyClean.id,
+        name: legacyClean.name.slice(0, MAX_NAME_LENGTH),
+        data: legacyClean,
+      });
+
+      // 1B: Queued offline edit from the older tab before the upgraded tab tries to sync offline
+      const cloudBase = playerListData('l-off', 'Cloud Base');
+      const rowOff = await store.insert('player-lists', 'alice', {
+        id: cloudBase.id,
+        name: cloudBase.name,
+        data: cloudBase,
+      });
+      const legacyOfflineEdit = {
+        ...playerListData('l-off', 'O'.repeat(MAX_NAME_LENGTH + 40)),
+        players: [{ name: 'Offline Queued Winner' }],
+      };
+
+      const accountListsKey = storageKeyFor('player-lists', 'alice');
+      storage.setItem(accountListsKey, JSON.stringify([legacyClean, legacyOfflineEdit]));
+      storage.setItem(storageKeyFor('tournaments', 'alice'), JSON.stringify([]));
+
+      const meta = emptySyncMeta();
+      meta.importChoice = 'declined';
+      meta.collections['player-lists'].tracked['l-clean'] = {
+        version: rowClean!.version,
+        createdAt: rowClean!.createdAt,
+        hash: hashRecord(legacyClean),
+      };
+      meta.collections['player-lists'].tracked['l-off'] = {
+        version: rowOff!.version,
+        createdAt: rowOff!.createdAt,
+        hash: hashRecord(cloudBase),
+      };
+      meta.collections['player-lists'].changes['l-off'] = {
+        at: T0 + 500,
+        hash: hashRecord(legacyOfflineEdit),
+      };
+      saveSyncMeta(storage, 'alice', meta);
+
+      const baseApi = inProcessApi({ getUserId: async () => 'alice', getStore: () => store }, 'alice');
+      let getCount = 0;
+      const countingApi: SyncApi = {
+        list: (c) => baseApi.list(c),
+        get: (c, id) => {
+          getCount++;
+          return baseApi.get(c, id);
+        },
+        put: (c, id, data, base, editedAt) => baseApi.put(c, id, data, base, editedAt),
+        remove: (c, id, base) => baseApi.remove(c, id, base),
+      };
+      const offlineApi: SyncApi = {
+        list: async (c) => (c === 'tournaments' ? { ok: true, value: [] } : { ok: false, status: 0 }),
+        get: async () => ({ ok: false, status: 0 }),
+        put: async () => ({ ok: false, status: 0 }),
+        remove: async () => ({ ok: false, status: 0 }),
+      };
+
+      const emptyTournamentsLocal: LocalCollection = {
+        read: () => [],
+        apply: () => ({ rejected: [], saved: true }),
+      };
+
+      // Simulate an older pre-upgrade tab: hashes raw stored entries without clamping or legacyHash
+      const olderPlayerListsLocal: LocalCollection = {
+        read: () => {
+          const raw = JSON.parse(storage.getItem(accountListsKey) ?? '[]') as Array<Record<string, unknown>>;
+          return raw.map((entry) => ({ id: String(entry.id), data: entry }));
+        },
+        apply({ upsert, remove }) {
+          const raw = JSON.parse(storage.getItem(accountListsKey) ?? '[]') as Array<Record<string, unknown>>;
+          const removed = new Set(remove);
+          const byId = new Map<string, unknown>(
+            raw.filter((e) => !removed.has(String(e.id))).map((e) => [String(e.id), e])
+          );
+          for (const rec of upsert) byId.set(rec.id, rec.data);
+          storage.setItem(accountListsKey, JSON.stringify([...byId.values()]));
+          return { rejected: [], saved: true };
+        },
+      };
+
+      const makeDeps = (api: SyncApi, listsLocal: LocalCollection): SyncSessionDeps => ({
+        storage,
+        userId: 'alice',
+        api,
+        locals: {
+          tournaments: emptyTournamentsLocal,
+          'player-lists': listsLocal,
+        },
+        guestLocals: {
+          tournaments: { read: () => [] },
+          'player-lists': { read: () => [] },
+        },
+        baseline: { tournaments: new Set(), 'player-lists': new Set() },
+        now: () => clock.now,
+        isActive: () => true,
+        withLock: (pass) => pass(),
+      });
+
+      // Upgraded tab tries to sync while offline: must NOT invalidate the older tab's queued offline edit
+      clock.now = T0 + 1000;
+      expect(await runSyncPass(makeDeps(offlineApi, localPlayerListsFor('alice')))).toBe('offline');
+
+      // Connection returns and the older tab syncs first: must push l-off (not overwrite it with v1)
+      // and must NOT spuriously re-download l-clean
+      clock.now = T0 + 2000;
+      expect(await runSyncPass(makeDeps(countingApi, olderPlayerListsLocal))).toBe('synced');
+      expect(getCount).toBe(0);
+      const syncedOff = await store.get('player-lists', 'alice', 'l-off');
+      expect(syncedOff?.version).toBe(2);
+      expect((syncedOff?.data as { players: Array<{ name: string }> }).players[0].name).toBe(
+        'Offline Queued Winner'
+      );
+      expect(syncedOff?.updatedAt).toBe(new Date(T0 + 500).toISOString());
+
+      // Pulling a sibling cloud record during an upgraded pass must also leave l-clean aligned
+      const siblingRemote = playerListData('l-sibling', 'Sibling Cloud Roster');
+      await store.insert('player-lists', 'alice', {
+        id: siblingRemote.id,
+        name: siblingRemote.name,
+        data: siblingRemote,
+      });
+
+      // Alternating passes between upgraded and older tabs must pull only l-sibling (once) and
+      // never trigger repeated downloads of l-clean
+      clock.now = T0 + 3000;
+      expect(await runSyncPass(makeDeps(countingApi, localPlayerListsFor('alice')))).toBe('synced');
+      expect(getCount).toBe(1);
+      clock.now = T0 + 4000;
+      expect(await runSyncPass(makeDeps(countingApi, olderPlayerListsLocal))).toBe('synced');
+      clock.now = T0 + 5000;
+      expect(await runSyncPass(makeDeps(countingApi, localPlayerListsFor('alice')))).toBe('synced');
+      clock.now = T0 + 6000;
+      expect(await runSyncPass(makeDeps(countingApi, olderPlayerListsLocal))).toBe('synced');
+      expect(getCount).toBe(1);
+    } finally {
+      if (savedWindow) Object.defineProperty(globals, 'window', savedWindow);
+      else delete globals.window;
+      if (savedLocalStorage) Object.defineProperty(globals, 'localStorage', savedLocalStorage);
+      else delete globals.localStorage;
+    }
+  });
+
+  test('legacy migration retains pre-clamp queued edits if persisting sync metadata fails', async () => {
+    const globals = globalThis as unknown as Record<string, unknown>;
+    const savedWindow = Object.getOwnPropertyDescriptor(globals, 'window');
+    const savedLocalStorage = Object.getOwnPropertyDescriptor(globals, 'localStorage');
+
+    const map = new Map<string, string>();
+    let failMetaWrite = false;
+    const storage: Storage = {
+      getItem: (key) => map.get(key) ?? null,
+      setItem: (key, value) => {
+        if (failMetaWrite && key === syncMetaKey('alice')) {
+          throw new DOMException('The quota has been exceeded.', 'QuotaExceededError');
+        }
+        map.set(key, String(value));
+      },
+      removeItem: (key) => {
+        map.delete(key);
+      },
+      clear: () => {
+        map.clear();
+      },
+      get length() {
+        return map.size;
+      },
+      key: (index) => [...map.keys()][index] ?? null,
+    };
+    const winTarget = new EventTarget();
+    globals.localStorage = storage;
+    globals.window = {
+      localStorage: storage,
+      addEventListener: winTarget.addEventListener.bind(winTarget),
+      removeEventListener: winTarget.removeEventListener.bind(winTarget),
+      dispatchEvent: winTarget.dispatchEvent.bind(winTarget),
+    };
+
+    try {
+      const clock = { now: T0 };
+      const store = createMemorySyncStore(() => new Date(clock.now));
+
+      const cloudListV1 = playerListData('alice-l1', 'Cloud Roster v1');
+      const rowL1 = await store.insert('player-lists', 'alice', {
+        id: cloudListV1.id,
+        name: cloudListV1.name,
+        data: cloudListV1,
+      });
+
+      const aliceEditedList = {
+        ...playerListData('alice-l1', 'A'.repeat(MAX_NAME_LENGTH + 45)),
+        players: [{ name: 'Surviving Offline Edit' }],
+      };
+
+      storage.setItem(storageKeyFor('player-lists', null), JSON.stringify([aliceEditedList]));
+      storage.setItem(storageKeyFor('tournaments', null), JSON.stringify([]));
+
+      const aliceMeta = emptySyncMeta();
+      aliceMeta.importChoice = 'declined';
+      aliceMeta.collections['player-lists'].tracked['alice-l1'] = {
+        version: rowL1!.version,
+        createdAt: rowL1!.createdAt,
+        hash: hashRecord(cloudListV1),
+      };
+      aliceMeta.collections['player-lists'].changes['alice-l1'] = {
+        at: T0 + 500,
+        hash: hashRecord(aliceEditedList),
+      };
+      saveSyncMeta(storage, 'alice', aliceMeta);
+
+      // Simulate quota failure when migrateLegacyAccountStorage tries to persist sync metadata
+      failMetaWrite = true;
+      migrateLegacyAccountStorage(storage, 'alice');
+      failMetaWrite = false;
+
+      const aliceDeps: SyncSessionDeps = {
+        storage,
+        userId: 'alice',
+        api: inProcessApi({ getUserId: async () => 'alice', getStore: () => store }, 'alice'),
+        locals: {
+          tournaments: {
+            read: () => readLocalTournaments('alice'),
+            apply: () => ({ rejected: [], saved: true }),
+          },
+          'player-lists': localPlayerListsFor('alice'),
+        },
+        guestLocals: {
+          tournaments: { read: () => readLocalTournaments(null) },
+          'player-lists': { read: () => readLocalPlayerLists(null) },
+        },
+        baseline: { tournaments: new Set(), 'player-lists': new Set() },
+        now: () => clock.now,
+        isActive: () => true,
+        withLock: (pass) => pass(),
+      };
+
+      // Next sync pass must upload the queued edit clamped instead of discarding it and pulling v1
+      clock.now = T0 + 2000;
+      expect(await runSyncPass(aliceDeps)).toBe('synced');
+      const synced = await store.get('player-lists', 'alice', 'alice-l1');
+      expect(synced?.version).toBe(2);
+      expect(synced?.name).toBe('A'.repeat(MAX_NAME_LENGTH));
+      expect((synced?.data as { players: Array<{ name: string }> }).players[0].name).toBe(
+        'Surviving Offline Edit'
+      );
+      expect(synced?.updatedAt).toBe(new Date(T0 + 500).toISOString());
+    } finally {
       if (savedWindow) Object.defineProperty(globals, 'window', savedWindow);
       else delete globals.window;
       if (savedLocalStorage) Object.defineProperty(globals, 'localStorage', savedLocalStorage);

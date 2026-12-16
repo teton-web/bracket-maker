@@ -1,5 +1,6 @@
 import type { PlayerList } from '@/types/tournament';
 import { parseCsvRows, serializeCsv } from '@/lib/csv';
+import { normalizeNameInput } from '@/lib/validators';
 
 export interface ImportedPlayerList {
   name: string;
@@ -57,7 +58,7 @@ export function parseCSV(content: string): string[] {
 
   return rows
     .slice(startIndex)
-    .map((row) => row.join(',').trim())
+    .map((row) => normalizeNameInput(row.join(',')))
     .filter((name) => name.length > 0);
 }
 
@@ -66,23 +67,28 @@ export function parseCSV(content: string): string[] {
  */
 export function parseJSON(content: string): ImportedPlayerList {
   try {
-    const parsed = JSON.parse(content) as ImportedPlayerList;
-    
+    const parsed = JSON.parse(content) as Partial<ImportedPlayerList> | null;
+
     // Validate structure
-    if (!parsed.name || typeof parsed.name !== 'string') {
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || typeof parsed.name !== 'string') {
       throw new Error('Invalid JSON: missing or invalid "name" field');
     }
-    
+
+    const name = normalizeNameInput(parsed.name);
+    if (!name) {
+      throw new Error('Invalid JSON: missing or invalid "name" field');
+    }
+
     if (!Array.isArray(parsed.players)) {
       throw new Error('Invalid JSON: missing or invalid "players" array');
     }
-    
-    // Ensure all players are strings
-    parsed.players = parsed.players
-      .map((p) => String(p).trim())
+
+    // Ensure all players are strings and clamped to the shared name limit
+    const players = parsed.players
+      .map((p) => normalizeNameInput(String(p)))
       .filter((p) => p.length > 0);
-    
-    return parsed;
+
+    return { name, players };
   } catch (error) {
     if (error instanceof SyntaxError) {
       throw new Error('Invalid JSON format');

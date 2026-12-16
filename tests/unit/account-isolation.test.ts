@@ -7,7 +7,7 @@ import NewTournamentPage from '@/app/tournament/new/page';
 import { BackupRestoreModal } from '@/components/backup/BackupRestoreModal';
 import { Header } from '@/components/layout/Header';
 import { SyncProvider, useSync } from '@/components/sync/SyncProvider';
-import { TournamentProvider } from '@/contexts/TournamentContext';
+import { TournamentProvider, useTournament } from '@/contexts/TournamentContext';
 import { authClient } from '@/lib/auth/client';
 import type { BackupData } from '@/lib/backup';
 import { PLAYER_LISTS_STORAGE_KEY, STORAGE_KEY, storageKeyFor } from '@/lib/storage';
@@ -163,6 +163,11 @@ function installBrowserEnv() {
         return child;
       },
     };
+    if (tag.toLowerCase() === 'select') {
+      Object.defineProperty(node, 'options', {
+        get: () => node.childNodes ?? [],
+      });
+    }
     return node;
   };
 
@@ -695,5 +700,151 @@ describe('account-scoped new-tournament PlayerForm and Header backup file picker
     } finally {
       useSessionSpy.mockRestore();
     }
+  });
+
+  test('TournamentProvider falls back to in-memory state when window.localStorage throws SecurityError', async () => {
+    const env = installBrowserEnv();
+    activeCleanup = env.cleanup;
+
+    const win = globalThis.window as unknown as Record<string, unknown>;
+    Object.defineProperty(win, 'localStorage', {
+      configurable: true,
+      get() {
+        throw new DOMException('Storage access is denied.', 'SecurityError');
+      },
+    });
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      get() {
+        throw new DOMException('Storage access is denied.', 'SecurityError');
+      },
+    });
+
+    const session = createSessionController({ data: null, isPending: false });
+    let api!: ReturnType<typeof useTournament>;
+    function Probe() {
+      api = useTournament();
+      return null;
+    }
+
+    const root = createRoot(env.container);
+    await act(async () => {
+      root.render(
+        createElement(
+          PathnameContext.Provider,
+          { value: '/' },
+          createElement(TournamentProvider, { useSession: session.useSession }, createElement(Probe))
+        )
+      );
+    });
+
+    // Guest writes must not throw and must update in-memory state
+    let createdGuestId = '';
+    await act(async () => {
+      const created = api.createTournament(
+        'Memory Guest Cup',
+        [
+          { id: 'p1', name: 'Alice', seed: 1 },
+          { id: 'p2', name: 'Bob', seed: 2 },
+        ],
+        'single-elimination'
+      );
+      createdGuestId = created.id;
+    });
+    expect(api.tournaments.some((t) => t.id === createdGuestId)).toBe(true);
+
+    await act(async () => {
+      api.updateTournament({ ...api.tournaments[0], name: 'Memory Guest Cup Updated' });
+    });
+    expect(api.tournaments.find((t) => t.id === createdGuestId)?.name).toBe('Memory Guest Cup Updated');
+
+    // Account writes and applySyncedTournaments must also tolerate blocked localStorage
+    await act(async () => {
+      session.setSession({ data: { user: { id: 'alice' } }, isPending: false });
+    });
+
+    let createdAccountId = '';
+    await act(async () => {
+      const created = api.createTournament(
+        'Memory Account Cup',
+        [
+          { id: 'p1', name: 'Alice', seed: 1 },
+          { id: 'p2', name: 'Bob', seed: 2 },
+        ],
+        'single-elimination'
+      );
+      createdAccountId = created.id;
+    });
+    expect(api.tournaments.some((t) => t.id === createdAccountId)).toBe(true);
+
+    let applied = true;
+    await act(async () => {
+      applied = api.applySyncedTournaments({ upsert: [], remove: [] }, 'alice');
+    });
+    expect(applied).toBe(false);
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  test('NewTournamentPage tolerates a stored list with players: [{}] without throwing or dropping raw storage', async () => {
+    const env = installBrowserEnv();
+    activeCleanup = env.cleanup;
+
+    const malformedList = {
+      id: 'bad-players-new-page',
+      name: 'Broken New Page Roster',
+      players: [{}],
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    };
+    env.storage.setItem(PLAYER_LISTS_STORAGE_KEY, JSON.stringify([malformedList]));
+
+    const store = createMemorySyncStore();
+    const session = createSessionController({ data: null, isPending: false });
+
+    const root = createRoot(env.container);
+    await act(async () => {
+      root.render(
+        createElement(
+          AppRouterContext.Provider,
+          { value: fakeRouter() },
+          createElement(
+            TournamentProvider,
+            { useSession: session.useSession },
+            createElement(
+              SyncProvider,
+              {
+                useSession: session.useSession,
+                createApi: (userId: string) =>
+                  inProcessApi({ getUserId: async () => userId, getStore: () => store }, userId),
+              },
+              createElement(NewTournamentPage)
+            )
+          )
+        )
+      );
+    });
+
+    const containerNode = env.container as unknown as InspectedNode;
+    const select = walkNodes(containerNode, (n) => n.tagName === 'SELECT')[0];
+    if (select) {
+      await act(async () => {
+        const onChange = reactPropsOf(select)?.onChange as
+          | ((e: { target: { value: string } }) => void)
+          | undefined;
+        onChange?.({ target: { value: 'bad-players-new-page' } });
+      });
+    }
+
+    const rawStored = JSON.parse(env.storage.getItem(PLAYER_LISTS_STORAGE_KEY) ?? '[]') as Array<{
+      id?: string;
+    }>;
+    expect(rawStored.some((entry) => entry.id === 'bad-players-new-page')).toBe(true);
+
+    await act(async () => {
+      root.unmount();
+    });
   });
 });

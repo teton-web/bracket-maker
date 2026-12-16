@@ -4,6 +4,7 @@ import { useState } from 'react';
 import { v4 as uuidv4 } from 'uuid';
 import type { Player } from '@/types/tournament';
 import { cn } from '@/lib/utils';
+import { MAX_NAME_LENGTH, clampName, normalizeNameInput } from '@/lib/validators';
 
 interface PlayerFormProps {
   onAdd: (player: Player) => boolean | void;
@@ -14,11 +15,12 @@ export function PlayerForm({ onAdd }: PlayerFormProps) {
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name.trim()) return;
+    const trimmed = normalizeNameInput(name);
+    if (!trimmed) return;
 
     const player: Player = {
       id: uuidv4(),
-      name: name.trim(),
+      name: trimmed,
       seed: 0, // Will be set by PlayerList
     };
 
@@ -31,7 +33,8 @@ export function PlayerForm({ onAdd }: PlayerFormProps) {
       <input
         type="text"
         value={name}
-        onChange={(e) => setName(e.target.value)}
+        onChange={(e) => setName(clampName(e.target.value))}
+        maxLength={MAX_NAME_LENGTH}
         placeholder="Enter player name"
         className={cn(
           'min-w-0 flex-1 rounded border border-gray-300 px-4 py-2',

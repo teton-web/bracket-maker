@@ -35,7 +35,7 @@ import {
   serializeTournament,
   tournamentsFromRecords,
 } from '@/lib/sync/local-data';
-import { MAX_PLAYER_LIST_PLAYERS } from '@/lib/validators';
+import { MAX_NAME_LENGTH, MAX_PLAYER_LIST_PLAYERS } from '@/lib/validators';
 import type { SyncSummary } from '@/lib/sync/types';
 import { depsFor, inProcessApi, playerListData, tournamentData } from './helpers/sync';
 
@@ -157,6 +157,42 @@ describe('noteLocalChanges', () => {
     const reEditedToB = { ...base, changes: { a: { at: T0 + 40, hash: hashRecord(b) } } };
     const withPendingRevert = { ...uploadedB, changes: { a: { at: T0 + 20, hash: hashRecord(a) } } };
     expect(mergeConcurrentNotes(withPendingRevert, before, reEditedToB).changes).toEqual({});
+  });
+
+  test('keeps legacy tracked and change hashes aligned with raw storage while legacyHash is present', () => {
+    const unclamped = tournamentData('a', 'A'.repeat(MAX_NAME_LENGTH + 30));
+    const clamped = tournamentData('a', 'A'.repeat(MAX_NAME_LENGTH));
+    const base = tracked({ a: { version: 2, createdAt: C0, data: unclamped } });
+
+    const afterLegacyRead = noteLocalChanges(
+      base,
+      [{ id: 'a', data: clamped, legacyHash: hashRecord(unclamped) }],
+      T0 + 10
+    );
+    expect(afterLegacyRead.changes).toEqual({});
+    expect(afterLegacyRead.tracked.a).toEqual({
+      version: 2,
+      createdAt: C0,
+      hash: hashRecord(unclamped),
+    });
+
+    const editedRaw = tournamentData('a', 'B'.repeat(MAX_NAME_LENGTH + 30));
+    const editedClamped = tournamentData('a', 'B'.repeat(MAX_NAME_LENGTH));
+    const withQueuedEdit = {
+      ...base,
+      changes: { a: { at: T0 + 5, hash: hashRecord(editedRaw) } },
+    };
+    const afterQueuedLegacyRead = noteLocalChanges(
+      withQueuedEdit,
+      [{ id: 'a', data: editedClamped, legacyHash: hashRecord(editedRaw) }],
+      T0 + 20,
+      undefined,
+      { preserveExistingOnly: true }
+    );
+    expect(afterQueuedLegacyRead.changes.a).toEqual({
+      at: T0 + 5,
+      hash: hashRecord(editedRaw),
+    });
   });
 });
 
@@ -1790,6 +1826,217 @@ describe('two devices through the sync API', () => {
     expect(pass2.outcome).toBe('needs-attention');
     for (let i = 0; i < count; i++) {
       expect(getCounts.get(`bad-${i}`)).toBe(1);
+    }
+  });
+
+  test('server clamping on PUT from an older client causes no re-upload loop and converges with newer clients', async () => {
+    const { clock, store, laptop, phone } = setup();
+
+    // Simulate an older client sending unclamped names directly via PUT
+    const overTournament = tournamentData('t-old-client', 'T'.repeat(MAX_NAME_LENGTH + 70), {
+      players: [
+        { id: 'p1', name: `${'P'.repeat(MAX_NAME_LENGTH - 1)}😀end`, seed: 1 },
+        { id: 'p2', name: 'Bob', seed: 2 },
+      ],
+    });
+    laptop.write('t-old-client', overTournament);
+
+    let putCalls = 0;
+    let getCalls = 0;
+    const countingLaptopApi: SyncApi = {
+      ...laptop.api,
+      put: async (...args) => {
+        putCalls++;
+        return laptop.api.put(...args);
+      },
+      get: async (...args) => {
+        getCalls++;
+        return laptop.api.get(...args);
+      },
+    };
+
+    expect(await laptop.sync({ api: countingLaptopApi })).toBe('synced');
+    expect(putCalls).toBe(1);
+    expect(getCalls).toBe(0);
+
+    // Server stored the clamped copy
+    const stored = await store.get('tournaments', 'alice', 't-old-client');
+    expect(stored?.version).toBe(1);
+    expect(stored?.name).toBe('T'.repeat(MAX_NAME_LENGTH));
+    expect((stored?.data as { name: string }).name).toBe('T'.repeat(MAX_NAME_LENGTH));
+    expect((stored?.data as { players: Array<{ name: string }> }).players[0].name).toBe(
+      'P'.repeat(MAX_NAME_LENGTH - 1)
+    );
+
+    // Subsequent passes on the older client do NOT re-upload or conflict
+    clock.now += 1000;
+    expect(await laptop.sync({ api: countingLaptopApi })).toBe('synced');
+    expect(putCalls).toBe(1);
+    expect(getCalls).toBe(0);
+    expect((await store.get('tournaments', 'alice', 't-old-client'))?.version).toBe(1);
+
+    // A newer client pulls the clamped record and settles with zero follow-up requests
+    let phonePuts = 0;
+    let phoneGets = 0;
+    const countingPhoneApi: SyncApi = {
+      ...phone.api,
+      put: async (...args) => {
+        phonePuts++;
+        return phone.api.put(...args);
+      },
+      get: async (...args) => {
+        phoneGets++;
+        return phone.api.get(...args);
+      },
+    };
+    expect(await phone.sync({ api: countingPhoneApi })).toBe('synced');
+    expect(phoneGets).toBe(1);
+    expect(phonePuts).toBe(0);
+    expect(phone.name('t-old-client')).toBe('T'.repeat(MAX_NAME_LENGTH));
+
+    clock.now += 1000;
+    expect(await phone.sync({ api: countingPhoneApi })).toBe('synced');
+    expect(phoneGets).toBe(1);
+    expect(phonePuts).toBe(0);
+  });
+
+  test('downloading legacy cloud records with over-long names clamps them on apply without rejecting or looping', async () => {
+    const globals = globalThis as unknown as Record<string, unknown>;
+    const savedWindow = Object.getOwnPropertyDescriptor(globals, 'window');
+    const savedLocalStorage = Object.getOwnPropertyDescriptor(globals, 'localStorage');
+    const map = new Map<string, string>();
+    const fakeStorage: Storage = {
+      getItem: (key) => map.get(key) ?? null,
+      setItem: (key, value) => {
+        map.set(key, String(value));
+      },
+      removeItem: (key) => {
+        map.delete(key);
+      },
+      clear: () => {
+        map.clear();
+      },
+      get length() {
+        return map.size;
+      },
+      key: (index) => [...map.keys()][index] ?? null,
+    };
+    const winTarget = new EventTarget();
+    globals.localStorage = fakeStorage;
+    globals.window = {
+      localStorage: fakeStorage,
+      addEventListener: winTarget.addEventListener.bind(winTarget),
+      removeEventListener: winTarget.removeEventListener.bind(winTarget),
+      dispatchEvent: winTarget.dispatchEvent.bind(winTarget),
+    };
+
+    try {
+      const store = createMemorySyncStore(() => new Date(T0));
+      // Seed cloud DB directly with pre-cap legacy records containing over-long names
+      const legacyCloudTournament = tournamentData('t-cloud-legacy', 'C'.repeat(MAX_NAME_LENGTH + 90), {
+        players: [
+          { id: 'p1', name: `${'A'.repeat(MAX_NAME_LENGTH - 1)}😀end`, seed: 1 },
+          { id: 'p2', name: 'Bob', seed: 2 },
+        ],
+      });
+      const legacyCloudList = {
+        ...playerListData('l-cloud-legacy', 'L'.repeat(MAX_NAME_LENGTH + 90)),
+        players: [{ name: 'P'.repeat(MAX_NAME_LENGTH + 40) }, { name: 'Ann' }],
+      };
+      await store.insert('tournaments', 'alice', {
+        id: legacyCloudTournament.id,
+        name: legacyCloudTournament.name.slice(0, MAX_NAME_LENGTH),
+        data: legacyCloudTournament,
+      });
+      await store.insert('player-lists', 'alice', {
+        id: legacyCloudList.id,
+        name: legacyCloudList.name.slice(0, MAX_NAME_LENGTH),
+        data: legacyCloudList,
+      });
+
+      const baseApi = inProcessApi({ getUserId: async () => 'alice', getStore: () => store }, 'alice');
+      const counts = { get: 0, put: 0 };
+      const api: SyncApi = {
+        ...baseApi,
+        get: async (c, id) => {
+          counts.get++;
+          return baseApi.get(c, id);
+        },
+        put: async (c, id, data, base, editedAt) => {
+          counts.put++;
+          return baseApi.put(c, id, data, base, editedAt);
+        },
+      };
+
+      const tournamentItems = new Map<string, unknown>();
+      const localTournaments: LocalCollection = {
+        read: () => [...tournamentItems].map(([id, data]) => ({ id, data })),
+        apply({ upsert, remove }) {
+          const { tournaments: valid, rejected } = tournamentsFromRecords(upsert);
+          for (const t of valid) tournamentItems.set(t.id, serializeTournament(t));
+          for (const id of remove) tournamentItems.delete(id);
+          return { rejected, saved: true };
+        },
+      };
+      const localLists = localPlayerListsFor('alice');
+
+      // Pass 1 downloads and clamps both legacy cloud records without rejection
+      const tPass1 = await syncCollection({
+        collection: 'tournaments',
+        api,
+        local: localTournaments,
+        state: emptyCollectionState(),
+        now: () => T0 + 1000,
+        shouldUpload: () => true,
+      });
+      const lPass1 = await syncCollection({
+        collection: 'player-lists',
+        api,
+        local: localLists,
+        state: emptyCollectionState(),
+        now: () => T0 + 1000,
+        shouldUpload: () => true,
+      });
+
+      expect(tPass1.outcome).toBe('synced');
+      expect(lPass1.outcome).toBe('synced');
+      expect(tPass1.state.rejected).toBeUndefined();
+      expect(lPass1.state.rejected).toBeUndefined();
+      expect(counts).toEqual({ get: 2, put: 0 });
+
+      const downloadedT = tournamentItems.get('t-cloud-legacy') as { name: string; players: Array<{ name: string }> };
+      expect(downloadedT.name).toBe('C'.repeat(MAX_NAME_LENGTH));
+      expect(downloadedT.players[0].name).toBe('A'.repeat(MAX_NAME_LENGTH - 1));
+
+      const downloadedL = localLists.read()[0]?.data as { name: string; players: Array<{ name: string }> };
+      expect(downloadedL.name).toBe('L'.repeat(MAX_NAME_LENGTH));
+      expect(downloadedL.players[0].name).toBe('P'.repeat(MAX_NAME_LENGTH));
+
+      // Pass 2 does nothing: no re-download, no re-upload, no dirty state
+      const tPass2 = await syncCollection({
+        collection: 'tournaments',
+        api,
+        local: localTournaments,
+        state: tPass1.state,
+        now: () => T0 + 2000,
+        shouldUpload: () => true,
+      });
+      const lPass2 = await syncCollection({
+        collection: 'player-lists',
+        api,
+        local: localLists,
+        state: lPass1.state,
+        now: () => T0 + 2000,
+        shouldUpload: () => true,
+      });
+      expect(tPass2.outcome).toBe('synced');
+      expect(lPass2.outcome).toBe('synced');
+      expect(counts).toEqual({ get: 2, put: 0 });
+    } finally {
+      if (savedWindow) Object.defineProperty(globals, 'window', savedWindow);
+      else delete globals.window;
+      if (savedLocalStorage) Object.defineProperty(globals, 'localStorage', savedLocalStorage);
+      else delete globals.localStorage;
     }
   });
 });
