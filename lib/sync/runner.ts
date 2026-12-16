@@ -9,6 +9,7 @@ import {
   type CollectionSyncState,
   type ForeignContent,
   type LocalItem,
+  type RejectedRemote,
   type Revision,
   type SyncAction,
 } from '@/lib/sync/engine';
@@ -134,15 +135,12 @@ export async function syncCollection(input: SyncCollectionInput): Promise<{ stat
   refreshNotes(planned, plannedInvalidIds);
 
   const remoteById = new Map(listed.value.map((record) => [record.id, record]));
+  const rejectedMap = new Map<string, RejectedRemote>();
   if (state.rejected) {
-    const remainingRejected = Object.fromEntries(
-      Object.entries(state.rejected).filter(([id]) => remoteById.has(id))
-    );
-    if (Object.keys(remainingRejected).length !== Object.keys(state.rejected).length) {
-      const nextState = { ...state };
-      if (Object.keys(remainingRejected).length > 0) nextState.rejected = remainingRejected;
-      else delete nextState.rejected;
-      state = nextState;
+    for (const [id, entry] of Object.entries(state.rejected)) {
+      if (remoteById.has(id)) {
+        rejectedMap.set(id, entry);
+      }
     }
   }
 
@@ -156,6 +154,24 @@ export async function syncCollection(input: SyncCollectionInput): Promise<{ stat
     invalidLocalIds: plannedInvalidIds,
     readerVersion,
   });
+
+  // Track rejected revisions in the pass-owned map during action execution and
+  // materialize them onto `state` once at exit to keep bookkeeping linear.
+  if (state.rejected) {
+    const nextState = { ...state };
+    delete nextState.rejected;
+    state = nextState;
+  }
+
+  const withRejected = (current: CollectionSyncState): CollectionSyncState => {
+    if (rejectedMap.size === 0) {
+      if (!current.rejected) return current;
+      const nextState = { ...current };
+      delete nextState.rejected;
+      return nextState;
+    }
+    return { ...current, rejected: Object.fromEntries(rejectedMap) };
+  };
   const remoteIds = new Set(remoteById.keys());
   const hasSkippedInvalid = [...plannedInvalidIds].some(
     (id) =>
@@ -175,32 +191,20 @@ export async function syncCollection(input: SyncCollectionInput): Promise<{ stat
   };
 
   const clearRejected = (id: string) => {
-    if (!state.rejected?.[id]) return;
-    const remaining = { ...state.rejected };
-    delete remaining[id];
-    const nextState = { ...state };
-    if (Object.keys(remaining).length > 0) nextState.rejected = remaining;
-    else delete nextState.rejected;
-    state = nextState;
+    rejectedMap.delete(id);
   };
 
   const track = (id: string, revision: Revision, hash: string) => {
     const tracked = { ...state.tracked, [id]: { ...revisionOf(revision), hash } };
     const changes = { ...state.changes };
     if (localHash(id) === hash || changes[id]?.hash === hash) delete changes[id];
-    const nextState: CollectionSyncState = {
+    rejectedMap.delete(id);
+    state = {
       ...state,
       tracked,
       changes,
       pending: state.pending.filter((pendingId) => pendingId !== id),
     };
-    if (nextState.rejected?.[id]) {
-      const remaining = { ...nextState.rejected };
-      delete remaining[id];
-      if (Object.keys(remaining).length > 0) nextState.rejected = remaining;
-      else delete nextState.rejected;
-    }
-    state = nextState;
   };
 
   const forget = (id: string) => {
@@ -213,13 +217,7 @@ export async function syncCollection(input: SyncCollectionInput): Promise<{ stat
 
   const recordRejected = (id: string, revision: Revision) => {
     forget(id);
-    state = {
-      ...state,
-      rejected: {
-        ...(state.rejected ?? {}),
-        [id]: { ...revisionOf(revision), readerVersion },
-      },
-    };
+    rejectedMap.set(id, { ...revisionOf(revision), readerVersion });
   };
 
   /**
@@ -333,7 +331,7 @@ export async function syncCollection(input: SyncCollectionInput): Promise<{ stat
 
   let outcome: SyncOutcome = 'synced';
   for (const action of actions) {
-    if (!active()) return { state, outcome: 'cancelled' };
+    if (!active()) return { state: withRejected(state), outcome: 'cancelled' };
     refreshNotes(local.read(), readInvalidIds());
     const result = await run(action);
     if (result === 'synced') continue;
@@ -347,10 +345,14 @@ export async function syncCollection(input: SyncCollectionInput): Promise<{ stat
   if (outcome === 'synced' && hasSkippedInvalid) {
     outcome = 'error';
   }
-  const hasActiveRejected = Object.entries(state.rejected ?? {}).some(([id, entry]) => {
+  let hasActiveRejected = false;
+  for (const [id, entry] of rejectedMap) {
     const server = remoteById.get(id);
-    return server ? isRejectedRevision(entry, server, readerVersion) : false;
-  });
+    if (server && isRejectedRevision(entry, server, readerVersion)) {
+      hasActiveRejected = true;
+      break;
+    }
+  }
   if (outcome === 'synced' && hasActiveRejected) {
     outcome = 'needs-attention';
   }
@@ -358,5 +360,5 @@ export async function syncCollection(input: SyncCollectionInput): Promise<{ stat
     const noted = input.readNotes?.();
     if (noted) state = mergeConcurrentNotes(state, input.state, noted);
   }
-  return { state, outcome };
+  return { state: withRejected(state), outcome };
 }

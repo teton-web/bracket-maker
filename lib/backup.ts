@@ -226,17 +226,21 @@ function recordRestoredChanges(
     ) => {
       let state = meta.collections[collection];
       const restoredIds = new Set(items.map((item) => item.id));
-      if (state.localOnly.some((id) => restoredIds.has(id))) {
+      const restoredLocalOnly = state.localOnly.filter((id) => restoredIds.has(id));
+      if (restoredLocalOnly.length > 0) {
         state = {
           ...state,
           localOnly: state.localOnly.filter((id) => !restoredIds.has(id)),
         };
-      }
-      if (state.legacyDeclined?.some((id) => restoredIds.has(id))) {
-        const remaining = state.legacyDeclined.filter((id) => !restoredIds.has(id));
-        state = { ...state };
-        if (remaining.length > 0) state.legacyDeclined = remaining;
-        else delete state.legacyDeclined;
+        // Earlier builds recorded declined legacy ids only in `localOnly` under
+        // `importChoice === 'imported'`; preserve their owner marker in `legacyDeclined`
+        // before clearing `localOnly` so the restored copy can still sync.
+        if (meta.importChoice === 'imported') {
+          state = {
+            ...state,
+            legacyDeclined: [...new Set([...(state.legacyDeclined ?? []), ...restoredLocalOnly])],
+          };
+        }
       }
       const created = items.map((item) => item.id).filter((id) => !state.tracked[id]);
       state = notePendingCreates(state, created);

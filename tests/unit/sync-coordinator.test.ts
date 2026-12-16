@@ -14,6 +14,7 @@ import { emptyCollectionState } from '@/lib/sync/engine';
 import { hashRecord } from '@/lib/sync/hash';
 import { createMemorySyncStore } from '@/lib/sync/memory-store';
 import {
+  contentHeldByOtherUsers,
   emptySyncMeta,
   hiddenGuestIdsForUser,
   idsOwnedByOtherUsers,
@@ -22,7 +23,12 @@ import {
   syncMetaKey,
   type MetaStorage,
 } from '@/lib/sync/meta';
-import { migrateLegacyAccountStorage, serializeTournament, tournamentsFromRecords } from '@/lib/sync/local-data';
+import {
+  localPlayerListsFor,
+  migrateLegacyAccountStorage,
+  serializeTournament,
+  tournamentsFromRecords,
+} from '@/lib/sync/local-data';
 import { storageKeyFor } from '@/lib/storage';
 import type { LocalCollection, SyncApi } from '@/lib/sync/runner';
 import type { SyncCollection } from '@/lib/sync/types';
@@ -1186,5 +1192,232 @@ describe('guest edits and pending record ownership', () => {
     expect(await runSyncPass(countingAlice)).toBe('needs-attention');
     expect(getCalls.get('tournaments/t-bad')).toBe(1);
     expect(b.account('alice').lists.has('l-second')).toBe(true);
+  });
+
+  test('treats older-build legacy declines stored only in localOnly under importChoice imported as owned by the declining account while keeping ordinary guest records eligible', async () => {
+    const store = createMemorySyncStore(() => new Date(clock.now));
+    const b = scopedBrowser();
+
+    const legacyTournament = tournamentData('legacy-old-t1', 'Alice Earlier Declined Cup');
+    const guestTournament = tournamentData('guest-t1', 'Unrelated Guest Cup');
+    const legacyList = playerListData('legacy-old-l1', 'Alice Earlier Declined Roster');
+    const guestList = playerListData('guest-l1', 'Unrelated Guest Roster');
+
+    b.guest.tournaments.set('legacy-old-t1', legacyTournament);
+    b.guest.tournaments.set('guest-t1', guestTournament);
+    b.guest.lists.set('legacy-old-l1', legacyList);
+    b.guest.lists.set('guest-l1', guestList);
+
+    // State produced by earlier builds before legacyDeclined existed: importChoice was
+    // 'imported', and declining a legacyPending item wrote its id only into localOnly.
+    const aliceMeta = emptySyncMeta();
+    aliceMeta.importChoice = 'imported';
+    aliceMeta.collections.tournaments.localOnly = ['legacy-old-t1'];
+    aliceMeta.collections['player-lists'].localOnly = ['legacy-old-l1'];
+    saveSyncMeta(b.storage, 'alice', aliceMeta);
+
+    // Alice still sees her own locally kept legacy records
+    expect(hiddenGuestIdsForUser(b.storage, 'alice', 'tournaments').has('legacy-old-t1')).toBe(false);
+    expect(hiddenGuestIdsForUser(b.storage, 'alice', 'player-lists').has('legacy-old-l1')).toBe(false);
+
+    // Bob's foreign-record checks exclude Alice's older-build declined legacy records,
+    // while keeping unrelated ordinary guest records visible and eligible.
+    expect(idsOwnedByOtherUsers(b.storage, 'bob', 'tournaments').has('legacy-old-t1')).toBe(true);
+    expect(idsOwnedByOtherUsers(b.storage, 'bob', 'tournaments').has('guest-t1')).toBe(false);
+    expect(idsOwnedByOtherUsers(b.storage, 'bob', 'player-lists').has('legacy-old-l1')).toBe(true);
+    expect(idsOwnedByOtherUsers(b.storage, 'bob', 'player-lists').has('guest-l1')).toBe(false);
+
+    expect(hiddenGuestIdsForUser(b.storage, 'bob', 'tournaments').has('legacy-old-t1')).toBe(true);
+    expect(hiddenGuestIdsForUser(b.storage, 'bob', 'tournaments').has('guest-t1')).toBe(false);
+    expect(hiddenGuestIdsForUser(b.storage, 'bob', 'player-lists').has('legacy-old-l1')).toBe(true);
+    expect(hiddenGuestIdsForUser(b.storage, 'bob', 'player-lists').has('guest-l1')).toBe(false);
+
+    const heldTournaments = contentHeldByOtherUsers(b.storage, 'bob', 'tournaments');
+    const heldLists = contentHeldByOtherUsers(b.storage, 'bob', 'player-lists');
+    expect(heldTournaments('legacy-old-t1', hashRecord(legacyTournament))).toBe('unsynced');
+    expect(heldTournaments('guest-t1', hashRecord(guestTournament))).toBeNull();
+    expect(heldLists('legacy-old-l1', hashRecord(legacyList))).toBe('unsynced');
+    expect(heldLists('guest-l1', hashRecord(guestList))).toBeNull();
+
+    const bob = b.tab(store, 'bob');
+    expect(importCandidateIds(bob, 'tournaments')).toEqual(['guest-t1']);
+    expect(importCandidateIds(bob, 'player-lists')).toEqual(['guest-l1']);
+    expect(importOffer(bob)).toEqual({ tournaments: 1, playerLists: 1 });
+    expect(importAll(bob)).toBe(true);
+    expect(await runSyncPass(bob)).toBe('synced');
+
+    expect(await store.get('tournaments', 'bob', 'legacy-old-t1')).toBeNull();
+    expect(await store.get('player-lists', 'bob', 'legacy-old-l1')).toBeNull();
+    expect(nameOf((await store.get('tournaments', 'bob', 'guest-t1'))?.data)).toBe('Unrelated Guest Cup');
+    expect(nameOf((await store.get('player-lists', 'bob', 'guest-l1'))?.data)).toBe('Unrelated Guest Roster');
+
+    // Ordinary guest records kept local under importChoice === 'declined' remain eligible for other accounts
+    const bOrdinary = scopedBrowser();
+    bOrdinary.guest.tournaments.set('ordinary-guest', tournamentData('ordinary-guest', 'Ordinary Guest Cup'));
+    const carolMeta = emptySyncMeta();
+    carolMeta.importChoice = 'declined';
+    carolMeta.collections.tournaments.localOnly = ['ordinary-guest'];
+    saveSyncMeta(bOrdinary.storage, 'carol', carolMeta);
+
+    expect(idsOwnedByOtherUsers(bOrdinary.storage, 'dave', 'tournaments').has('ordinary-guest')).toBe(false);
+    expect(hiddenGuestIdsForUser(bOrdinary.storage, 'dave', 'tournaments').has('ordinary-guest')).toBe(false);
+    expect(importCandidateIds(bOrdinary.tab(store, 'dave'), 'tournaments')).toEqual(['ordinary-guest']);
+  });
+
+  test('retains rejected cloud revisions in memory per user across passes when saving sync metadata throws', async () => {
+    const globals = globalThis as unknown as Record<string, unknown>;
+    const savedWindow = Object.getOwnPropertyDescriptor(globals, 'window');
+    const savedLocalStorage = Object.getOwnPropertyDescriptor(globals, 'localStorage');
+
+    const data = new Map<string, string>();
+    const metaKey = syncMetaKey('alice');
+    let failMetaWrites = true;
+    const throwingStorage: Storage = {
+      getItem: (key: string) => data.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        if (failMetaWrites && key === metaKey) {
+          throw new DOMException('The quota has been exceeded.', 'QuotaExceededError');
+        }
+        data.set(key, String(value));
+      },
+      removeItem: (key: string) => {
+        data.delete(key);
+      },
+      clear: () => {
+        data.clear();
+      },
+      get length() {
+        return data.size;
+      },
+      key: (index: number) => [...data.keys()][index] ?? null,
+    };
+
+    const winTarget = new EventTarget();
+    globals.localStorage = throwingStorage;
+    globals.window = {
+      localStorage: throwingStorage,
+      addEventListener: winTarget.addEventListener.bind(winTarget),
+      removeEventListener: winTarget.removeEventListener.bind(winTarget),
+      dispatchEvent: winTarget.dispatchEvent.bind(winTarget),
+    };
+
+    const originalConsoleError = console.error;
+    console.error = () => {};
+
+    try {
+      const store = createMemorySyncStore(() => new Date(clock.now));
+      const overCapRoster = {
+        ...playerListData('l-over', 'Oversized Cloud Roster'),
+        players: Array.from({ length: MAX_PLAYER_LIST_PLAYERS + 1 }, (_, i) => ({ name: `Player ${i + 1}` })),
+      };
+      const sibling1 = playerListData('l-good-1', 'Valid Sibling 1');
+      await store.insert('player-lists', 'alice', {
+        id: 'l-over',
+        name: overCapRoster.name,
+        data: overCapRoster,
+      });
+      await store.insert('player-lists', 'alice', {
+        id: 'l-good-1',
+        name: sibling1.name,
+        data: sibling1,
+      });
+
+      const baseApi = inProcessApi({ getUserId: async () => 'alice', getStore: () => store }, 'alice');
+      const getCounts = new Map<string, number>();
+      const countingApi: SyncApi = {
+        ...baseApi,
+        get: async (collection, id) => {
+          const key = `${collection}/${id}`;
+          getCounts.set(key, (getCounts.get(key) ?? 0) + 1);
+          return baseApi.get(collection, id);
+        },
+      };
+
+      const emptyTournaments: LocalCollection = {
+        read: () => [],
+        apply: () => ({ rejected: [], saved: true }),
+      };
+
+      const makeDeps = (): SyncSessionDeps => ({
+        storage: throwingStorage,
+        userId: 'alice',
+        api: countingApi,
+        locals: {
+          tournaments: emptyTournaments,
+          'player-lists': localPlayerListsFor('alice'),
+        },
+        guestLocals: {
+          tournaments: { read: () => [] },
+          'player-lists': { read: () => [] },
+        },
+        baseline: { tournaments: new Set(), 'player-lists': new Set() },
+        now: () => clock.now,
+        isActive: () => true,
+        withLock: (pass) => pass(),
+      });
+
+      // Pass 1: meta persistence throws, over-cap roster is fetched once and rejected, sibling syncs
+      expect(await runSyncPass(makeDeps())).toBe('needs-attention');
+      expect(getCounts.get('player-lists/l-over')).toBe(1);
+      expect(throwingStorage.getItem(metaKey)).toBeNull();
+      expect(localPlayerListsFor('alice').read().map((item) => item.id)).toEqual(['l-good-1']);
+
+      // Pass 2: meta persistence still throws; over-cap roster is NOT re-fetched and a new cloud sibling still syncs
+      clock.now += 1000;
+      const sibling2 = playerListData('l-good-2', 'Valid Sibling 2');
+      await store.insert('player-lists', 'alice', {
+        id: 'l-good-2',
+        name: sibling2.name,
+        data: sibling2,
+      });
+      expect(await runSyncPass(makeDeps())).toBe('needs-attention');
+      expect(getCounts.get('player-lists/l-over')).toBe(1);
+      expect(localPlayerListsFor('alice').read().map((item) => item.id).sort()).toEqual(['l-good-1', 'l-good-2']);
+
+      // Pass 3: meta persistence still throws; over-cap roster is still NOT re-fetched and a local sibling uploads
+      clock.now += 1000;
+      const sibling3 = playerListData('l-good-3', 'Local Sibling 3');
+      const currentLists = localPlayerListsFor('alice').read().map((item) => item.data);
+      throwingStorage.setItem(storageKeyFor('player-lists', 'alice'), JSON.stringify([...currentLists, sibling3]));
+      expect(await runSyncPass(makeDeps())).toBe('needs-attention');
+      expect(getCounts.get('player-lists/l-over')).toBe(1);
+      expect(nameOf((await store.get('player-lists', 'alice', 'l-good-3'))?.data)).toBe('Local Sibling 3');
+
+      // Another user on the same storage does not inherit Alice's in-memory rejected entry for the same id
+      const bobValid = playerListData('l-over', 'Bob Valid Roster');
+      await store.insert('player-lists', 'bob', { id: 'l-over', name: bobValid.name, data: bobValid });
+      const bobDeps: SyncSessionDeps = {
+        storage: throwingStorage,
+        userId: 'bob',
+        api: inProcessApi({ getUserId: async () => 'bob', getStore: () => store }, 'bob'),
+        locals: {
+          tournaments: emptyTournaments,
+          'player-lists': localPlayerListsFor('bob'),
+        },
+        guestLocals: {
+          tournaments: { read: () => [] },
+          'player-lists': { read: () => [] },
+        },
+        baseline: { tournaments: new Set(), 'player-lists': new Set() },
+        now: () => clock.now,
+        isActive: () => true,
+        withLock: (pass) => pass(),
+      };
+      expect(await runSyncPass(bobDeps)).toBe('synced');
+      expect(localPlayerListsFor('bob').read().map((item) => item.id)).toEqual(['l-over']);
+
+      // Once storage accepts writes again, rejected metadata persists normally
+      failMetaWrites = false;
+      clock.now += 1000;
+      expect(await runSyncPass(makeDeps())).toBe('needs-attention');
+      expect(getCounts.get('player-lists/l-over')).toBe(1);
+      expect(loadSyncMeta(throwingStorage, 'alice').collections['player-lists'].rejected?.['l-over']).toBeDefined();
+    } finally {
+      console.error = originalConsoleError;
+      if (savedWindow) Object.defineProperty(globals, 'window', savedWindow);
+      else delete globals.window;
+      if (savedLocalStorage) Object.defineProperty(globals, 'localStorage', savedLocalStorage);
+      else delete globals.localStorage;
+    }
   });
 });

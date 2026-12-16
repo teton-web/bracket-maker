@@ -3,9 +3,11 @@
 import { useEffect, useState, useRef } from 'react';
 import Link from 'next/link';
 import Image from 'next/image';
+import { usePathname } from 'next/navigation';
 import { motion, AnimatePresence } from 'framer-motion';
 import { toast } from 'sonner';
 import { useTournament } from '@/contexts/TournamentContext';
+import { isSharePath } from '@/lib/share/privacy';
 import { cn } from '@/lib/utils';
 import { downloadBackup, parseBackupFile, readFileAsText, type BackupData } from '@/lib/backup';
 import { BackupRestoreModal } from '@/components/backup/BackupRestoreModal';
@@ -15,6 +17,8 @@ import { SyncStatusBadge } from '@/components/sync/SyncStatusBadge';
 import { useSync } from '@/components/sync/SyncProvider';
 
 export function Header() {
+  const pathname = usePathname();
+  const sharePage = isSharePath(pathname);
   const { currentTournament } = useTournament();
   const { userId, isSessionPending } = useSync();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -29,13 +33,21 @@ export function Header() {
   const readTokenRef = useRef(0);
   const importInitiatorRef = useRef<{ ownerId: string | null; epoch: number } | null>(null);
 
-  // Immediately drop any open confirmation if the active account no longer matches
-  if (pendingBackup && pendingBackup.ownerId !== userId) {
+  // Immediately drop any open confirmation if on a share path or if the active account no longer matches
+  if (pendingBackup && (sharePage || pendingBackup.ownerId !== userId)) {
     setPendingBackup(null);
   }
 
   useEffect(() => {
     currentUserIdRef.current = userId;
+    if (sharePage) {
+      readTokenRef.current += 1;
+      importInitiatorRef.current = null;
+      if (fileInputRef.current) {
+        fileInputRef.current.value = '';
+      }
+      return;
+    }
     if (lastOwnerRef.current !== undefined && lastOwnerRef.current !== userId) {
       sessionEpochRef.current += 1;
       readTokenRef.current += 1;
@@ -57,7 +69,7 @@ export function Header() {
       }
       lastOwnerRef.current = userId;
     }
-  }, [userId, isSessionPending]);
+  }, [userId, isSessionPending, sharePage]);
 
   const navLinks = [
     { href: '/', label: 'Dashboard', icon: '🏠' },
@@ -68,6 +80,7 @@ export function Header() {
   ];
 
   const handleExportBackup = () => {
+    if (sharePage) return;
     try {
       downloadBackup(userId);
       toast.success('Backup downloaded successfully');
@@ -77,6 +90,7 @@ export function Header() {
   };
 
   const handleImportClick = () => {
+    if (sharePage) return;
     importInitiatorRef.current = {
       ownerId: userId,
       epoch: sessionEpochRef.current,
@@ -91,6 +105,7 @@ export function Header() {
     if (!file) return;
 
     if (
+      sharePage ||
       !initiator ||
       initiator.ownerId !== userId ||
       initiator.ownerId !== currentUserIdRef.current ||
@@ -203,43 +218,47 @@ export function Header() {
         <div className="hidden md:flex items-center gap-2">
           <ThemeToggle />
 
-          {/* Export button */}
-          <motion.button
-            whileHover={{ scale: 1.05 }}
-            whileTap={{ scale: 0.95 }}
-            onClick={handleExportBackup}
-            className={cn(
-              'cursor-pointer rounded-lg p-2.5 transition-all duration-200',
-              'text-[var(--text-muted)] hover:text-[var(--neon-cyan)]',
-              'hover:bg-white/5 border border-transparent hover:border-[var(--border-dim)]'
-            )}
-            aria-label="Export backup"
-            title="Export backup"
-          >
-            <svg className="h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2}
-                d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
-            </svg>
-          </motion.button>
-          
-          {/* Import button */}
-          <motion.button
-            whileHover={{ scale: 1.05 }}
-            whileTap={{ scale: 0.95 }}
-            onClick={handleImportClick}
-            className={cn(
-              'cursor-pointer rounded-lg p-2.5 transition-all duration-200',
-              'text-[var(--text-muted)] hover:text-[var(--neon-cyan)]',
-              'hover:bg-white/5 border border-transparent hover:border-[var(--border-dim)]'
-            )}
-            aria-label="Import backup"
-            title="Import backup"
-          >
-            <svg className="h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2}
-                d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12" />
-            </svg>
-          </motion.button>
+          {!sharePage && (
+            <>
+              {/* Export button */}
+              <motion.button
+                whileHover={{ scale: 1.05 }}
+                whileTap={{ scale: 0.95 }}
+                onClick={handleExportBackup}
+                className={cn(
+                  'cursor-pointer rounded-lg p-2.5 transition-all duration-200',
+                  'text-[var(--text-muted)] hover:text-[var(--neon-cyan)]',
+                  'hover:bg-white/5 border border-transparent hover:border-[var(--border-dim)]'
+                )}
+                aria-label="Export backup"
+                title="Export backup"
+              >
+                <svg className="h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2}
+                    d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
+                </svg>
+              </motion.button>
+
+              {/* Import button */}
+              <motion.button
+                whileHover={{ scale: 1.05 }}
+                whileTap={{ scale: 0.95 }}
+                onClick={handleImportClick}
+                className={cn(
+                  'cursor-pointer rounded-lg p-2.5 transition-all duration-200',
+                  'text-[var(--text-muted)] hover:text-[var(--neon-cyan)]',
+                  'hover:bg-white/5 border border-transparent hover:border-[var(--border-dim)]'
+                )}
+                aria-label="Import backup"
+                title="Import backup"
+              >
+                <svg className="h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2}
+                    d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12" />
+                </svg>
+              </motion.button>
+            </>
+          )}
           
           {/* Current tournament badge */}
           {currentTournament && (
@@ -256,40 +275,44 @@ export function Header() {
 
         {/* Mobile Menu Button */}
         <div className="flex lg:hidden items-center gap-2">
-          <motion.button
-            whileHover={{ scale: 1.05 }}
-            whileTap={{ scale: 0.95 }}
-            onClick={handleExportBackup}
-            className={cn(
-              'rounded-lg p-2 transition-colors',
-              'text-[var(--text-muted)] hover:text-[var(--neon-cyan)]',
-              'hover:bg-white/5'
-            )}
-            aria-label="Export backup"
-            title="Export backup"
-          >
-            <svg className="h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2}
-                d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
-            </svg>
-          </motion.button>
-          <motion.button
-            whileHover={{ scale: 1.05 }}
-            whileTap={{ scale: 0.95 }}
-            onClick={handleImportClick}
-            className={cn(
-              'rounded-lg p-2 transition-colors',
-              'text-[var(--text-muted)] hover:text-[var(--neon-cyan)]',
-              'hover:bg-white/5'
-            )}
-            aria-label="Import backup"
-            title="Import backup"
-          >
-            <svg className="h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2}
-                d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12" />
-            </svg>
-          </motion.button>
+          {!sharePage && (
+            <>
+              <motion.button
+                whileHover={{ scale: 1.05 }}
+                whileTap={{ scale: 0.95 }}
+                onClick={handleExportBackup}
+                className={cn(
+                  'rounded-lg p-2 transition-colors',
+                  'text-[var(--text-muted)] hover:text-[var(--neon-cyan)]',
+                  'hover:bg-white/5'
+                )}
+                aria-label="Export backup"
+                title="Export backup"
+              >
+                <svg className="h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2}
+                    d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
+                </svg>
+              </motion.button>
+              <motion.button
+                whileHover={{ scale: 1.05 }}
+                whileTap={{ scale: 0.95 }}
+                onClick={handleImportClick}
+                className={cn(
+                  'rounded-lg p-2 transition-colors',
+                  'text-[var(--text-muted)] hover:text-[var(--neon-cyan)]',
+                  'hover:bg-white/5'
+                )}
+                aria-label="Import backup"
+                title="Import backup"
+              >
+                <svg className="h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2}
+                    d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12" />
+                </svg>
+              </motion.button>
+            </>
+          )}
           <motion.button
             whileHover={{ scale: 1.05 }}
             whileTap={{ scale: 0.95 }}
@@ -315,13 +338,15 @@ export function Header() {
       </div>
 
       {/* Hidden file input for backup import */}
-      <input
-        ref={fileInputRef}
-        type="file"
-        accept=".json"
-        onChange={handleFileSelect}
-        className="hidden"
-      />
+      {!sharePage && (
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept=".json"
+          onChange={handleFileSelect}
+          className="hidden"
+        />
+      )}
 
       {/* Mobile Menu */}
       <AnimatePresence>
@@ -384,7 +409,7 @@ export function Header() {
       </AnimatePresence>
 
       {/* Backup Restore Modal */}
-      {pendingBackup && pendingBackup.ownerId === userId && (
+      {!sharePage && pendingBackup && pendingBackup.ownerId === userId && (
         <BackupRestoreModal
           key={pendingBackup.ownerId ?? 'guest'}
           isOpen={true}
