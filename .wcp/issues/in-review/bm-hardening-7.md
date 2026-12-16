@@ -17,6 +17,7 @@ files:
   - lib/sync/runner.ts
   - lib/sync/local-data.ts
   - lib/storage.ts
+  - lib/backup.ts
   - lib/playerListIO.ts
   - contexts/TournamentContext.tsx
   - components/player/PlayerForm.tsx
@@ -29,16 +30,18 @@ files:
   - tests/unit/sync-server.test.ts
   - tests/unit/sync-engine.test.ts
   - tests/unit/sync-coordinator.test.ts
+  - tests/unit/player-list-manager.test.ts
+  - tests/unit/account-isolation.test.ts
   - tests/e2e/tournament-creation.spec.ts
   - tests/e2e/player-lists.spec.ts
 created: "2026-12-16T20:45:00Z"
-commit: "c0e6fff"
+commit: "cba1422"
 reason: ""
 teton_key: ""
 teton_task_id: ""
 ---
 
-Completed on local branch `bm-hardening-7` (commits `3716bbf`, `e8c0039`, `c0e6fff`):
+Completed on local branch `bm-hardening-7` (commits `3716bbf`, `e8c0039`, `c0e6fff`, `cba1422`):
 
 - **Shared name cap, validators, storage, imports, backups, and sync (`3716bbf`)**:
   - Defined `MAX_NAME_LENGTH = 200`, `clampName`, `normalizeNameInput`, and `clampRecordNames` in `lib/validators.ts`, and derived `MAX_SYNC_NAME_LENGTH = MAX_NAME_LENGTH` in `lib/sync/types.ts` with no duplicated 200-character name constants. `clampName` caps to UTF-16 code units, trims trailing high surrogates when a non-high-surrogate prefix exists so surrogate pairs are not split at the boundary, and never returns an empty string for a non-empty input.
@@ -57,11 +60,18 @@ Completed on local branch `bm-hardening-7` (commits `3716bbf`, `e8c0039`, `c0e6f
   - Updated `loadTournaments` and `loadPlayerLists` in `lib/storage.ts` to skip non-object and malformed entries (`isStoredRecord`) so callers such as `loadVisiblePlayerLists` and `loadVisibleTournaments` never receive `null` or non-record items.
   - Confirmed `parseJSON` in `lib/playerListIO.ts` returning `{ name, players }` matches every caller (`components/player/PlayerListManager.tsx`, `components/player/ImportExportButtons.tsx`) and `ImportedPlayerList`, with nothing depending on extra parsed properties.
   - Added regression tests across `tests/unit/sync-engine.test.ts`, `tests/unit/sync-coordinator.test.ts`, `tests/unit/backup.test.ts`, and `tests/unit/validators.test.ts`.
+- **Shared-storage legacy hash alignment, migration resilience, unreadable-entry preservation, storage-access guards, and safe clamping (`cba1422`)**:
+  - Kept legacy pre-clamp hashes aligned with raw stored records instead of rebasing shared sync bookkeeping ahead of storage (`lib/sync/coordinator.ts`, `lib/sync/engine.ts`, `lib/sync/legacy-hashes.ts`, `lib/sync/local-data.ts`, `lib/storage.ts`, `contexts/TournamentContext.tsx`). Removed eager `rebaseLegacyHashes` / `rebaseAccountLegacyHashes` mutations from `runSyncPass`, `noteLocalChanges`, `localPlayerListsFor.apply`, `applySyncedTournaments`, and collection saves; collection writes preserve untouched synced legacy entries verbatim (while clamping newly created, edited, upserted, or replace-restored records via `excludeIds` / `preserveLegacy: false`). This avoids alternating re-download loops and overwritten offline edits when sharing `localStorage` with an older pre-upgrade tab, as well as avoiding races with in-flight sync passes and quota failures.
+  - Updated `migrateCollection` in `lib/sync/local-data.ts` to write canonical pre-clamp records (`restoreLegacyRecordNames`) into the account key for entries matched via `legacyHash` without requiring a metadata rebase write. Queued offline edits and tracked revisions stay aligned even if persisting sync metadata fails under storage quota, while readers (`load*`, `readLocal*`, UI, backup export, and sync uploads) still expose clamped names.
+  - Separated typed readable-record filtering (`loadTournaments`, `loadPlayerLists`, `loadVisibleTournaments`, `loadVisiblePlayerLists`) from raw entry preservation in `lib/storage.ts` and `lib/backup.ts` (`loadVisibleEntriesForBackup`, `mergeStoredCollection`, `saveTournament`, `deleteTournament`, `savePlayerList`, `deletePlayerList`). Unreadable plain-object entries (such as future-format records without a `players` array or lists with malformed player entries) remain preserved across collection rewrites and merge restores and are included unchanged in `exportFullBackup`, while `null` and non-object entries never reach callers as typed records or throw.
+  - Added guarded `window.localStorage` access (`getLocalStorage`) across `contexts/TournamentContext.tsx`, `lib/storage.ts`, `lib/sync/local-data.ts`, and `lib/sync/legacy-hashes.ts` so a `SecurityError` when `localStorage` is disabled falls back cleanly to `useLocalStorage`'s in-memory state instead of throwing before the setter runs.
+  - Updated `clampName` and `normalizeNameInput` in `lib/validators.ts` to return `''` for non-string values without throwing, tightened `isStoredRecord` in `lib/storage.ts` to require plain-object players with string names (while keeping malformed raw entries preserved in storage and backups), and added defensive `p?.name` guards in `components/player/PlayerListManager.tsx` and `app/tournament/new/page.tsx`.
+  - Added regression unit tests across `tests/unit/sync-coordinator.test.ts`, `tests/unit/sync-engine.test.ts`, `tests/unit/backup.test.ts`, `tests/unit/player-list-manager.test.ts`, `tests/unit/account-isolation.test.ts`, and `tests/unit/validators.test.ts`.
 
 Verified locally on `bm-hardening-7` (in order):
 - `bun run lint`: 0 errors (1 pre-existing warning in `components/auth/AccountMenu.tsx`).
 - `bun run typecheck`: passed.
 - `bun run test:typecheck`: passed.
-- `bun test`: 308 passed, 0 failed across 19 files (up from 302; +6 new unit tests, 0 dropped).
+- `bun test`: 315 passed, 0 failed across 19 files (up from 308; +7 new unit tests, 0 dropped).
 - `DATABASE_URL="" NEON_AUTH_BASE_URL="" NEON_AUTH_COOKIE_SECRET="" bun run build`: passed.
-- `DATABASE_URL="" bun run test --project=chromium --workers=2 --reporter=line`: 109 passed, 0 failed (0 flakes).
+- `DATABASE_URL="" bun run test --project=chromium --workers=2 --reporter=line`: 108/109 passed in the full run, with 1 timeout under load on the known slow 64-player round-robin schedule test (`tests/e2e/tournament-creation.spec.ts:99`); isolated rerun passed (`1 passed`), accounting for all 109 Chromium E2E tests.
