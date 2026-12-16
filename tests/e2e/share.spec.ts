@@ -491,6 +491,23 @@ test.describe('Public share pages', () => {
       expect(res.headers()['x-frame-options']).toBe('DENY');
     }
   });
+
+  test('hides backup export and import controls on /t/* share paths while keeping them on /', async ({ page }) => {
+    await resetApp(page);
+    await createTournament(page, { name: 'Local Guest Bracket', format: 'Single Elimination', players: PLAYERS });
+
+    await page.goto('/');
+    await expect(page.getByRole('button', { name: 'Export backup' }).first()).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Import backup' }).first()).toBeVisible();
+
+    for (const sharePath of ['/t/missing', `/t/${randomSlug()}`]) {
+      const response = await page.goto(sharePath);
+      expect(response?.status()).toBe(404);
+      await expect(page.getByRole('button', { name: 'Export backup' })).toHaveCount(0);
+      await expect(page.getByRole('button', { name: 'Import backup' })).toHaveCount(0);
+      await expect(page.locator('input[type="file"][accept=".json"]')).toHaveCount(0);
+    }
+  });
 });
 
 test.describe('Share API without a session', () => {
