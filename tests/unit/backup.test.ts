@@ -1,17 +1,37 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { parseBackupFile, restoreBackup, type BackupData } from '@/lib/backup';
-import { runSyncPass, type SyncSessionDeps } from '@/lib/sync/coordinator';
+import {
+  importAll,
+  importCandidateIds,
+  keepLocal,
+  recordLocalChange,
+  runSyncPass,
+  type SyncSessionDeps,
+} from '@/lib/sync/coordinator';
 import { hashRecord } from '@/lib/sync/hash';
 import {
   localPlayerListsFor,
+  migrateLegacyAccountStorage,
   readLocalPlayerLists,
   readLocalTournaments,
   serializeTournament,
   tournamentsFromRecords,
 } from '@/lib/sync/local-data';
 import { createMemorySyncStore } from '@/lib/sync/memory-store';
-import { loadSyncMeta } from '@/lib/sync/meta';
-import { PLAYER_LISTS_STORAGE_KEY, STORAGE_KEY, storageKeyFor } from '@/lib/storage';
+import {
+  emptySyncMeta,
+  hiddenGuestIdsForUser,
+  idsOwnedByOtherUsers,
+  loadSyncMeta,
+  saveSyncMeta,
+} from '@/lib/sync/meta';
+import {
+  PLAYER_LISTS_STORAGE_KEY,
+  STORAGE_KEY,
+  deleteTournament,
+  loadVisibleTournaments,
+  storageKeyFor,
+} from '@/lib/storage';
 import type { LocalCollection } from '@/lib/sync/runner';
 import { inProcessApi, playerListData, tournamentData } from './helpers/sync';
 
@@ -245,6 +265,132 @@ describe('signed-in backup restore sync bookkeeping', () => {
     });
     expect(meta.collections.tournaments.changes.t1).toBeUndefined();
     expect(meta.collections.tournaments.pending).toEqual([]);
+  });
+
+  test('merge and replace backup restores preserve declined legacy ownership after deleting the restored copy', async () => {
+    for (const mode of ['merge', 'replace'] as const) {
+      for (const syncBeforeDelete of [true, false] as const) {
+        const env = installStorageEnv();
+        activeCleanup = env.cleanup;
+
+        const clock = { now: T0 };
+        const store = createMemorySyncStore(() => new Date(clock.now));
+
+        const legacyOriginal = tournamentData('legacy-t1', 'Alice Legacy Cup');
+        const guestOther = tournamentData('guest-t1', 'Unrelated Guest Cup');
+        env.storage.setItem(STORAGE_KEY, JSON.stringify([legacyOriginal, guestOther]));
+        env.storage.setItem(PLAYER_LISTS_STORAGE_KEY, JSON.stringify([]));
+
+        const aliceInitial = emptySyncMeta();
+        aliceInitial.collections.tournaments.pending = ['legacy-t1'];
+        saveSyncMeta(env.storage, 'alice', aliceInitial);
+
+        expect(migrateLegacyAccountStorage(env.storage, 'alice', () => clock.now)).toEqual({
+          tournaments: false,
+          playerLists: false,
+        });
+
+        const alice = accountSyncDeps(env.storage, store, 'alice', clock);
+        keepLocal(alice);
+        expect(loadSyncMeta(env.storage, 'alice').collections.tournaments.legacyDeclined).toEqual(['legacy-t1']);
+
+        const bobBefore = accountSyncDeps(env.storage, store, 'bob', clock);
+        expect(importCandidateIds(bobBefore, 'tournaments')).toEqual(['guest-t1']);
+
+        // Alice restores a backup containing legacy-t1 (merge or replace)
+        clock.now += 1000;
+        const restoredCopy = tournamentData('legacy-t1', 'Alice Restored Copy');
+        const backup: BackupData = {
+          version: 1,
+          exportedAt: new Date(clock.now).toISOString(),
+          appName: 'bracket-maker',
+          data: {
+            tournaments: [restoredCopy as BackupData['data']['tournaments'][number]],
+            playerLists: [],
+          },
+        };
+        restoreBackup(backup, mode, 'alice', () => clock.now);
+
+        // Ownership marker stays intact while normal restore sync still works
+        expect(loadSyncMeta(env.storage, 'alice').collections.tournaments.legacyDeclined).toEqual(['legacy-t1']);
+        if (syncBeforeDelete) {
+          clock.now += 1000;
+          expect(await runSyncPass(accountSyncDeps(env.storage, store, 'alice', clock))).toBe('synced');
+          expect((await store.get('tournaments', 'alice', 'legacy-t1'))?.name).toBe('Alice Restored Copy');
+        }
+
+        // Alice deletes her restored account copy and completes a sync pass
+        clock.now += 1000;
+        deleteTournament('legacy-t1', 'alice');
+        recordLocalChange(accountSyncDeps(env.storage, store, 'alice', clock), 'tournaments', ['legacy-t1']);
+        clock.now += 1000;
+        expect(await runSyncPass(accountSyncDeps(env.storage, store, 'alice', clock))).toBe('synced');
+        expect(await store.get('tournaments', 'alice', 'legacy-t1')).toBeNull();
+        expect(loadSyncMeta(env.storage, 'alice').collections.tournaments.legacyDeclined).toEqual(['legacy-t1']);
+
+        // Bob must never see, offer, import, or upload Alice's declined legacy guest record
+        expect(idsOwnedByOtherUsers(env.storage, 'bob', 'tournaments').has('legacy-t1')).toBe(true);
+        expect(hiddenGuestIdsForUser(env.storage, 'bob', 'tournaments').has('legacy-t1')).toBe(true);
+        expect(loadVisibleTournaments('bob').map((t) => t.id)).toEqual(['guest-t1']);
+
+        const bob = accountSyncDeps(env.storage, store, 'bob', clock);
+        expect(importCandidateIds(bob, 'tournaments')).toEqual(['guest-t1']);
+        expect(importAll(bob)).toBe(true);
+        expect(await runSyncPass(bob)).toBe('synced');
+        expect(await store.get('tournaments', 'bob', 'legacy-t1')).toBeNull();
+        expect((await store.get('tournaments', 'bob', 'guest-t1'))?.name).toBe('Unrelated Guest Cup');
+
+        env.cleanup();
+        activeCleanup = null;
+      }
+    }
+  });
+
+  test('restoring a backup over an earlier-build localOnly decline under importChoice imported promotes its owner marker', async () => {
+    const env = installStorageEnv();
+    activeCleanup = env.cleanup;
+
+    const clock = { now: T0 };
+    const store = createMemorySyncStore(() => new Date(clock.now));
+
+    const legacyOriginal = tournamentData('legacy-t1', 'Alice Older Decline');
+    const guestOther = tournamentData('guest-t1', 'Unrelated Guest Cup');
+    env.storage.setItem(STORAGE_KEY, JSON.stringify([legacyOriginal, guestOther]));
+    env.storage.setItem(PLAYER_LISTS_STORAGE_KEY, JSON.stringify([]));
+
+    const aliceMeta = emptySyncMeta();
+    aliceMeta.importChoice = 'imported';
+    aliceMeta.collections.tournaments.localOnly = ['legacy-t1'];
+    saveSyncMeta(env.storage, 'alice', aliceMeta);
+
+    const backup: BackupData = {
+      version: 1,
+      exportedAt: new Date(clock.now).toISOString(),
+      appName: 'bracket-maker',
+      data: {
+        tournaments: [tournamentData('legacy-t1', 'Restored Copy') as BackupData['data']['tournaments'][number]],
+        playerLists: [],
+      },
+    };
+    restoreBackup(backup, 'merge', 'alice', () => clock.now);
+    expect(loadSyncMeta(env.storage, 'alice').collections.tournaments.legacyDeclined).toEqual(['legacy-t1']);
+
+    clock.now += 1000;
+    expect(await runSyncPass(accountSyncDeps(env.storage, store, 'alice', clock))).toBe('synced');
+    expect((await store.get('tournaments', 'alice', 'legacy-t1'))?.name).toBe('Restored Copy');
+
+    clock.now += 1000;
+    deleteTournament('legacy-t1', 'alice');
+    recordLocalChange(accountSyncDeps(env.storage, store, 'alice', clock), 'tournaments', ['legacy-t1']);
+    clock.now += 1000;
+    expect(await runSyncPass(accountSyncDeps(env.storage, store, 'alice', clock))).toBe('synced');
+
+    const bob = accountSyncDeps(env.storage, store, 'bob', clock);
+    expect(importCandidateIds(bob, 'tournaments')).toEqual(['guest-t1']);
+    expect(importAll(bob)).toBe(true);
+    expect(await runSyncPass(bob)).toBe('synced');
+    expect(await store.get('tournaments', 'bob', 'legacy-t1')).toBeNull();
+    expect((await store.get('tournaments', 'bob', 'guest-t1'))?.name).toBe('Unrelated Guest Cup');
   });
 });
 

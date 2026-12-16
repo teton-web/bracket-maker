@@ -5,6 +5,7 @@ import {
   noteLocalDeletes,
   notePendingCreates,
   type CollectionSyncState,
+  type RejectedRemote,
 } from '@/lib/sync/engine';
 import {
   contentHeldByOtherUsers,
@@ -50,14 +51,74 @@ export interface ImportOffer {
   playerLists: number;
 }
 
+type SessionRejectedMap = Record<SyncCollection, Record<string, RejectedRemote>>;
+
+/**
+ * In-memory fallback for rejected cloud revisions when persisting sync metadata fails
+ * (e.g. storage quota). Keyed by storage instance and user id so a rejected revision is
+ * fetched once per session without affecting other accounts or normal persistence.
+ */
+const sessionRejectedByStorage = new WeakMap<MetaStorage, Map<string, SessionRejectedMap>>();
+
+function cloneRejected(rejected: Record<string, RejectedRemote> | undefined): Record<string, RejectedRemote> {
+  if (!rejected) return {};
+  const copy: Record<string, RejectedRemote> = {};
+  for (const [id, entry] of Object.entries(rejected)) {
+    copy[id] = { ...entry };
+  }
+  return copy;
+}
+
+function getSessionRejected(storage: MetaStorage, userId: string): SessionRejectedMap | undefined {
+  return sessionRejectedByStorage.get(storage)?.get(userId);
+}
+
+function clearSessionRejected(storage: MetaStorage, userId: string): void {
+  const byUser = sessionRejectedByStorage.get(storage);
+  if (!byUser) return;
+  byUser.delete(userId);
+  if (byUser.size === 0) sessionRejectedByStorage.delete(storage);
+}
+
+function setSessionRejected(storage: MetaStorage, userId: string, meta: SyncMeta): void {
+  const tournaments = cloneRejected(meta.collections.tournaments.rejected);
+  const playerLists = cloneRejected(meta.collections['player-lists'].rejected);
+  if (Object.keys(tournaments).length === 0 && Object.keys(playerLists).length === 0) {
+    clearSessionRejected(storage, userId);
+    return;
+  }
+  let byUser = sessionRejectedByStorage.get(storage);
+  if (!byUser) {
+    byUser = new Map();
+    sessionRejectedByStorage.set(storage, byUser);
+  }
+  byUser.set(userId, { tournaments, 'player-lists': playerLists });
+}
+
 function load(deps: SyncSessionDeps): SyncMeta {
-  return loadSyncMeta(deps.storage, deps.userId);
+  const meta = loadSyncMeta(deps.storage, deps.userId);
+  const cached = getSessionRejected(deps.storage, deps.userId);
+  if (!cached) return meta;
+  let changed = false;
+  const collections = { ...meta.collections };
+  for (const collection of SYNC_COLLECTIONS) {
+    const fallback = cached[collection];
+    if (Object.keys(fallback).length === 0) continue;
+    collections[collection] = {
+      ...collections[collection],
+      rejected: { ...(collections[collection].rejected ?? {}), ...cloneRejected(fallback) },
+    };
+    changed = true;
+  }
+  return changed ? { ...meta, collections } : meta;
 }
 
 function save(deps: SyncSessionDeps, meta: SyncMeta) {
   try {
     saveSyncMeta(deps.storage, deps.userId, meta);
+    clearSessionRejected(deps.storage, deps.userId);
   } catch (error) {
+    setSessionRejected(deps.storage, deps.userId, meta);
     console.error('Could not save sync state:', error);
   }
 }
@@ -233,7 +294,7 @@ export function recordLocalChange(deps: SyncSessionDeps, collection: SyncCollect
           !state.tracked[id] &&
           !state.localOnly.includes(id) &&
           !state.legacyPending?.includes(id) &&
-          !state.legacyDeclined?.includes(id) &&
+          (hasDedicatedWorkingCopy || !state.legacyDeclined?.includes(id)) &&
           !ownedByOthers?.has(id)
       );
     state = notePendingCreates(state, created);
@@ -278,16 +339,17 @@ export async function runSyncPass(deps: SyncSessionDeps): Promise<SyncOutcome> {
         isActive: deps.isActive,
         shouldUpload: (id) => {
           const meta = load(deps);
+          const state = meta.collections[collection];
           if (
             exclude?.has(id) ||
-            meta.collections[collection].localOnly.includes(id) ||
-            meta.collections[collection].legacyPending?.includes(id) ||
-            meta.collections[collection].legacyDeclined?.includes(id)
+            state.localOnly.includes(id) ||
+            state.legacyPending?.includes(id)
           ) {
             return false;
           }
-          if (meta.collections[collection].pending.includes(id)) return true;
+          if (state.pending.includes(id)) return true;
           if (hasDedicatedWorkingCopy) return true;
+          if (state.legacyDeclined?.includes(id)) return false;
           return meta.importChoice === 'imported' || !deps.baseline[collection].has(id);
         },
       });
