@@ -21,6 +21,8 @@ import { useHydrated } from '@/hooks/useHydrated';
 import {
   checkProjectedScheduleSize,
   checkTournamentCollectionCounts,
+  clampName,
+  clampRecordNames,
   formatProjectedScheduleError,
   getMaxPlayersForFormat,
   getSwissFixedMaxRounds,
@@ -410,12 +412,13 @@ function TournamentProviderInner({
   ): Tournament => {
     const tournament: Tournament = {
       id: uuidv4(),
-      name,
+      name: clampName(name),
       format,
       formatConfig: sanitizeTournamentFormatConfig(format, formatConfig),
       status: 'draft',
       players: players.map((p, index) => ({
         ...p,
+        name: clampName(p.name),
         seed: p.seed || index + 1,
       })),
       matches: [],
@@ -445,10 +448,11 @@ function TournamentProviderInner({
       tournament.formatConfig,
       { currentSwissRound: tournament.currentSwissRound, matches: tournament.matches }
     );
-    const normalized =
+    const withConfig =
       sanitizedConfig === tournament.formatConfig
         ? tournament
         : { ...tournament, formatConfig: sanitizedConfig };
+    const normalized = clampRecordNames(withConfig);
     const activeUser = userIdRef.current;
     if (activeUser && accountTournamentsRef.current.some((t) => t.id === normalized.id)) {
       const updated = accountTournamentsRef.current.map((t) =>
