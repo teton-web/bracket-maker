@@ -134,30 +134,52 @@ export function saveSyncMeta(storage: MetaStorage, userId: string, meta: SyncMet
   storage.setItem(syncMetaKey(userId), JSON.stringify(meta));
 }
 
+interface OtherUserCollection {
+  meta: SyncMeta;
+  state: CollectionSyncState;
+}
+
 /** The bookkeeping of every other account that has synced on this browser. */
-function otherUsersStates(storage: MetaStorage, userId: string, collection: SyncCollection): CollectionSyncState[] {
-  const states: CollectionSyncState[] = [];
+function otherUsersCollections(
+  storage: MetaStorage,
+  userId: string,
+  collection: SyncCollection
+): OtherUserCollection[] {
+  const entries: OtherUserCollection[] = [];
   const own = syncMetaKey(userId);
   for (let i = 0; i < storage.length; i++) {
     const key = storage.key(i);
     if (!key || !key.startsWith(SYNC_META_PREFIX) || key === own) continue;
-    states.push(parseSyncMeta(storage.getItem(key)).collections[collection]);
+    const meta = parseSyncMeta(storage.getItem(key));
+    entries.push({ meta, state: meta.collections[collection] });
   }
-  return states;
+  return entries;
+}
+
+/**
+ * Declined legacy pending ids recorded only in `localOnly` by earlier builds before
+ * `legacyDeclined` existed. When `importChoice === 'imported'`, ordinary guest records
+ * never enter `localOnly`, so those entries belong unambiguously to the declining account.
+ * When `importChoice === 'declined'`, `localOnly` cannot be separated from ordinary guest
+ * records kept local, so those entries remain eligible for other accounts.
+ */
+function inferredLegacyDeclinedIds(meta: SyncMeta, state: CollectionSyncState): string[] {
+  return meta.importChoice === 'imported' ? state.localOnly : [];
 }
 
 /**
  * Ids owned by another account on this browser: synced records, pending records awaiting
- * their first upload, and records with unsynced changes. This user must never offer,
- * import, or upload them.
+ * their first upload, declined legacy records, and records with unsynced changes. This
+ * user must never offer, import, or upload them.
  */
 export function idsOwnedByOtherUsers(storage: MetaStorage, userId: string, collection: SyncCollection): Set<string> {
   return new Set(
-    otherUsersStates(storage, userId, collection).flatMap((state) => [
+    otherUsersCollections(storage, userId, collection).flatMap(({ meta, state }) => [
       ...Object.keys(state.tracked),
       ...state.pending,
       ...(state.legacyPending ?? []),
       ...(state.legacyDeclined ?? []),
+      ...inferredLegacyDeclinedIds(meta, state),
       ...Object.keys(state.changes),
     ])
   );
@@ -209,12 +231,13 @@ export function contentHeldByOtherUsers(storage: MetaStorage, userId: string, co
   const unsynced = new Set<string>();
   const pendingIds = new Set<string>();
   const key = (id: string, hash: string) => `${id}\u0000${hash}`;
-  for (const state of otherUsersStates(storage, userId, collection)) {
+  for (const { meta, state } of otherUsersCollections(storage, userId, collection)) {
     for (const [id, tracked] of Object.entries(state.tracked)) synced.add(key(id, tracked.hash));
     for (const [id, change] of Object.entries(state.changes)) if (change.hash) unsynced.add(key(id, change.hash));
     for (const id of state.pending) pendingIds.add(id);
     for (const id of state.legacyPending ?? []) pendingIds.add(id);
     for (const id of state.legacyDeclined ?? []) pendingIds.add(id);
+    for (const id of inferredLegacyDeclinedIds(meta, state)) pendingIds.add(id);
   }
   return (id, hash) =>
     pendingIds.has(id) || unsynced.has(key(id, hash)) ? 'unsynced' : synced.has(key(id, hash)) ? 'synced' : null;

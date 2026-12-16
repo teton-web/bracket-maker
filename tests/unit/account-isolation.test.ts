@@ -2,6 +2,7 @@ import { afterEach, describe, expect, spyOn, test } from 'bun:test';
 import { act, createElement, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { AppRouterContext, type AppRouterInstance } from 'next/dist/shared/lib/app-router-context.shared-runtime';
+import { PathnameContext } from 'next/dist/shared/lib/hooks-client-context.shared-runtime';
 import NewTournamentPage from '@/app/tournament/new/page';
 import { BackupRestoreModal } from '@/components/backup/BackupRestoreModal';
 import { Header } from '@/components/layout/Header';
@@ -604,6 +605,95 @@ describe('account-scoped new-tournament PlayerForm and Header backup file picker
       useSessionSpy.mockRestore();
       if (savedFileReader) Object.defineProperty(globalThis, 'FileReader', savedFileReader);
       else delete (globalThis as unknown as Record<string, unknown>).FileReader;
+    }
+  });
+
+  test('Header omits backup export and import controls on /t/* share paths and renders them on /', async () => {
+    const env = installBrowserEnv();
+    activeCleanup = env.cleanup;
+
+    env.storage.setItem(STORAGE_KEY, JSON.stringify([tournamentData('guest-t1', 'Guest Private Cup')]));
+    env.storage.setItem(PLAYER_LISTS_STORAGE_KEY, JSON.stringify([playerListData('guest-l1', 'Guest Roster')]));
+
+    const store = createMemorySyncStore();
+    const session = createSessionController({ data: { user: { id: 'alice' } }, isPending: false });
+    const useSessionSpy = spyOn(authClient, 'useSession').mockImplementation((() => ({
+      ...session.useSession(),
+      error: null,
+      refetch: async () => {},
+    })) as unknown as typeof authClient.useSession);
+
+    const renderAtPath = async (pathname: string) => {
+      const root = createRoot(env.container);
+      await act(async () => {
+        root.render(
+          createElement(
+            PathnameContext.Provider,
+            { value: pathname },
+            createElement(
+              TournamentProvider,
+              { useSession: session.useSession },
+              createElement(
+                SyncProvider,
+                {
+                  useSession: session.useSession,
+                  createApi: (userId: string) =>
+                    inProcessApi({ getUserId: async () => userId, getStore: () => store }, userId),
+                },
+                createElement(Header)
+              )
+            )
+          )
+        );
+      });
+
+      const containerNode = env.container as unknown as InspectedNode;
+      const exportButtons = walkNodes(
+        containerNode,
+        (n) =>
+          n.tagName === 'BUTTON' &&
+          (n.attributes?.['aria-label'] === 'Export backup' || reactPropsOf(n)?.['aria-label'] === 'Export backup')
+      );
+      const importButtons = walkNodes(
+        containerNode,
+        (n) =>
+          n.tagName === 'BUTTON' &&
+          (n.attributes?.['aria-label'] === 'Import backup' || reactPropsOf(n)?.['aria-label'] === 'Import backup')
+      );
+      const fileInputs = walkNodes(
+        containerNode,
+        (n) =>
+          n.tagName === 'INPUT' &&
+          (n.type === 'file' || n.attributes?.type === 'file') &&
+          (n.accept === '.json' || n.attributes?.accept === '.json')
+      );
+
+      await act(async () => {
+        root.unmount();
+      });
+
+      return {
+        exportCount: exportButtons.length,
+        importCount: importButtons.length,
+        fileInputCount: fileInputs.length,
+      };
+    };
+
+    try {
+      for (const sharePath of ['/t/SynthSlug01234567890AB', '/t/missing', '/t']) {
+        expect(await renderAtPath(sharePath)).toEqual({
+          exportCount: 0,
+          importCount: 0,
+          fileInputCount: 0,
+        });
+      }
+
+      const homeCounts = await renderAtPath('/');
+      expect(homeCounts.exportCount).toBeGreaterThan(0);
+      expect(homeCounts.importCount).toBeGreaterThan(0);
+      expect(homeCounts.fileInputCount).toBe(1);
+    } finally {
+      useSessionSpy.mockRestore();
     }
   });
 });
