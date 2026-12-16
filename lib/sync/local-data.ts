@@ -1,7 +1,6 @@
 import type { PlayerList, Tournament } from '@/types/tournament';
 import {
   PlayerListSchema,
-  clampName,
   partitionPlayerLists,
   partitionTournaments,
   validateTournament,
@@ -11,35 +10,22 @@ import {
   announceDataChange,
   storageKeyFor,
 } from '@/lib/storage';
-import type { CollectionSyncState, LocalItem } from '@/lib/sync/engine';
+import { rebaseLegacyHashes, type CollectionSyncState, type LocalItem } from '@/lib/sync/engine';
 import { hashRecord } from '@/lib/sync/hash';
+import {
+  parseLocalPlayerListItem,
+  parseLocalTournamentItem,
+  preserveAccountLegacyEntries,
+  preserveUnmigratedGuestEntries,
+  rebaseAccountLegacyHashes,
+  serializePlayerList,
+  serializeTournament,
+} from '@/lib/sync/legacy-hashes';
 import { contentHeldByOtherUsers, idsOwnedByOtherUsers, loadSyncMeta, saveSyncMeta, type MetaStorage } from '@/lib/sync/meta';
 import type { LocalCollection } from '@/lib/sync/runner';
 import type { SyncCollection, SyncRecord } from '@/lib/sync/types';
 
-/** The JSON form stored in localStorage and sent to the sync API. */
-export function serializeTournament(tournament: Tournament): Record<string, unknown> {
-  return {
-    ...tournament,
-    name: clampName(tournament.name),
-    players: tournament.players.map((player) => ({
-      ...player,
-      name: clampName(player.name),
-    })),
-    createdAt: tournament.createdAt.toISOString(),
-    completedAt: tournament.completedAt?.toISOString() || null,
-  };
-}
-
-export function serializePlayerList(list: PlayerList): Record<string, unknown> {
-  return {
-    id: list.id,
-    name: clampName(list.name),
-    players: list.players.map((player) => ({ name: clampName(player.name) })),
-    createdAt: list.createdAt.toISOString(),
-    updatedAt: list.updatedAt.toISOString(),
-  };
-}
+export { serializePlayerList, serializeTournament };
 
 function readJson(key: string): unknown {
   try {
@@ -73,71 +59,6 @@ function extractRawIds(entries: readonly unknown[]): Set<string> {
     }
   }
   return ids;
-}
-
-/**
- * When reading legacy storage shortened any name on `raw`, return the hash of the
- * pre-clamp serialized record so sync still recognizes unchanged tracked copies and
- * queued pre-upgrade offline edits. Returns undefined when no name changed.
- */
-function legacyPreClampHash(raw: unknown, serialized: Record<string, unknown>): string | undefined {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
-  const record = raw as { name?: unknown; players?: unknown };
-  const rawName = typeof record.name === 'string' ? record.name : undefined;
-  let changed = rawName !== undefined && rawName !== serialized.name;
-
-  const serializedPlayers = Array.isArray(serialized.players)
-    ? (serialized.players as Array<Record<string, unknown>>)
-    : null;
-  const rawPlayers = Array.isArray(record.players) ? record.players : null;
-  let restoredPlayers = serializedPlayers;
-
-  if (serializedPlayers && rawPlayers && rawPlayers.length === serializedPlayers.length) {
-    let playersChanged = false;
-    const mapped = serializedPlayers.map((player, index) => {
-      const rawPlayer = rawPlayers[index];
-      if (
-        rawPlayer &&
-        typeof rawPlayer === 'object' &&
-        !Array.isArray(rawPlayer) &&
-        typeof (rawPlayer as { name?: unknown }).name === 'string'
-      ) {
-        const rawPlayerName = (rawPlayer as { name: string }).name;
-        if (rawPlayerName !== player.name) {
-          playersChanged = true;
-          return { ...player, name: rawPlayerName };
-        }
-      }
-      return player;
-    });
-    if (playersChanged) {
-      restoredPlayers = mapped;
-      changed = true;
-    }
-  }
-
-  if (!changed) return undefined;
-  return hashRecord({
-    ...serialized,
-    ...(rawName !== undefined ? { name: rawName } : {}),
-    ...(restoredPlayers !== null ? { players: restoredPlayers } : {}),
-  });
-}
-
-function parseLocalTournamentItem(entry: unknown): (LocalItem & { data: Record<string, unknown> }) | null {
-  const tournament = partitionTournaments([entry]).valid[0];
-  if (!tournament) return null;
-  const data = serializeTournament(tournament);
-  const legacyHash = legacyPreClampHash(entry, data);
-  return legacyHash ? { id: tournament.id, data, legacyHash } : { id: tournament.id, data };
-}
-
-function parseLocalPlayerListItem(entry: unknown): (LocalItem & { data: Record<string, unknown> }) | null {
-  const list = partitionPlayerLists([entry]).valid[0];
-  if (!list) return null;
-  const data = serializePlayerList(list);
-  const legacyHash = legacyPreClampHash(entry, data);
-  return legacyHash ? { id: list.id, data, legacyHash } : { id: list.id, data };
 }
 
 /** Valid saved tournaments, serialized. Entries that fail validation are never synced. */
@@ -221,7 +142,31 @@ export function localPlayerListsFor(userId?: string | null): LocalCollection {
         if (invalidIds.has(id)) continue;
         byId.delete(id);
       }
-      const nextEntries = [...[...byId.values()].map(serializePlayerList), ...invalid];
+      const serializedValid = [...byId.values()].map(serializePlayerList);
+      let entriesToStore: unknown[] = serializedValid;
+      if (typeof window !== 'undefined') {
+        if (userId) {
+          const accountKey = storageKeyFor('player-lists', userId);
+          if (!rebaseAccountLegacyHashes(window.localStorage, userId, 'player-lists', accountKey)) {
+            entriesToStore = preserveAccountLegacyEntries(
+              window.localStorage,
+              userId,
+              'player-lists',
+              accountKey,
+              serializedValid
+            );
+          }
+        } else {
+          entriesToStore = preserveUnmigratedGuestEntries(
+            window.localStorage,
+            'player-lists',
+            storageKeyFor('player-lists', null),
+            (uid) => storageKeyFor('player-lists', uid),
+            serializedValid
+          );
+        }
+      }
+      const nextEntries = [...entriesToStore, ...invalid];
       if (!saveRawPlayerLists(nextEntries, userId)) return { rejected, saved: false };
       announceDataChange(SYNCED_DATA_APPLIED_EVENT, 'player-lists', undefined, userId);
       return { rejected, saved: true };
@@ -307,7 +252,13 @@ function migrateCollection(
 
   const toAdd: Record<string, unknown>[] = [];
   const deferredLegacyPending: string[] = [];
-  const migratedEntries: { index: number; id: string; hash: string; legacyHash?: string }[] = [];
+  const migratedEntries: {
+    index: number;
+    id: string;
+    data: Record<string, unknown>;
+    hash: string;
+    legacyHash?: string;
+  }[] = [];
   const seenIds = new Set<string>(existingIds);
 
   for (let i = 0; i < rawGuest.length; i++) {
@@ -321,7 +272,7 @@ function migrateCollection(
     if (!accountExists && matched) {
       seenIds.add(id);
       toAdd.push(data);
-      migratedEntries.push({ index: i, id, hash, legacyHash });
+      migratedEntries.push({ index: i, id, data, hash, legacyHash });
       continue;
     }
     if (isLegacyPendingWithoutHash(state, id, ownedByOthers)) {
@@ -378,19 +329,11 @@ function migrateCollection(
   let nextState = state;
   let stateChanged = false;
 
-  // When a migrated record had a queued pre-upgrade edit matching its pre-clamp hash,
-  // rebind the change hash to the clamped copy now stored in the account key.
-  let updatedChanges: Record<string, CollectionSyncState['changes'][string]> | null = null;
-  for (const entry of migratedEntries) {
-    if (!entry.legacyHash) continue;
-    const change = nextState.changes[entry.id];
-    if (change && change.hash === entry.legacyHash) {
-      updatedChanges = updatedChanges ?? { ...nextState.changes };
-      updatedChanges[entry.id] = { at: change.at, hash: entry.hash };
-    }
-  }
-  if (updatedChanges) {
-    nextState = { ...nextState, changes: updatedChanges };
+  // When migrated records were clamped while copying into the account key, rebind
+  // matching pre-clamp tracked and queued change hashes while keeping revisions and timestamps.
+  const rebased = rebaseLegacyHashes(nextState, migratedEntries);
+  if (rebased.changed) {
+    nextState = rebased.state;
     stateChanged = true;
   }
 

@@ -16,9 +16,12 @@ import {
   STORAGE_KEY,
   loadPlayerLists,
   loadTournaments,
+  loadVisiblePlayerLists,
+  loadVisibleTournaments,
   savePlayerList,
   savePlayerLists,
   saveTournaments,
+  storageKeyFor,
 } from '@/lib/storage';
 import { MAX_SYNC_NAME_LENGTH } from '@/lib/sync/types';
 import {
@@ -1581,6 +1584,66 @@ describe('name length cap helpers and schemas', () => {
       const savedOne = afterSingleSave.find((entry) => entry.id === 'l-saved');
       expect(savedOne?.name).toBe('N'.repeat(MAX_NAME_LENGTH));
       expect(savedOne?.players[0].name).toBe('W'.repeat(MAX_NAME_LENGTH));
+    } finally {
+      if (savedWindow) Object.defineProperty(globals, 'window', savedWindow);
+      else delete globals.window;
+      if (savedLocalStorage) Object.defineProperty(globals, 'localStorage', savedLocalStorage);
+      else delete globals.localStorage;
+    }
+  });
+
+  test('storage loaders omit non-object and malformed entries so visible loaders never throw', () => {
+    const globals = globalThis as unknown as Record<string, unknown>;
+    const savedWindow = Object.getOwnPropertyDescriptor(globals, 'window');
+    const savedLocalStorage = Object.getOwnPropertyDescriptor(globals, 'localStorage');
+    const map = new Map<string, string>();
+    const storage: Storage = {
+      getItem: (key) => map.get(key) ?? null,
+      setItem: (key, value) => {
+        map.set(key, String(value));
+      },
+      removeItem: (key) => {
+        map.delete(key);
+      },
+      clear: () => {
+        map.clear();
+      },
+      get length() {
+        return map.size;
+      },
+      key: (index) => [...map.keys()][index] ?? null,
+    };
+    globals.localStorage = storage;
+    globals.window = { localStorage: storage };
+
+    try {
+      const validList = {
+        id: 'l-valid',
+        name: 'Valid List',
+        players: [{ name: 'Alice' }],
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      };
+      const validStoredTournament = {
+        ...validTournament,
+        id: 't-valid',
+      };
+
+      storage.setItem(
+        storageKeyFor('player-lists', 'alice'),
+        JSON.stringify([null, 42, 'bad', [], { missingId: true }, validList])
+      );
+      storage.setItem(PLAYER_LISTS_STORAGE_KEY, JSON.stringify([null, { ...validList, id: 'l-guest' }]));
+      storage.setItem(
+        storageKeyFor('tournaments', 'alice'),
+        JSON.stringify([null, 42, 'bad', [], { missingId: true }, validStoredTournament])
+      );
+      storage.setItem(STORAGE_KEY, JSON.stringify([null, { ...validStoredTournament, id: 't-guest' }]));
+
+      expect(loadPlayerLists('alice').map((l) => l.id)).toEqual(['l-valid']);
+      expect(loadVisiblePlayerLists('alice').map((l) => l.id)).toEqual(['l-valid', 'l-guest']);
+      expect(loadTournaments('alice').map((t) => t.id)).toEqual(['t-valid']);
+      expect(loadVisibleTournaments('alice').map((t) => t.id)).toEqual(['t-valid', 't-guest']);
     } finally {
       if (savedWindow) Object.defineProperty(globals, 'window', savedWindow);
       else delete globals.window;

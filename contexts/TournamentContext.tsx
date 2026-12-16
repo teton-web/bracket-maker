@@ -40,6 +40,11 @@ import {
 import { authClient } from '@/lib/auth/client';
 import { sessionUserId } from '@/lib/auth/session-user';
 import { isSharePath } from '@/lib/share/privacy';
+import {
+  preserveAccountLegacyEntries,
+  preserveUnmigratedGuestEntries,
+  rebaseAccountLegacyHashes,
+} from '@/lib/sync/legacy-hashes';
 import { migrateLegacyAccountStorage, serializeTournament } from '@/lib/sync/local-data';
 import { bindPendingRecord, hiddenGuestIdsForUser, syncMetaKey } from '@/lib/sync/meta';
 import { toast } from 'sonner';
@@ -305,8 +310,23 @@ function TournamentProviderInner({
 
   const writeAccountTournaments = useCallback(
     (updated: Tournament[], options?: { onlyIfSaved?: boolean }) => {
+      const serialized = serializeTournaments(updated);
+      let entries: unknown[] = serialized;
+      const activeUser = userIdRef.current;
+      if (activeUser && typeof window !== 'undefined') {
+        const key = storageKeyFor('tournaments', activeUser);
+        if (!rebaseAccountLegacyHashes(window.localStorage, activeUser, 'tournaments', key)) {
+          entries = preserveAccountLegacyEntries(
+            window.localStorage,
+            activeUser,
+            'tournaments',
+            key,
+            serialized
+          );
+        }
+      }
       const saved = setRawAccountTournaments(
-        [...serializeTournaments(updated), ...accountInvalidRef.current],
+        [...entries, ...accountInvalidRef.current],
         options
       );
       if (saved || !options?.onlyIfSaved) {
@@ -320,8 +340,19 @@ function TournamentProviderInner({
 
   const writeGuestTournaments = useCallback(
     (updated: Tournament[], options?: { onlyIfSaved?: boolean }) => {
+      const serialized = serializeTournaments(updated);
+      const entries =
+        typeof window !== 'undefined'
+          ? preserveUnmigratedGuestEntries(
+              window.localStorage,
+              'tournaments',
+              STORAGE_KEY,
+              (uid) => storageKeyFor('tournaments', uid),
+              serialized
+            )
+          : serialized;
       const saved = setRawGuestTournaments(
-        [...serializeTournaments(updated), ...guestInvalidRef.current],
+        [...entries, ...guestInvalidRef.current],
         options
       );
       if (saved || !options?.onlyIfSaved) {
@@ -383,9 +414,23 @@ function TournamentProviderInner({
         byId.set(tournament.id, tournament);
       }
       const updated = [...byId.values()];
+      const serialized = serializeTournaments(updated);
+      let entries: unknown[] = serialized;
+      if (typeof window !== 'undefined') {
+        const key = storageKeyFor('tournaments', activeUser);
+        if (!rebaseAccountLegacyHashes(window.localStorage, activeUser, 'tournaments', key)) {
+          entries = preserveAccountLegacyEntries(
+            window.localStorage,
+            activeUser,
+            'tournaments',
+            key,
+            serialized
+          );
+        }
+      }
       // Only if saved: sync then knows to keep the revision it had and try again later
       const saved = setRawAccountTournaments(
-        [...serializeTournaments(updated), ...baseInvalid],
+        [...entries, ...baseInvalid],
         { onlyIfSaved: true }
       );
       if (!saved) return false;

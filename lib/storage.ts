@@ -1,4 +1,9 @@
 import type { Tournament, PlayerList } from '@/types/tournament';
+import {
+  preserveAccountLegacyEntries,
+  preserveUnmigratedGuestEntries,
+  rebaseAccountLegacyHashes,
+} from '@/lib/sync/legacy-hashes';
 import { bindPendingRecord, hiddenGuestIdsForUser, syncMetaKey } from '@/lib/sync/meta';
 import { MAX_PLAYER_LIST_PLAYERS, clampRecordNames } from '@/lib/validators';
 
@@ -90,12 +95,40 @@ export function onSavedDataChange(
   };
 }
 
+function isStoredRecord(value: unknown): value is Record<string, unknown> & { id: string } {
+  return (
+    Boolean(value) &&
+    typeof value === 'object' &&
+    !Array.isArray(value) &&
+    typeof (value as { id?: unknown }).id === 'string' &&
+    (value as { id: string }).id.length > 0 &&
+    typeof (value as { name?: unknown }).name === 'string' &&
+    Array.isArray((value as { players?: unknown }).players)
+  );
+}
+
 /** Returns false when tournaments couldn't be saved (storage full) and nothing changed. */
 export function saveTournaments(tournaments: Tournament[], userId?: string | null): boolean {
   if (typeof window === 'undefined') return false;
   try {
-    const serialized = JSON.stringify(tournaments.map((t) => clampRecordNames(t)));
-    localStorage.setItem(storageKeyFor('tournaments', userId), serialized);
+    const key = storageKeyFor('tournaments', userId);
+    const clamped = tournaments.map((t) => clampRecordNames(t));
+    let entries: unknown[] = clamped;
+    if (userId) {
+      if (!rebaseAccountLegacyHashes(localStorage, userId, 'tournaments', key)) {
+        entries = preserveAccountLegacyEntries(localStorage, userId, 'tournaments', key, clamped);
+      }
+    } else {
+      entries = preserveUnmigratedGuestEntries(
+        localStorage,
+        'tournaments',
+        key,
+        (uid) => storageKeyFor('tournaments', uid),
+        clamped
+      );
+    }
+    const serialized = JSON.stringify(entries);
+    localStorage.setItem(key, serialized);
     return true;
   } catch (error) {
     console.error('Failed to save tournaments:', error);
@@ -110,15 +143,20 @@ export function loadTournaments(userId?: string | null): Tournament[] {
     if (!serialized) return [];
     const parsed = JSON.parse(serialized);
     if (!Array.isArray(parsed)) return [];
-    // Convert date strings back to Date objects and clamp over-long names
-    return (parsed as Tournament[]).map((t) => {
-      if (!t || typeof t !== 'object') return t;
-      return clampRecordNames({
-        ...t,
-        createdAt: new Date(t.createdAt),
-        completedAt: t.completedAt ? new Date(t.completedAt) : null,
-      });
-    });
+    // Convert date strings back to Date objects, skip malformed entries, and clamp over-long names
+    const tournaments: Tournament[] = [];
+    for (const entry of parsed) {
+      if (!isStoredRecord(entry)) continue;
+      const t = entry as unknown as Tournament;
+      tournaments.push(
+        clampRecordNames({
+          ...t,
+          createdAt: new Date(t.createdAt),
+          completedAt: t.completedAt ? new Date(t.completedAt) : null,
+        })
+      );
+    }
+    return tournaments;
   } catch (error) {
     console.error('Failed to load tournaments:', error);
     return [];
@@ -160,8 +198,24 @@ export function deleteTournament(id: string, userId?: string | null): void {
 export function savePlayerLists(playerLists: PlayerList[], userId?: string | null): boolean {
   if (typeof window === 'undefined') return false;
   try {
-    const serialized = JSON.stringify(playerLists.map((list) => clampRecordNames(list)));
-    localStorage.setItem(storageKeyFor('player-lists', userId), serialized);
+    const key = storageKeyFor('player-lists', userId);
+    const clamped = playerLists.map((list) => clampRecordNames(list));
+    let entries: unknown[] = clamped;
+    if (userId) {
+      if (!rebaseAccountLegacyHashes(localStorage, userId, 'player-lists', key)) {
+        entries = preserveAccountLegacyEntries(localStorage, userId, 'player-lists', key, clamped);
+      }
+    } else {
+      entries = preserveUnmigratedGuestEntries(
+        localStorage,
+        'player-lists',
+        key,
+        (uid) => storageKeyFor('player-lists', uid),
+        clamped
+      );
+    }
+    const serialized = JSON.stringify(entries);
+    localStorage.setItem(key, serialized);
     return true;
   } catch (error) {
     console.error('Failed to save player lists:', error);
@@ -176,15 +230,20 @@ export function loadPlayerLists(userId?: string | null): PlayerList[] {
     if (!serialized) return [];
     const parsed = JSON.parse(serialized);
     if (!Array.isArray(parsed)) return [];
-    // Convert date strings back to Date objects and clamp over-long names
-    return (parsed as PlayerList[]).map((list) => {
-      if (!list || typeof list !== 'object') return list;
-      return clampRecordNames({
-        ...list,
-        createdAt: new Date(list.createdAt),
-        updatedAt: new Date(list.updatedAt),
-      });
-    });
+    // Convert date strings back to Date objects, skip malformed entries, and clamp over-long names
+    const playerLists: PlayerList[] = [];
+    for (const entry of parsed) {
+      if (!isStoredRecord(entry)) continue;
+      const list = entry as unknown as PlayerList;
+      playerLists.push(
+        clampRecordNames({
+          ...list,
+          createdAt: new Date(list.createdAt),
+          updatedAt: new Date(list.updatedAt),
+        })
+      );
+    }
+    return playerLists;
   } catch (error) {
     console.error('Failed to load player lists:', error);
     return [];

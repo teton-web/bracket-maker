@@ -548,4 +548,80 @@ describe('backup schema validation before storage writes', () => {
     expect(mergedTournaments.find((t) => t.id === 't-merge-long')?.name).toBe('M'.repeat(MAX_NAME_LENGTH));
     expect(mergedLists.find((l) => l.id === 'l-merge-long')?.name).toBe('N'.repeat(MAX_NAME_LENGTH));
   });
+
+  test('merge restore rebases untouched legacy over-long tracked records instead of marking them dirty', async () => {
+    const env = installStorageEnv();
+    activeCleanup = env.cleanup;
+
+    const clock = { now: T0 };
+    const store = createMemorySyncStore(() => new Date(clock.now));
+
+    const legacyT = tournamentData('t-legacy', 'L'.repeat(MAX_NAME_LENGTH + 40));
+    const legacyL = playerListData('l-legacy', 'R'.repeat(MAX_NAME_LENGTH + 40));
+    const rowT = await store.insert('tournaments', 'alice', {
+      id: legacyT.id,
+      name: legacyT.name.slice(0, MAX_NAME_LENGTH),
+      data: legacyT,
+    });
+    const rowL = await store.insert('player-lists', 'alice', {
+      id: legacyL.id,
+      name: legacyL.name.slice(0, MAX_NAME_LENGTH),
+      data: legacyL,
+    });
+
+    env.storage.setItem(storageKeyFor('tournaments', 'alice'), JSON.stringify([legacyT]));
+    env.storage.setItem(storageKeyFor('player-lists', 'alice'), JSON.stringify([legacyL]));
+    const meta = emptySyncMeta();
+    meta.collections.tournaments.tracked['t-legacy'] = {
+      version: rowT!.version,
+      createdAt: rowT!.createdAt,
+      hash: hashRecord(legacyT),
+    };
+    meta.collections['player-lists'].tracked['l-legacy'] = {
+      version: rowL!.version,
+      createdAt: rowL!.createdAt,
+      hash: hashRecord(legacyL),
+    };
+    saveSyncMeta(env.storage, 'alice', meta);
+
+    // Another device updates both records at T0 + 1000
+    clock.now = T0 + 1000;
+    await store.update(
+      'tournaments',
+      'alice',
+      { id: 't-legacy', name: 'Cloud Updated Cup', data: tournamentData('t-legacy', 'Cloud Updated Cup'), editedAt: new Date(clock.now) },
+      { version: rowT!.version, createdAt: rowT!.createdAt }
+    );
+    await store.update(
+      'player-lists',
+      'alice',
+      { id: 'l-legacy', name: 'Cloud Updated Roster', data: playerListData('l-legacy', 'Cloud Updated Roster'), editedAt: new Date(clock.now) },
+      { version: rowL!.version, createdAt: rowL!.createdAt }
+    );
+
+    // Merge-restore an unrelated record at T0 + 2000
+    clock.now = T0 + 2000;
+    const backup: BackupData = {
+      version: 1,
+      exportedAt: new Date(clock.now).toISOString(),
+      appName: 'bracket-maker',
+      data: {
+        tournaments: [tournamentData('t-new', 'Merged Cup') as BackupData['data']['tournaments'][number]],
+        playerLists: [playerListData('l-new', 'Merged Roster') as BackupData['data']['playerLists'][number]],
+      },
+    };
+    restoreBackup(backup, 'merge', 'alice', () => clock.now);
+
+    const afterMerge = loadSyncMeta(env.storage, 'alice');
+    expect(afterMerge.collections.tournaments.changes['t-legacy']).toBeUndefined();
+    expect(afterMerge.collections['player-lists'].changes['l-legacy']).toBeUndefined();
+
+    // Sync pulls the newer cloud updates instead of overwriting them
+    clock.now = T0 + 3000;
+    expect(await runSyncPass(accountSyncDeps(env.storage, store, 'alice', clock))).toBe('synced');
+    expect((await store.get('tournaments', 'alice', 't-legacy'))?.name).toBe('Cloud Updated Cup');
+    expect((await store.get('player-lists', 'alice', 'l-legacy'))?.name).toBe('Cloud Updated Roster');
+    expect((await store.get('tournaments', 'alice', 't-new'))?.name).toBe('Merged Cup');
+    expect((await store.get('player-lists', 'alice', 'l-new'))?.name).toBe('Merged Roster');
+  });
 });

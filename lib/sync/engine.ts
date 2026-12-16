@@ -131,6 +131,47 @@ export function lastWriteWins(localChangedAt: number | undefined, remoteUpdatedA
 }
 
 /**
+ * Rebase tracked and queued change hashes from pre-clamp legacy content hashes to the
+ * corresponding clamped content hashes while keeping revisions and edit timestamps intact.
+ */
+export function rebaseLegacyHashes(
+  state: CollectionSyncState,
+  local: LocalItem[]
+): { state: CollectionSyncState; changed: boolean } {
+  let tracked: Record<string, TrackedItem> | null = null;
+  let changes: Record<string, LocalChange> | null = null;
+
+  for (const item of local) {
+    const legacyHash = item.legacyHash;
+    if (legacyHash === undefined) continue;
+    const hash = hashRecord(item.data);
+    if (hash === legacyHash) continue;
+
+    const trackedEntry = state.tracked[item.id];
+    if (trackedEntry && trackedEntry.hash === legacyHash) {
+      tracked = tracked ?? { ...state.tracked };
+      tracked[item.id] = { ...trackedEntry, hash };
+    }
+
+    const changeEntry = state.changes[item.id];
+    if (changeEntry && changeEntry.hash === legacyHash) {
+      changes = changes ?? { ...state.changes };
+      changes[item.id] = { ...changeEntry, hash };
+    }
+  }
+
+  if (!tracked && !changes) return { state, changed: false };
+  return {
+    state: {
+      ...state,
+      ...(tracked ? { tracked } : {}),
+      ...(changes ? { changes } : {}),
+    },
+    changed: true,
+  };
+}
+
+/**
  * Note local edits of synced and pending records. A change keeps its time while the
  * content stays the same and moves to `now` when the content changes again, so it is
  * always the time of the latest unsynced edit. Recording edits to pending records lets
@@ -151,11 +192,12 @@ export function noteLocalChanges(
     invalidLocalIds?: ReadonlySet<string>;
   }
 ): CollectionSyncState {
+  const rebased = rebaseLegacyHashes(state, local).state;
   const items = new Map(local.map((item) => [item.id, item]));
   const invalidLocalIds = options?.invalidLocalIds;
   const changes: Record<string, LocalChange> = {};
-  for (const [id, tracked] of Object.entries(state.tracked)) {
-    const previous = state.changes[id];
+  for (const [id, tracked] of Object.entries(rebased.tracked)) {
+    const previous = rebased.changes[id];
     const item = items.get(id);
     if (!item) {
       if (previous?.hash === null || (invalidLocalIds?.has(id) && previous)) changes[id] = previous;
@@ -180,14 +222,14 @@ export function noteLocalChanges(
     else if (previous && previous.hash === '') changes[id] = { at: previous.at, hash };
     else if (!options?.preserveExistingOnly) changes[id] = { at: now, hash };
   }
-  for (const [id, change] of Object.entries(state.changes)) {
-    if (!state.tracked[id] && change.hash === null && !items.has(id)) changes[id] = change;
+  for (const [id, change] of Object.entries(rebased.changes)) {
+    if (!rebased.tracked[id] && change.hash === null && !items.has(id)) changes[id] = change;
   }
-  const pending = state.pending.filter(
-    (id) => (items.has(id) || Boolean(invalidLocalIds?.has(id))) && !state.tracked[id]
+  const pending = rebased.pending.filter(
+    (id) => (items.has(id) || Boolean(invalidLocalIds?.has(id))) && !rebased.tracked[id]
   );
   for (const id of pending) {
-    const previous = state.changes[id];
+    const previous = rebased.changes[id];
     const item = items.get(id);
     if (!item) {
       if (previous) changes[id] = previous;
@@ -202,7 +244,7 @@ export function noteLocalChanges(
     else if (previous && previous.hash === '') changes[id] = { at: previous.at, hash };
     else if (!options?.preserveExistingOnly) changes[id] = { at: now, hash };
   }
-  return { ...state, changes, pending };
+  return { ...rebased, changes, pending };
 }
 
 /**

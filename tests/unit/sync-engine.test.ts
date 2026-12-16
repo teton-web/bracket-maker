@@ -158,6 +158,28 @@ describe('noteLocalChanges', () => {
     const withPendingRevert = { ...uploadedB, changes: { a: { at: T0 + 20, hash: hashRecord(a) } } };
     expect(mergeConcurrentNotes(withPendingRevert, before, reEditedToB).changes).toEqual({});
   });
+
+  test('rebases matching legacy tracked hashes so later clamped-only reads stay clean', () => {
+    const unclamped = tournamentData('a', 'A'.repeat(MAX_NAME_LENGTH + 30));
+    const clamped = tournamentData('a', 'A'.repeat(MAX_NAME_LENGTH));
+    const base = tracked({ a: { version: 2, createdAt: C0, data: unclamped } });
+
+    const afterLegacyRead = noteLocalChanges(
+      base,
+      [{ id: 'a', data: clamped, legacyHash: hashRecord(unclamped) }],
+      T0 + 10
+    );
+    expect(afterLegacyRead.changes).toEqual({});
+    expect(afterLegacyRead.tracked.a).toEqual({
+      version: 2,
+      createdAt: C0,
+      hash: hashRecord(clamped),
+    });
+
+    // Once storage is rewritten clamped (legacyHash gone), the record stays clean
+    const afterClampedWrite = noteLocalChanges(afterLegacyRead, [{ id: 'a', data: clamped }], T0 + 20);
+    expect(afterClampedWrite.changes).toEqual({});
+  });
 });
 
 describe('mergeConcurrentNotes', () => {
