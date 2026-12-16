@@ -5,13 +5,12 @@ import {
   partitionPlayerLists,
   partitionTournaments,
 } from '@/lib/validators';
-import { rebaseLegacyHashes, type CollectionSyncState, type LocalItem } from '@/lib/sync/engine';
+import type { CollectionSyncState, LocalItem } from '@/lib/sync/engine';
 import { hashRecord } from '@/lib/sync/hash';
 import {
   SYNC_META_PREFIX,
   loadSyncMeta,
   parseSyncMeta,
-  saveSyncMeta,
   type MetaStorage,
 } from '@/lib/sync/meta';
 import type { SyncCollection } from '@/lib/sync/types';
@@ -72,12 +71,14 @@ function hasOverlongName(raw: unknown): boolean {
 }
 
 /**
- * When reading legacy storage shortened any name on `raw`, return the hash of the
- * pre-clamp serialized record so sync still recognizes unchanged tracked copies and
- * queued pre-upgrade offline edits. Returns undefined when no name changed.
+ * Rebuild the canonical pre-clamp serialized record when reading legacy storage
+ * shortened any name on `raw`. Returns `null` when no name changed.
  */
-function legacyPreClampHash(raw: unknown, serialized: Record<string, unknown>): string | undefined {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+export function restoreLegacyRecordNames(
+  raw: unknown,
+  serialized: Record<string, unknown>
+): Record<string, unknown> | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const record = raw as { name?: unknown; players?: unknown };
   const rawName = typeof record.name === 'string' ? record.name : undefined;
   let changed = rawName !== undefined && rawName !== serialized.name;
@@ -112,12 +113,22 @@ function legacyPreClampHash(raw: unknown, serialized: Record<string, unknown>): 
     }
   }
 
-  if (!changed) return undefined;
-  return hashRecord({
+  if (!changed) return null;
+  return {
     ...serialized,
     ...(rawName !== undefined ? { name: rawName } : {}),
     ...(restoredPlayers !== null ? { players: restoredPlayers } : {}),
-  });
+  };
+}
+
+/**
+ * When reading legacy storage shortened any name on `raw`, return the hash of the
+ * pre-clamp serialized record so sync still recognizes unchanged tracked copies and
+ * queued pre-upgrade offline edits. Returns undefined when no name changed.
+ */
+function legacyPreClampHash(raw: unknown, serialized: Record<string, unknown>): string | undefined {
+  const restored = restoreLegacyRecordNames(raw, serialized);
+  return restored ? hashRecord(restored) : undefined;
 }
 
 export function parseLocalTournamentItem(entry: unknown): (LocalItem & { data: Record<string, unknown> }) | null {
@@ -158,7 +169,8 @@ function preserveMatchingLegacyEntries<T>(
   collection: SyncCollection,
   existingRaw: readonly unknown[],
   expectedHashes: ReadonlySet<string>,
-  outgoing: T[]
+  outgoing: T[],
+  excludeIds?: ReadonlySet<string>
 ): unknown[] {
   if (expectedHashes.size === 0) return outgoing;
 
@@ -168,6 +180,7 @@ function preserveMatchingLegacyEntries<T>(
     if (!hasOverlongName(rawEntry)) continue;
     const parsed = parseLocalItem(collection, rawEntry);
     if (!parsed || parsed.legacyHash === undefined) continue;
+    if (excludeIds?.has(parsed.id)) continue;
     if (!expectedHashes.has(`${parsed.id}\u0000${parsed.legacyHash}`)) continue;
     const key = `${parsed.id}\u0000${hashRecord(parsed.data)}`;
     if (!preservedByKey.has(key)) {
@@ -198,97 +211,72 @@ function preserveMatchingLegacyEntries<T>(
 }
 
 /**
- * Rebase any matching pre-clamp tracked or queued change hashes for `userId` before
- * overwriting the account's storage key with clamped records. Returns false only if
- * persisting updated sync metadata fails.
- */
-export function rebaseAccountLegacyHashes(
-  storage: MetaStorage,
-  userId: string,
-  collection: SyncCollection,
-  accountKey: string
-): boolean {
-  const existingRaw = readJsonFrom(storage, accountKey);
-  if (!Array.isArray(existingRaw) || !existingRaw.some(hasOverlongName)) {
-    return true;
-  }
-
-  const legacyItems: LocalItem[] = [];
-  for (const rawEntry of existingRaw) {
-    if (!hasOverlongName(rawEntry)) continue;
-    const parsed = parseLocalItem(collection, rawEntry);
-    if (parsed && parsed.legacyHash !== undefined) legacyItems.push(parsed);
-  }
-  if (legacyItems.length === 0) return true;
-
-  const meta = loadSyncMeta(storage, userId);
-  const rebased = rebaseLegacyHashes(meta.collections[collection], legacyItems);
-  if (!rebased.changed) return true;
-
-  try {
-    saveSyncMeta(storage, userId, {
-      ...meta,
-      collections: {
-        ...meta.collections,
-        [collection]: rebased.state,
-      },
-    });
-    return true;
-  } catch (error) {
-    console.error('Could not save rebased sync state:', error);
-    return false;
-  }
-}
-
-/**
- * Fallback when `rebaseAccountLegacyHashes` could not persist sync metadata: preserve
- * raw untouched over-long entries referenced by `userId`'s sync state so a collection
- * write does not drop their pre-clamp hashes.
+ * Preserve raw untouched over-long entries referenced by `userId`'s sync bookkeeping so
+ * unrelated collection writes keep shared storage and sync hashes aligned across tabs,
+ * in-flight sync passes, and storage errors. Entries whose id is in `excludeIds` or whose
+ * content changed are always written clamped.
  */
 export function preserveAccountLegacyEntries<T>(
   storage: MetaStorage,
   userId: string,
   collection: SyncCollection,
   accountKey: string,
-  outgoing: T[]
+  outgoing: T[],
+  excludeIds?: ReadonlySet<string>
 ): unknown[] {
-  const existingRaw = readJsonFrom(storage, accountKey);
-  if (!Array.isArray(existingRaw) || !existingRaw.some(hasOverlongName)) {
+  try {
+    const existingRaw = readJsonFrom(storage, accountKey);
+    if (!Array.isArray(existingRaw) || !existingRaw.some(hasOverlongName)) {
+      return outgoing;
+    }
+    const hashes = new Set<string>();
+    collectCollectionHashes(loadSyncMeta(storage, userId).collections[collection], hashes);
+    return preserveMatchingLegacyEntries(collection, existingRaw, hashes, outgoing, excludeIds);
+  } catch {
     return outgoing;
   }
-  const hashes = new Set<string>();
-  collectCollectionHashes(loadSyncMeta(storage, userId).collections[collection], hashes);
-  return preserveMatchingLegacyEntries(collection, existingRaw, hashes, outgoing);
 }
 
 /**
  * Before writing to the shared guest key, preserve raw untouched over-long entries whose
  * pre-clamp hash is still referenced by an unmigrated account's sync bookkeeping so later
  * account sign-in migration still matches them. Any entry modified by the guest differs
- * in clamped hash and is written clamped without touching any account's sync state.
+ * in clamped hash (or is in `excludeIds`) and is written clamped without touching any
+ * account's sync state.
  */
 export function preserveUnmigratedGuestEntries<T>(
   storage: MetaStorage,
   collection: SyncCollection,
   guestKey: string,
   accountKeyFor: (userId: string) => string,
-  outgoing: T[]
+  outgoing: T[],
+  excludeIds?: ReadonlySet<string>
 ): unknown[] {
-  const existingRaw = readJsonFrom(storage, guestKey);
-  if (!Array.isArray(existingRaw) || !existingRaw.some(hasOverlongName)) {
+  try {
+    const existingRaw = readJsonFrom(storage, guestKey);
+    if (!Array.isArray(existingRaw) || !existingRaw.some(hasOverlongName)) {
+      return outgoing;
+    }
+
+    const unmigratedHashes = new Set<string>();
+    for (let i = 0; i < storage.length; i++) {
+      const key = storage.key(i);
+      if (!key || !key.startsWith(SYNC_META_PREFIX)) continue;
+      const uid = key.slice(SYNC_META_PREFIX.length);
+      if (!uid) continue;
+      if (storage.getItem(accountKeyFor(uid)) !== null) continue;
+      const state = parseSyncMeta(storage.getItem(key)).collections[collection];
+      collectCollectionHashes(state, unmigratedHashes);
+    }
+
+    return preserveMatchingLegacyEntries(
+      collection,
+      existingRaw,
+      unmigratedHashes,
+      outgoing,
+      excludeIds
+    );
+  } catch {
     return outgoing;
   }
-
-  const unmigratedHashes = new Set<string>();
-  for (let i = 0; i < storage.length; i++) {
-    const key = storage.key(i);
-    if (!key || !key.startsWith(SYNC_META_PREFIX)) continue;
-    const uid = key.slice(SYNC_META_PREFIX.length);
-    if (!uid) continue;
-    if (storage.getItem(accountKeyFor(uid)) !== null) continue;
-    const state = parseSyncMeta(storage.getItem(key)).collections[collection];
-    collectCollectionHashes(state, unmigratedHashes);
-  }
-
-  return preserveMatchingLegacyEntries(collection, existingRaw, unmigratedHashes, outgoing);
 }

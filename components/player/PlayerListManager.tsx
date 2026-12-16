@@ -79,7 +79,7 @@ function PlayerListManagerScope({ userId }: { userId: string | null }) {
     setPlayers(
       list.players.map((p, idx) => ({
         id: uuidv4(),
-        name: clampName(p.name),
+        name: clampName(p?.name),
         seed: idx + 1,
       }))
     );
@@ -436,7 +436,7 @@ function PlayerListManagerScope({ userId }: { userId: string | null }) {
                   >
                     {idx + 1}
                   </div>
-                  <span className="font-medium">{p.name}</span>
+                  <span className="font-medium">{p?.name ?? ''}</span>
                 </div>
               ))}
             </div>

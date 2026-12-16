@@ -853,4 +853,64 @@ describe('PlayerListManager session scope isolation', () => {
       root.unmount();
     });
   });
+
+  test('stored list with malformed player objects (players: [{}]) never throws when selected or edited and stays preserved in storage', async () => {
+    const env = installBrowserEnv();
+    activeCleanup = env.cleanup;
+
+    const malformedList = {
+      id: 'bad-players-list',
+      name: 'Malformed Players Roster',
+      players: [{}],
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    };
+    const validList = playerListData('good-list', 'Healthy Roster');
+    env.storage.setItem(storageKeyFor('player-lists', null), JSON.stringify([malformedList, validList]));
+
+    const session = createSessionController({ data: null, isPending: false });
+    const root = createRoot(env.container as unknown as Element);
+
+    await act(async () => {
+      root.render(
+        createElement(
+          TournamentProvider,
+          { useSession: session.useSession },
+          createElement(
+            SyncProvider,
+            { useSession: session.useSession },
+            createElement(PlayerListManager)
+          )
+        )
+      );
+    });
+
+    // Malformed player-object entries are filtered out as unreadable so they never reach loadEditor;
+    // saving another list must still preserve the malformed raw entry untouched in storage.
+    const malformedButton = walkElements(env.container).find(
+      (el) => el.tagName === 'BUTTON' && el.textContent.includes('Malformed Players Roster')
+    );
+    expect(malformedButton).toBeUndefined();
+
+    // Editing and updating the healthy list must preserve the malformed raw entry in storage
+    await act(async () => {
+      clickElement(findButton(env.container, 'Healthy Roster'));
+    });
+    await act(async () => {
+      clickElement(findButton(env.container, 'Edit'));
+    });
+    await act(async () => {
+      clickElement(findButton(env.container, 'Update List'));
+    });
+
+    const rawStored = JSON.parse(env.storage.getItem(storageKeyFor('player-lists', null)) ?? '[]') as Array<{
+      id?: string;
+    }>;
+    expect(rawStored.some((entry) => entry.id === 'bad-players-list')).toBe(true);
+    expect(rawStored.some((entry) => entry.id === 'good-list')).toBe(true);
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
 });

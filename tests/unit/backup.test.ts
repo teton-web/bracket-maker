@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { parseBackupFile, restoreBackup, type BackupData } from '@/lib/backup';
+import { exportFullBackup, parseBackupFile, restoreBackup, type BackupData } from '@/lib/backup';
 import {
   importAll,
   importCandidateIds,
@@ -28,8 +28,14 @@ import {
 import {
   PLAYER_LISTS_STORAGE_KEY,
   STORAGE_KEY,
+  deletePlayerList,
   deleteTournament,
+  loadPlayerLists,
+  loadTournaments,
+  loadVisiblePlayerLists,
   loadVisibleTournaments,
+  savePlayerList,
+  saveTournament,
   storageKeyFor,
 } from '@/lib/storage';
 import type { LocalCollection } from '@/lib/sync/runner';
@@ -623,5 +629,97 @@ describe('backup schema validation before storage writes', () => {
     expect((await store.get('player-lists', 'alice', 'l-legacy'))?.name).toBe('Cloud Updated Roster');
     expect((await store.get('tournaments', 'alice', 't-new'))?.name).toBe('Merged Cup');
     expect((await store.get('player-lists', 'alice', 'l-new'))?.name).toBe('Merged Roster');
+  });
+
+  test('preserves unreadable future-format entries across backup export, empty merge restore, and collection writes', () => {
+    const env = installStorageEnv();
+    activeCleanup = env.cleanup;
+
+    const futureTournament = {
+      id: 'future-t1',
+      name: 'Future Format Cup',
+      format: 'ladder-v2',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      completedAt: null,
+    };
+    const futureList = {
+      id: 'future-l1',
+      name: 'Future Roster',
+      members: ['Alice', 'Bob'],
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    };
+    const validT = tournamentData('t-valid', 'Valid Cup');
+    const validL = playerListData('l-valid', 'Valid Roster');
+
+    env.storage.setItem(storageKeyFor('tournaments', 'alice'), JSON.stringify([futureTournament, null, validT]));
+    env.storage.setItem(storageKeyFor('player-lists', 'alice'), JSON.stringify([futureList, null, validL]));
+
+    // Typed loaders omit null and unreadable future-format entries
+    expect(loadTournaments('alice').map((t) => t.id)).toEqual(['t-valid']);
+    expect(loadVisibleTournaments('alice').map((t) => t.id)).toEqual(['t-valid']);
+    expect(loadPlayerLists('alice').map((l) => l.id)).toEqual(['l-valid']);
+    expect(loadVisiblePlayerLists('alice').map((l) => l.id)).toEqual(['l-valid']);
+
+    // Backup export includes unreadable future-format entries and omits null
+    const exported = JSON.parse(exportFullBackup('alice')) as {
+      data: { tournaments: Array<{ id?: string }>; playerLists: Array<{ id?: string }> };
+    };
+    expect(exported.data.tournaments.map((t) => t.id)).toEqual(['future-t1', 't-valid']);
+    expect(exported.data.playerLists.map((l) => l.id)).toEqual(['future-l1', 'l-valid']);
+
+    // Empty merge restore preserves unreadable future-format entries in storage
+    const emptyBackup: BackupData = {
+      version: 1,
+      exportedAt: new Date(T0).toISOString(),
+      appName: 'bracket-maker',
+      data: { tournaments: [], playerLists: [] },
+    };
+    restoreBackup(emptyBackup, 'merge', 'alice', () => T0);
+
+    const tournamentsAfterMerge = JSON.parse(
+      env.storage.getItem(storageKeyFor('tournaments', 'alice')) ?? '[]'
+    ) as Array<Record<string, unknown> | null>;
+    const listsAfterMerge = JSON.parse(
+      env.storage.getItem(storageKeyFor('player-lists', 'alice')) ?? '[]'
+    ) as Array<Record<string, unknown> | null>;
+    expect(tournamentsAfterMerge.some((e) => e?.id === 'future-t1')).toBe(true);
+    expect(listsAfterMerge.some((e) => e?.id === 'future-l1')).toBe(true);
+
+    // saveTournament / deleteTournament / savePlayerList / deletePlayerList preserve unreadable entries
+    const extraT = tournamentData('t-extra', 'Extra Cup');
+    saveTournament(
+      {
+        ...(extraT as unknown as Parameters<typeof saveTournament>[0]),
+        createdAt: new Date(extraT.createdAt),
+        completedAt: null,
+      },
+      'alice'
+    );
+    deleteTournament('t-extra', 'alice');
+    expect(
+      (JSON.parse(env.storage.getItem(storageKeyFor('tournaments', 'alice')) ?? '[]') as Array<{ id?: string } | null>).some(
+        (e) => e?.id === 'future-t1'
+      )
+    ).toBe(true);
+
+    expect(
+      savePlayerList(
+        {
+          id: 'l-extra',
+          name: 'Extra Roster',
+          players: [{ name: 'Zed' }],
+          createdAt: new Date(T0),
+          updatedAt: new Date(T0),
+        },
+        'alice'
+      )
+    ).toBe(true);
+    deletePlayerList('l-extra', 'alice');
+    expect(
+      (JSON.parse(env.storage.getItem(storageKeyFor('player-lists', 'alice')) ?? '[]') as Array<{ id?: string } | null>).some(
+        (e) => e?.id === 'future-l1'
+      )
+    ).toBe(true);
   });
 });

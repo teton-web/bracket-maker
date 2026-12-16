@@ -43,7 +43,6 @@ import { isSharePath } from '@/lib/share/privacy';
 import {
   preserveAccountLegacyEntries,
   preserveUnmigratedGuestEntries,
-  rebaseAccountLegacyHashes,
 } from '@/lib/sync/legacy-hashes';
 import { migrateLegacyAccountStorage, serializeTournament } from '@/lib/sync/local-data';
 import { bindPendingRecord, hiddenGuestIdsForUser, syncMetaKey } from '@/lib/sync/meta';
@@ -93,6 +92,15 @@ interface TournamentContextType {
   applySyncedTournaments: (changes: { upsert: Tournament[]; remove: string[] }, expectedUserId?: string) => boolean;
   /** Re-read the active account's tournament key from localStorage (e.g. after legacy migration). */
   reloadAccountTournaments: (expectedUserId?: string) => void;
+}
+
+function getLocalStorage(): Storage | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    return window.localStorage;
+  } catch {
+    return null;
+  }
 }
 
 // Helper to serialize tournaments for storage
@@ -166,8 +174,9 @@ export function TournamentProvider({
     isPending: !sharePage,
   }));
   const handleSessionChange = useCallback((next: { userId: string | null; isPending: boolean }) => {
-    if (next.userId && typeof window !== 'undefined') {
-      migrateLegacyAccountStorage(window.localStorage, next.userId);
+    if (next.userId) {
+      const storage = getLocalStorage();
+      if (storage) migrateLegacyAccountStorage(storage, next.userId);
     }
     setSessionState((prev) =>
       prev.userId === next.userId && prev.isPending === next.isPending ? prev : next
@@ -229,7 +238,8 @@ function TournamentProviderInner({
     });
     const metaKey = syncMetaKey(userId);
     const onStorage = (event: StorageEvent) => {
-      if (event.storageArea !== window.localStorage) return;
+      const storage = getLocalStorage();
+      if (!storage || event.storageArea !== storage) return;
       if (event.key === null || event.key === metaKey) setMetaVersion((v) => v + 1);
     };
     window.addEventListener('storage', onStorage);
@@ -253,9 +263,11 @@ function TournamentProviderInner({
 
   const tournaments = useMemo(() => {
     void metaVersion;
-    if (!userId || typeof window === 'undefined') return guestParsed.valid;
+    if (!userId) return guestParsed.valid;
+    const storage = getLocalStorage();
+    if (!storage) return accountParsed.valid;
     const accountIds = new Set(accountParsed.valid.map((t) => t.id));
-    const hidden = hiddenGuestIdsForUser(window.localStorage, userId, 'tournaments');
+    const hidden = hiddenGuestIdsForUser(storage, userId, 'tournaments');
     const visibleGuest = guestParsed.valid.filter((t) => !accountIds.has(t.id) && !hidden.has(t.id));
     return [...accountParsed.valid, ...visibleGuest];
   }, [userId, accountParsed.valid, guestParsed.valid, metaVersion]);
@@ -297,33 +309,41 @@ function TournamentProviderInner({
 
   const syncVisibleRef = useCallback((account: Tournament[], guest: Tournament[]) => {
     const activeUser = userIdRef.current;
-    if (!activeUser || typeof window === 'undefined') {
+    if (!activeUser) {
       tournamentsRef.current = guest;
       return;
     }
+    const storage = getLocalStorage();
+    if (!storage) {
+      tournamentsRef.current = account;
+      return;
+    }
     const accountIds = new Set(account.map((t) => t.id));
-    const hidden = hiddenGuestIdsForUser(window.localStorage, activeUser, 'tournaments');
+    const hidden = hiddenGuestIdsForUser(storage, activeUser, 'tournaments');
     tournamentsRef.current = [...account, ...guest.filter((t) => !accountIds.has(t.id) && !hidden.has(t.id))];
   }, []);
 
   const findTournament = (id: string) => tournamentsRef.current.find((t) => t.id === id);
 
   const writeAccountTournaments = useCallback(
-    (updated: Tournament[], options?: { onlyIfSaved?: boolean }) => {
+    (
+      updated: Tournament[],
+      options?: { onlyIfSaved?: boolean; excludeIds?: ReadonlySet<string> }
+    ) => {
       const serialized = serializeTournaments(updated);
       let entries: unknown[] = serialized;
       const activeUser = userIdRef.current;
-      if (activeUser && typeof window !== 'undefined') {
+      const storage = getLocalStorage();
+      if (activeUser && storage) {
         const key = storageKeyFor('tournaments', activeUser);
-        if (!rebaseAccountLegacyHashes(window.localStorage, activeUser, 'tournaments', key)) {
-          entries = preserveAccountLegacyEntries(
-            window.localStorage,
-            activeUser,
-            'tournaments',
-            key,
-            serialized
-          );
-        }
+        entries = preserveAccountLegacyEntries(
+          storage,
+          activeUser,
+          'tournaments',
+          key,
+          serialized,
+          options?.excludeIds
+        );
       }
       const saved = setRawAccountTournaments(
         [...entries, ...accountInvalidRef.current],
@@ -339,18 +359,22 @@ function TournamentProviderInner({
   );
 
   const writeGuestTournaments = useCallback(
-    (updated: Tournament[], options?: { onlyIfSaved?: boolean }) => {
+    (
+      updated: Tournament[],
+      options?: { onlyIfSaved?: boolean; excludeIds?: ReadonlySet<string> }
+    ) => {
       const serialized = serializeTournaments(updated);
-      const entries =
-        typeof window !== 'undefined'
-          ? preserveUnmigratedGuestEntries(
-              window.localStorage,
-              'tournaments',
-              STORAGE_KEY,
-              (uid) => storageKeyFor('tournaments', uid),
-              serialized
-            )
-          : serialized;
+      const storage = getLocalStorage();
+      const entries = storage
+        ? preserveUnmigratedGuestEntries(
+            storage,
+            'tournaments',
+            STORAGE_KEY,
+            (uid) => storageKeyFor('tournaments', uid),
+            serialized,
+            options?.excludeIds
+          )
+        : serialized;
       const saved = setRawGuestTournaments(
         [...entries, ...guestInvalidRef.current],
         options
@@ -416,17 +440,18 @@ function TournamentProviderInner({
       const updated = [...byId.values()];
       const serialized = serializeTournaments(updated);
       let entries: unknown[] = serialized;
-      if (typeof window !== 'undefined') {
+      const storage = getLocalStorage();
+      if (storage) {
         const key = storageKeyFor('tournaments', activeUser);
-        if (!rebaseAccountLegacyHashes(window.localStorage, activeUser, 'tournaments', key)) {
-          entries = preserveAccountLegacyEntries(
-            window.localStorage,
-            activeUser,
-            'tournaments',
-            key,
-            serialized
-          );
-        }
+        const upsertedIds = new Set(upsert.map((t) => t.id));
+        entries = preserveAccountLegacyEntries(
+          storage,
+          activeUser,
+          'tournaments',
+          key,
+          serialized,
+          upsertedIds
+        );
       }
       // Only if saved: sync then knows to keep the revision it had and try again later
       const saved = setRawAccountTournaments(
@@ -474,14 +499,15 @@ function TournamentProviderInner({
     const activeUser = userIdRef.current;
     if (activeUser) {
       const updated = [...accountTournamentsRef.current, tournament];
-      if (typeof window !== 'undefined') {
-        bindPendingRecord(window.localStorage, activeUser, 'tournaments', tournament.id);
+      const storage = getLocalStorage();
+      if (storage) {
+        bindPendingRecord(storage, activeUser, 'tournaments', tournament.id);
       }
-      writeAccountTournaments(updated);
+      writeAccountTournaments(updated, { excludeIds: new Set([tournament.id]) });
       announceDataChange(LOCAL_DATA_CHANGED_EVENT, 'tournaments', undefined, activeUser);
     } else {
       const updated = [...guestTournamentsRef.current, tournament];
-      writeGuestTournaments(updated);
+      writeGuestTournaments(updated, { excludeIds: new Set([tournament.id]) });
       announceDataChange(LOCAL_DATA_CHANGED_EVENT, 'tournaments', undefined, null);
     }
     return tournament;
@@ -503,13 +529,13 @@ function TournamentProviderInner({
       const updated = accountTournamentsRef.current.map((t) =>
         t.id === normalized.id ? normalized : t
       );
-      writeAccountTournaments(updated);
+      writeAccountTournaments(updated, { excludeIds: new Set([normalized.id]) });
       announceDataChange(LOCAL_DATA_CHANGED_EVENT, 'tournaments', undefined, activeUser);
     } else {
       const updated = guestTournamentsRef.current.map((t) =>
         t.id === normalized.id ? normalized : t
       );
-      writeGuestTournaments(updated);
+      writeGuestTournaments(updated, { excludeIds: new Set([normalized.id]) });
       if (!activeUser) {
         announceDataChange(LOCAL_DATA_CHANGED_EVENT, 'tournaments', undefined, null);
       }

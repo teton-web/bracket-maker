@@ -323,7 +323,7 @@ export default function NewTournamentPage() {
     if (list) {
       const loadedPlayers: Player[] = list.players.map((p, idx) => ({
         id: uuidv4(),
-        name: clampName(p.name),
+        name: clampName(p?.name),
         seed: idx + 1,
       }));
       setPlayers(loadedPlayers);

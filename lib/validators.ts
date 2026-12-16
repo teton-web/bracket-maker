@@ -10,6 +10,7 @@ export const MAX_NAME_LENGTH = 200;
  * non-empty input.
  */
 export function clampName(name: string, maxLength: number = MAX_NAME_LENGTH): string {
+  if (typeof name !== 'string') return '';
   const limit = Number.isFinite(maxLength) ? Math.max(1, Math.trunc(maxLength)) : MAX_NAME_LENGTH;
   if (name.length <= limit) return name;
   let end = limit;
@@ -23,6 +24,7 @@ export function clampName(name: string, maxLength: number = MAX_NAME_LENGTH): st
 
 /** Trim user-supplied name input and clamp it to `maxLength` UTF-16 code units. */
 export function normalizeNameInput(name: string, maxLength: number = MAX_NAME_LENGTH): string {
+  if (typeof name !== 'string') return '';
   return clampName(name.trim(), maxLength).trimEnd();
 }
 

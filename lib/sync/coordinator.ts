@@ -4,7 +4,6 @@ import {
   noteLocalChanges,
   noteLocalDeletes,
   notePendingCreates,
-  rebaseLegacyHashes,
   type CollectionSyncState,
   type RejectedRemote,
 } from '@/lib/sync/engine';
@@ -327,17 +326,6 @@ export async function runSyncPass(deps: SyncSessionDeps): Promise<SyncOutcome> {
       const foreign = hasDedicatedWorkingCopy
         ? undefined
         : contentHeldByOtherUsers(deps.storage, deps.userId, collection);
-      const initialItems = deps.locals[collection].read();
-      if (initialItems.some((item) => item.legacyHash !== undefined)) {
-        update(deps, (meta) => {
-          const rebased = rebaseLegacyHashes(meta.collections[collection], initialItems);
-          if (!rebased.changed) return meta;
-          return {
-            ...meta,
-            collections: { ...meta.collections, [collection]: rebased.state },
-          };
-        });
-      }
       const before = load(deps).collections[collection];
       const result = await syncCollection({
         collection,

@@ -1651,4 +1651,12 @@ describe('name length cap helpers and schemas', () => {
       else delete globals.localStorage;
     }
   });
+
+  test('clampName and normalizeNameInput tolerate non-string values without throwing', () => {
+    expect(clampName(undefined as unknown as string)).toBe('');
+    expect(clampName(null as unknown as string)).toBe('');
+    expect(clampName(42 as unknown as string)).toBe('');
+    expect(normalizeNameInput(undefined as unknown as string)).toBe('');
+    expect(normalizeNameInput(null as unknown as string)).toBe('');
+  });
 });

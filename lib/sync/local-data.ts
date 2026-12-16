@@ -10,14 +10,14 @@ import {
   announceDataChange,
   storageKeyFor,
 } from '@/lib/storage';
-import { rebaseLegacyHashes, type CollectionSyncState, type LocalItem } from '@/lib/sync/engine';
+import type { CollectionSyncState, LocalItem } from '@/lib/sync/engine';
 import { hashRecord } from '@/lib/sync/hash';
 import {
   parseLocalPlayerListItem,
   parseLocalTournamentItem,
   preserveAccountLegacyEntries,
   preserveUnmigratedGuestEntries,
-  rebaseAccountLegacyHashes,
+  restoreLegacyRecordNames,
   serializePlayerList,
   serializeTournament,
 } from '@/lib/sync/legacy-hashes';
@@ -27,9 +27,19 @@ import type { SyncCollection, SyncRecord } from '@/lib/sync/types';
 
 export { serializePlayerList, serializeTournament };
 
+function getLocalStorage(): Storage | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+}
+
 function readJson(key: string): unknown {
   try {
-    const raw = window.localStorage.getItem(key);
+    const storage = getLocalStorage();
+    const raw = storage?.getItem(key) ?? null;
     return raw ? JSON.parse(raw) : null;
   } catch {
     return null;
@@ -144,25 +154,27 @@ export function localPlayerListsFor(userId?: string | null): LocalCollection {
       }
       const serializedValid = [...byId.values()].map(serializePlayerList);
       let entriesToStore: unknown[] = serializedValid;
-      if (typeof window !== 'undefined') {
+      const storage = getLocalStorage();
+      if (storage) {
+        const upsertedIds = new Set(upsert.map((record) => record.id));
         if (userId) {
           const accountKey = storageKeyFor('player-lists', userId);
-          if (!rebaseAccountLegacyHashes(window.localStorage, userId, 'player-lists', accountKey)) {
-            entriesToStore = preserveAccountLegacyEntries(
-              window.localStorage,
-              userId,
-              'player-lists',
-              accountKey,
-              serializedValid
-            );
-          }
+          entriesToStore = preserveAccountLegacyEntries(
+            storage,
+            userId,
+            'player-lists',
+            accountKey,
+            serializedValid,
+            upsertedIds
+          );
         } else {
           entriesToStore = preserveUnmigratedGuestEntries(
-            window.localStorage,
+            storage,
             'player-lists',
             storageKeyFor('player-lists', null),
             (uid) => storageKeyFor('player-lists', uid),
-            serializedValid
+            serializedValid,
+            upsertedIds
           );
         }
       }
@@ -267,11 +279,15 @@ function migrateCollection(
     const { id, data, legacyHash } = parsed;
     if (seenIds.has(id)) continue;
     const hash = hashRecord(data);
-    const matched =
-      matchesSignedInHash(state, id, hash) || (legacyHash !== undefined && matchesSignedInHash(state, id, legacyHash));
-    if (!accountExists && matched) {
+    const matchedClamped = matchesSignedInHash(state, id, hash);
+    const matchedLegacy = legacyHash !== undefined && matchesSignedInHash(state, id, legacyHash);
+    if (!accountExists && (matchedClamped || matchedLegacy)) {
       seenIds.add(id);
-      toAdd.push(data);
+      const entryToStore =
+        matchedLegacy && !matchedClamped
+          ? (restoreLegacyRecordNames(rawGuest[i], data) ?? data)
+          : data;
+      toAdd.push(entryToStore);
       migratedEntries.push({ index: i, id, data, hash, legacyHash });
       continue;
     }
@@ -328,14 +344,6 @@ function migrateCollection(
 
   let nextState = state;
   let stateChanged = false;
-
-  // When migrated records were clamped while copying into the account key, rebind
-  // matching pre-clamp tracked and queued change hashes while keeping revisions and timestamps.
-  const rebased = rebaseLegacyHashes(nextState, migratedEntries);
-  if (rebased.changed) {
-    nextState = rebased.state;
-    stateChanged = true;
-  }
 
   if (deferredLegacyPending.length > 0) {
     const deferredSet = new Set(deferredLegacyPending);

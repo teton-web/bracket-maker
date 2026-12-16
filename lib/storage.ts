@@ -2,7 +2,6 @@ import type { Tournament, PlayerList } from '@/types/tournament';
 import {
   preserveAccountLegacyEntries,
   preserveUnmigratedGuestEntries,
-  rebaseAccountLegacyHashes,
 } from '@/lib/sync/legacy-hashes';
 import { bindPendingRecord, hiddenGuestIdsForUser, syncMetaKey } from '@/lib/sync/meta';
 import { MAX_PLAYER_LIST_PLAYERS, clampRecordNames } from '@/lib/validators';
@@ -95,92 +94,258 @@ export function onSavedDataChange(
   };
 }
 
-function isStoredRecord(value: unknown): value is Record<string, unknown> & { id: string } {
-  return (
-    Boolean(value) &&
-    typeof value === 'object' &&
-    !Array.isArray(value) &&
-    typeof (value as { id?: unknown }).id === 'string' &&
-    (value as { id: string }).id.length > 0 &&
-    typeof (value as { name?: unknown }).name === 'string' &&
-    Array.isArray((value as { players?: unknown }).players)
-  );
-}
-
-/** Returns false when tournaments couldn't be saved (storage full) and nothing changed. */
-export function saveTournaments(tournaments: Tournament[], userId?: string | null): boolean {
-  if (typeof window === 'undefined') return false;
+function getLocalStorage(): Storage | null {
+  if (typeof window === 'undefined') return null;
   try {
-    const key = storageKeyFor('tournaments', userId);
-    const clamped = tournaments.map((t) => clampRecordNames(t));
-    let entries: unknown[] = clamped;
-    if (userId) {
-      if (!rebaseAccountLegacyHashes(localStorage, userId, 'tournaments', key)) {
-        entries = preserveAccountLegacyEntries(localStorage, userId, 'tournaments', key, clamped);
-      }
-    } else {
-      entries = preserveUnmigratedGuestEntries(
-        localStorage,
-        'tournaments',
-        key,
-        (uid) => storageKeyFor('tournaments', uid),
-        clamped
-      );
-    }
-    const serialized = JSON.stringify(entries);
-    localStorage.setItem(key, serialized);
-    return true;
-  } catch (error) {
-    console.error('Failed to save tournaments:', error);
-    return false;
+    return window.localStorage;
+  } catch {
+    return null;
   }
 }
 
-export function loadTournaments(userId?: string | null): Tournament[] {
-  if (typeof window === 'undefined') return [];
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function rawEntryId(value: unknown): string | null {
+  return isPlainObject(value) && typeof value.id === 'string' && value.id.length > 0
+    ? value.id
+    : null;
+}
+
+function isStoredRecord(value: unknown): value is Record<string, unknown> & { id: string } {
+  if (!isPlainObject(value)) return false;
+  if (typeof value.id !== 'string' || value.id.length === 0) return false;
+  if (typeof value.name !== 'string') return false;
+  if (!Array.isArray(value.players)) return false;
+  return value.players.every(
+    (player) => isPlainObject(player) && typeof player.name === 'string'
+  );
+}
+
+function hydrateStoredTournament(entry: Record<string, unknown> & { id: string }): Tournament {
+  const t = entry as unknown as Tournament;
+  return clampRecordNames({
+    ...t,
+    createdAt: new Date(t.createdAt),
+    completedAt: t.completedAt ? new Date(t.completedAt) : null,
+  });
+}
+
+function hydrateStoredPlayerList(entry: Record<string, unknown> & { id: string }): PlayerList {
+  const list = entry as unknown as PlayerList;
+  return clampRecordNames({
+    ...list,
+    createdAt: new Date(list.createdAt),
+    updatedAt: new Date(list.updatedAt),
+  });
+}
+
+function readRawCollection(collection: StoredCollection, userId?: string | null): unknown[] {
+  const storage = getLocalStorage();
+  if (!storage) return [];
   try {
-    const serialized = localStorage.getItem(storageKeyFor('tournaments', userId));
+    const serialized = storage.getItem(storageKeyFor(collection, userId));
     if (!serialized) return [];
-    const parsed = JSON.parse(serialized);
-    if (!Array.isArray(parsed)) return [];
-    // Convert date strings back to Date objects, skip malformed entries, and clamp over-long names
-    const tournaments: Tournament[] = [];
-    for (const entry of parsed) {
-      if (!isStoredRecord(entry)) continue;
-      const t = entry as unknown as Tournament;
-      tournaments.push(
-        clampRecordNames({
-          ...t,
-          createdAt: new Date(t.createdAt),
-          completedAt: t.completedAt ? new Date(t.completedAt) : null,
-        })
-      );
-    }
-    return tournaments;
+    const parsed: unknown = JSON.parse(serialized);
+    return Array.isArray(parsed) ? parsed : [];
   } catch (error) {
-    console.error('Failed to load tournaments:', error);
+    console.error(`Failed to load ${collection}:`, error);
     return [];
   }
 }
 
+interface WriteCollectionOptions {
+  preserveLegacy?: boolean;
+  excludeIds?: ReadonlySet<string>;
+}
+
+function writeRawCollection(
+  collection: StoredCollection,
+  entries: unknown[],
+  userId?: string | null,
+  options?: WriteCollectionOptions
+): boolean {
+  const storage = getLocalStorage();
+  if (!storage) return false;
+  try {
+    const key = storageKeyFor(collection, userId);
+    let toStore: unknown[] = entries;
+    if (options?.preserveLegacy !== false) {
+      if (userId) {
+        toStore = preserveAccountLegacyEntries(
+          storage,
+          userId,
+          collection,
+          key,
+          entries,
+          options?.excludeIds
+        );
+      } else {
+        toStore = preserveUnmigratedGuestEntries(
+          storage,
+          collection,
+          key,
+          (uid) => storageKeyFor(collection, uid),
+          entries,
+          options?.excludeIds
+        );
+      }
+    }
+    storage.setItem(key, JSON.stringify(toStore));
+    return true;
+  } catch (error) {
+    console.error(`Failed to save ${collection}:`, error);
+    return false;
+  }
+}
+
+function toIsoOrFallback(date: Date, rawValue: unknown): string {
+  return !Number.isNaN(date.getTime()) ? date.toISOString() : String(rawValue);
+}
+
+function formatBackupEntry(collection: StoredCollection, entry: unknown): Record<string, unknown> | null {
+  if (isStoredRecord(entry)) {
+    if (collection === 'tournaments') {
+      const t = hydrateStoredTournament(entry);
+      return {
+        ...t,
+        createdAt: t.createdAt instanceof Date ? toIsoOrFallback(t.createdAt, entry.createdAt) : String(t.createdAt),
+        completedAt:
+          t.completedAt instanceof Date
+            ? toIsoOrFallback(t.completedAt, entry.completedAt)
+            : t.completedAt
+              ? String(t.completedAt)
+              : null,
+      };
+    }
+    const list = hydrateStoredPlayerList(entry);
+    return {
+      ...list,
+      createdAt: list.createdAt instanceof Date ? toIsoOrFallback(list.createdAt, entry.createdAt) : String(list.createdAt),
+      updatedAt: list.updatedAt instanceof Date ? toIsoOrFallback(list.updatedAt, entry.updatedAt) : String(list.updatedAt),
+    };
+  }
+  // Preserve unreadable plain objects (e.g. future-format records) unchanged in backups,
+  // while omitting null and non-object entries.
+  return isPlainObject(entry) ? entry : null;
+}
+
+/**
+ * Visible entries for backup export: readable records with clamped names and ISO dates,
+ * plus any unreadable plain-object entries (e.g. future-format records) preserved intact.
+ */
+export function loadVisibleEntriesForBackup(
+  collection: StoredCollection,
+  userId?: string | null
+): Record<string, unknown>[] {
+  const formatAll = (raw: unknown[]) => {
+    const out: Record<string, unknown>[] = [];
+    for (const entry of raw) {
+      const formatted = formatBackupEntry(collection, entry);
+      if (formatted) out.push(formatted);
+    }
+    return out;
+  };
+
+  if (!userId) return formatAll(readRawCollection(collection, null));
+  const storage = getLocalStorage();
+  if (!storage) return [];
+  const account = formatAll(readRawCollection(collection, userId));
+  const accountIds = new Set<string>();
+  for (const entry of account) {
+    const id = rawEntryId(entry);
+    if (id) accountIds.add(id);
+  }
+  const hidden = hiddenGuestIdsForUser(storage, userId, collection);
+  const guest = formatAll(readRawCollection(collection, null)).filter((entry) => {
+    const id = rawEntryId(entry);
+    return !id || (!accountIds.has(id) && !hidden.has(id));
+  });
+  return [...account, ...guest];
+}
+
+/**
+ * Merge incoming validated records into `collection` for `userId`, preserving existing
+ * unreadable raw entries and untouched synced legacy records while clamping new entries.
+ */
+export function mergeStoredCollection<T extends { id: string }>(
+  collection: StoredCollection,
+  incoming: T[],
+  userId?: string | null
+): boolean {
+  const raw = readRawCollection(collection, userId);
+  const existingIds = new Set<string>();
+  const next: unknown[] = [];
+
+  for (const entry of raw) {
+    const id = rawEntryId(entry);
+    if (id) existingIds.add(id);
+    next.push(isStoredRecord(entry) ? clampRecordNames(entry) : entry);
+  }
+
+  const addedIds = new Set<string>();
+  for (const item of incoming) {
+    if (!existingIds.has(item.id)) {
+      existingIds.add(item.id);
+      addedIds.add(item.id);
+      next.push(clampRecordNames(item));
+    }
+  }
+
+  return writeRawCollection(collection, next, userId, { excludeIds: addedIds });
+}
+
+/** Returns false when tournaments couldn't be saved (storage full) and nothing changed. */
+export function saveTournaments(
+  tournaments: Tournament[],
+  userId?: string | null,
+  options?: WriteCollectionOptions
+): boolean {
+  const clamped = tournaments.map((t) => clampRecordNames(t));
+  return writeRawCollection('tournaments', clamped, userId, options);
+}
+
+export function loadTournaments(userId?: string | null): Tournament[] {
+  const raw = readRawCollection('tournaments', userId);
+  const tournaments: Tournament[] = [];
+  for (const entry of raw) {
+    if (!isStoredRecord(entry)) continue;
+    tournaments.push(hydrateStoredTournament(entry));
+  }
+  return tournaments;
+}
+
 export function loadVisibleTournaments(userId?: string | null): Tournament[] {
   if (!userId) return loadTournaments(null);
+  const storage = getLocalStorage();
+  if (!storage) return [];
   const account = loadTournaments(userId);
   const accountIds = new Set(account.map((t) => t.id));
-  const hidden = hiddenGuestIdsForUser(localStorage, userId, 'tournaments');
+  const hidden = hiddenGuestIdsForUser(storage, userId, 'tournaments');
   const guest = loadTournaments(null).filter((t) => !accountIds.has(t.id) && !hidden.has(t.id));
   return [...account, ...guest];
 }
 
 export function saveTournament(tournament: Tournament, userId?: string | null): void {
-  const tournaments = loadTournaments(userId);
-  const index = tournaments.findIndex((t) => t.id === tournament.id);
-  if (index >= 0) {
-    tournaments[index] = tournament;
-  } else {
-    tournaments.push(tournament);
+  const normalized = clampRecordNames(tournament);
+  const raw = readRawCollection('tournaments', userId);
+  const next: unknown[] = [];
+  let replaced = false;
+  for (const entry of raw) {
+    if (rawEntryId(entry) === normalized.id) {
+      if (!replaced) {
+        next.push(normalized);
+        replaced = true;
+      }
+      continue;
+    }
+    next.push(isStoredRecord(entry) ? clampRecordNames(entry) : entry);
   }
-  saveTournaments(tournaments, userId);
+  if (!replaced) next.push(normalized);
+  writeRawCollection('tournaments', next, userId, {
+    excludeIds: new Set([normalized.id]),
+  });
 }
 
 export function getTournament(id: string, userId?: string | null): Tournament | null {
@@ -189,75 +354,75 @@ export function getTournament(id: string, userId?: string | null): Tournament | 
 }
 
 export function deleteTournament(id: string, userId?: string | null): void {
-  const tournaments = loadTournaments(userId);
-  const filtered = tournaments.filter((t) => t.id !== id);
-  saveTournaments(filtered, userId);
+  const raw = readRawCollection('tournaments', userId);
+  const next: unknown[] = [];
+  for (const entry of raw) {
+    if (rawEntryId(entry) === id) continue;
+    next.push(isStoredRecord(entry) ? clampRecordNames(entry) : entry);
+  }
+  writeRawCollection('tournaments', next, userId);
 }
 
 /** Returns false when the lists couldn't be saved (storage full) and nothing changed. */
-export function savePlayerLists(playerLists: PlayerList[], userId?: string | null): boolean {
-  if (typeof window === 'undefined') return false;
-  try {
-    const key = storageKeyFor('player-lists', userId);
-    const clamped = playerLists.map((list) => clampRecordNames(list));
-    let entries: unknown[] = clamped;
-    if (userId) {
-      if (!rebaseAccountLegacyHashes(localStorage, userId, 'player-lists', key)) {
-        entries = preserveAccountLegacyEntries(localStorage, userId, 'player-lists', key, clamped);
-      }
-    } else {
-      entries = preserveUnmigratedGuestEntries(
-        localStorage,
-        'player-lists',
-        key,
-        (uid) => storageKeyFor('player-lists', uid),
-        clamped
-      );
-    }
-    const serialized = JSON.stringify(entries);
-    localStorage.setItem(key, serialized);
-    return true;
-  } catch (error) {
-    console.error('Failed to save player lists:', error);
-    return false;
-  }
+export function savePlayerLists(
+  playerLists: PlayerList[],
+  userId?: string | null,
+  options?: WriteCollectionOptions
+): boolean {
+  const clamped = playerLists.map((list) => clampRecordNames(list));
+  return writeRawCollection('player-lists', clamped, userId, options);
 }
 
 export function loadPlayerLists(userId?: string | null): PlayerList[] {
-  if (typeof window === 'undefined') return [];
-  try {
-    const serialized = localStorage.getItem(storageKeyFor('player-lists', userId));
-    if (!serialized) return [];
-    const parsed = JSON.parse(serialized);
-    if (!Array.isArray(parsed)) return [];
-    // Convert date strings back to Date objects, skip malformed entries, and clamp over-long names
-    const playerLists: PlayerList[] = [];
-    for (const entry of parsed) {
-      if (!isStoredRecord(entry)) continue;
-      const list = entry as unknown as PlayerList;
-      playerLists.push(
-        clampRecordNames({
-          ...list,
-          createdAt: new Date(list.createdAt),
-          updatedAt: new Date(list.updatedAt),
-        })
-      );
-    }
-    return playerLists;
-  } catch (error) {
-    console.error('Failed to load player lists:', error);
-    return [];
+  const raw = readRawCollection('player-lists', userId);
+  const playerLists: PlayerList[] = [];
+  for (const entry of raw) {
+    if (!isStoredRecord(entry)) continue;
+    playerLists.push(hydrateStoredPlayerList(entry));
   }
+  return playerLists;
 }
 
 /** Account lists plus browser-local guest lists kept on this device. */
 export function loadVisiblePlayerLists(userId?: string | null): PlayerList[] {
   if (!userId) return loadPlayerLists(null);
+  const storage = getLocalStorage();
+  if (!storage) return [];
   const account = loadPlayerLists(userId);
   const accountIds = new Set(account.map((l) => l.id));
-  const hidden = hiddenGuestIdsForUser(localStorage, userId, 'player-lists');
+  const hidden = hiddenGuestIdsForUser(storage, userId, 'player-lists');
   const guest = loadPlayerLists(null).filter((l) => !accountIds.has(l.id) && !hidden.has(l.id));
   return [...account, ...guest];
+}
+
+function upsertRawPlayerList(playerList: PlayerList, scopeUserId?: string | null): boolean {
+  const raw = readRawCollection('player-lists', scopeUserId);
+  const next: unknown[] = [];
+  let replaced = false;
+  for (const entry of raw) {
+    if (rawEntryId(entry) === playerList.id) {
+      if (!replaced) {
+        next.push(playerList);
+        replaced = true;
+      }
+      continue;
+    }
+    next.push(isStoredRecord(entry) ? clampRecordNames(entry) : entry);
+  }
+  if (!replaced) next.push(playerList);
+  return writeRawCollection('player-lists', next, scopeUserId, {
+    excludeIds: new Set([playerList.id]),
+  });
+}
+
+function removeRawPlayerList(id: string, scopeUserId?: string | null): boolean {
+  const raw = readRawCollection('player-lists', scopeUserId);
+  const next: unknown[] = [];
+  for (const entry of raw) {
+    if (rawEntryId(entry) === id) continue;
+    next.push(isStoredRecord(entry) ? clampRecordNames(entry) : entry);
+  }
+  return writeRawCollection('player-lists', next, scopeUserId);
 }
 
 export function savePlayerList(playerList: PlayerList, userId?: string | null): boolean {
@@ -267,37 +432,28 @@ export function savePlayerList(playerList: PlayerList, userId?: string | null): 
   const normalizedList = clampRecordNames(playerList);
 
   if (!userId) {
-    const playerLists = loadPlayerLists(null);
-    const index = playerLists.findIndex((l) => l.id === normalizedList.id);
-    if (index >= 0) playerLists[index] = normalizedList;
-    else playerLists.push(normalizedList);
-    const saved = savePlayerLists(playerLists, null);
+    const saved = upsertRawPlayerList(normalizedList, null);
     if (saved) announceDataChange(LOCAL_DATA_CHANGED_EVENT, 'player-lists', undefined, null);
     return saved;
   }
 
+  const storage = getLocalStorage();
+  if (!storage) return false;
   const accountLists = loadPlayerLists(userId);
-  const accountIndex = accountLists.findIndex((l) => l.id === normalizedList.id);
-  const hidden = hiddenGuestIdsForUser(localStorage, userId, 'player-lists');
+  const accountHas = accountLists.some((l) => l.id === normalizedList.id);
+  const hidden = hiddenGuestIdsForUser(storage, userId, 'player-lists');
   const guestLists = loadPlayerLists(null);
-  const guestIndex = guestLists.findIndex((l) => l.id === normalizedList.id);
+  const guestHas = guestLists.some((l) => l.id === normalizedList.id);
 
   // Editing a guest list that was kept local on this device updates guest storage only
-  if (accountIndex < 0 && guestIndex >= 0 && !hidden.has(normalizedList.id)) {
-    guestLists[guestIndex] = normalizedList;
-    return savePlayerLists(guestLists, null);
+  if (!accountHas && guestHas && !hidden.has(normalizedList.id)) {
+    return upsertRawPlayerList(normalizedList, null);
   }
 
-  const isNewAccountList = accountIndex < 0;
-  if (accountIndex >= 0) {
-    accountLists[accountIndex] = normalizedList;
-  } else {
-    accountLists.push(normalizedList);
-  }
-  const saved = savePlayerLists(accountLists, userId);
+  const saved = upsertRawPlayerList(normalizedList, userId);
   if (!saved) return false;
-  if (isNewAccountList) {
-    bindPendingRecord(localStorage, userId, 'player-lists', normalizedList.id);
+  if (!accountHas) {
+    bindPendingRecord(storage, userId, 'player-lists', normalizedList.id);
   }
   announceDataChange(LOCAL_DATA_CHANGED_EVENT, 'player-lists', undefined, userId);
   return true;
@@ -310,21 +466,21 @@ export function getPlayerList(id: string, userId?: string | null): PlayerList | 
 
 export function deletePlayerList(id: string, userId?: string | null): void {
   if (!userId) {
-    const playerLists = loadPlayerLists(null);
-    savePlayerLists(playerLists.filter((l) => l.id !== id), null);
+    removeRawPlayerList(id, null);
     announceDataChange(LOCAL_DATA_CHANGED_EVENT, 'player-lists', [id], null);
     return;
   }
 
+  const storage = getLocalStorage();
+  if (!storage) return;
   const accountLists = loadPlayerLists(userId);
   if (accountLists.some((l) => l.id === id)) {
-    savePlayerLists(accountLists.filter((l) => l.id !== id), userId);
+    removeRawPlayerList(id, userId);
     announceDataChange(LOCAL_DATA_CHANGED_EVENT, 'player-lists', [id], userId);
     return;
   }
 
-  const hidden = hiddenGuestIdsForUser(localStorage, userId, 'player-lists');
+  const hidden = hiddenGuestIdsForUser(storage, userId, 'player-lists');
   if (hidden.has(id)) return;
-  const guestLists = loadPlayerLists(null);
-  savePlayerLists(guestLists.filter((l) => l.id !== id), null);
+  removeRawPlayerList(id, null);
 }
