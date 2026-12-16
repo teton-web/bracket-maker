@@ -47,3 +47,5 @@ Verified locally on `bm-hardening-6` (in order):
 - `bun test`: 292 passed, 0 failed across 19 files (baseline 286; +6 new unit tests, 0 dropped).
 - `DATABASE_URL="" NEON_AUTH_BASE_URL="" NEON_AUTH_COOKIE_SECRET="" bun run build`: passed.
 - `DATABASE_URL="" bun run test --project=chromium --workers=2 --reporter=line`: 107 passed, 0 failed (baseline 106; +1 new E2E test, 0 flakes).
+
+- 2026-12-16 08:10 MST: independent full checks on 8a66384 pass (lint 0, typechecks, 292 unit, build, 107 e2e). Pushing and opening PR into dev.
