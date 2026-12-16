@@ -49,3 +49,7 @@ Verified locally on `bm-hardening-6` (in order):
 - `DATABASE_URL="" bun run test --project=chromium --workers=2 --reporter=line`: 107 passed, 0 failed (baseline 106; +1 new E2E test, 0 flakes).
 
 - 2026-12-16 08:10 MST: independent full checks on 8a66384 pass (lint 0, typechecks, 292 unit, build, 107 e2e). Pushing and opening PR into dev.
+
+- 2026-12-16 08:25 MST: PR #18 merged into dev (c3f6539). Codex: no findings. CI green. Rerunning full checks on dev before release.
+
+- 2026-12-16 08:55 MST: full checks on dev c3f6539: lint 0, typechecks, 292 unit, build pass. e2e first run 106/107 (auth-pages.spec.ts:4 timed out while header showed Loading account); auth-pages rerun 8/8; full e2e rerun 107/107. No drizzle changes, no new env. Rollback target dpl_72HPpqbGYxAmRP9RGCBDKT1HMw39. Opening release PR.
