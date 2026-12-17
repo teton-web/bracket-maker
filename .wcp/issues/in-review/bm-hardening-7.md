@@ -75,3 +75,7 @@ Verified locally on `bm-hardening-7` (in order):
 - `bun test`: 315 passed, 0 failed across 19 files (up from 308; +7 new unit tests, 0 dropped).
 - `DATABASE_URL="" NEON_AUTH_BASE_URL="" NEON_AUTH_COOKIE_SECRET="" bun run build`: passed.
 - `DATABASE_URL="" bun run test --project=chromium --workers=2 --reporter=line`: 108/109 passed in the full run, with 1 timeout under load on the known slow 64-player round-robin schedule test (`tests/e2e/tournament-creation.spec.ts:99`); isolated rerun passed (`1 passed`), accounting for all 109 Chromium E2E tests.
+
+- 2026-12-16 16:15 MST: PR #20 merged into dev (9d7ce82). Codex GitHub review: no findings. CI green. Checks on dev 9d7ce82: lint 0, typechecks, 315 unit, build pass. e2e 108/109 on three full runs; the max-size round-robin test (tournament-creation.spec.ts:99) timed out. Baseline on origin/main 1b0fcfb, 3 repeats: 1.1m, 1.1m, 1.0m, all failed; dev, 3 repeats: 1.1m, 1.1m, 1.0m, all failed. Same timing on main, so pre-existing load sensitivity. No drizzle changes, no new env. Rollback target dpl_AWch1BTZbsazwLVCeViKGUsdPT1K. Opened release PR.
+
+- 2026-12-16 17:10 MST: PR #21 "Release: dev to main" merged to main as 727aa67. Prod deploy dpl_6Qv8wEFMKarY5uAZ8mGoX8Pyis9f Ready. Smoke: www 308, apex 200, sync/shares APIs 401 signed out, /t/missing 404 with no LeetLytics requests and no backup buttons, LeetLytics POST /api/ingest 200. Rollback target dpl_AWch1BTZbsazwLVCeViKGUsdPT1K.
