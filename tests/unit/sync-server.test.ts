@@ -8,13 +8,22 @@ import {
   generateSwissNextRound,
 } from '@/lib/bracket';
 import { serializeTournament } from '@/lib/sync/local-data';
-import { deleteRecord, getRecord, listRecords, parseRevision, putRecord, validateSyncData } from '@/lib/sync/handlers';
+import {
+  deleteRecord,
+  getRecord,
+  listRecords,
+  normalizeSyncData,
+  parseRevision,
+  putRecord,
+  validateSyncData,
+} from '@/lib/sync/handlers';
 import { createMemorySyncStore } from '@/lib/sync/memory-store';
 import type { SyncStore } from '@/lib/sync/store';
 import { MAX_SYNC_BODY_BYTES, MAX_SYNC_NAME_LENGTH, SYNC_USER_HEADER } from '@/lib/sync/types';
 import type { Revision } from '@/lib/sync/engine';
 import { sessionUserId } from '@/lib/auth/session-user';
 import {
+  MAX_NAME_LENGTH,
   MAX_PLAYER_LIST_PLAYERS,
   MAX_ROUND_ROBIN_PLAYERS,
   MAX_SWISS_CONFIGURED_ROUNDS,
@@ -277,11 +286,82 @@ describe('records', () => {
   });
 
   test('validateSyncData keeps a bounded name; parseRevision normalises createdAt', () => {
-    expect(validateSyncData('tournaments', 't1', tournamentData('t1', 'n'.repeat(500)))).toHaveLength(200);
+    expect(MAX_SYNC_NAME_LENGTH).toBe(MAX_NAME_LENGTH);
+    expect(validateSyncData('tournaments', 't1', tournamentData('t1', 'n'.repeat(500)))).toHaveLength(MAX_SYNC_NAME_LENGTH);
+    expect(validateSyncData('tournaments', 't1', tournamentData('t1', `${'n'.repeat(MAX_SYNC_NAME_LENGTH - 1)}😀end`))).toBe(
+      'n'.repeat(MAX_SYNC_NAME_LENGTH - 1)
+    );
     expect(validateSyncData('player-lists', 'l1', playerListData('l1', 'Friday'))).toBe('Friday');
     expect(validateSyncData('player-lists', 'l1', playerListData('l2'))).toBeNull();
     expect(parseRevision('3', '2026-11-29T10:00:00Z')).toEqual({ version: 3, createdAt: '2026-11-29T10:00:00.000Z' });
     expect(parseRevision(null, '2026-11-29T10:00:00Z')).toBeNull();
+  });
+
+  test('PUT clamps over-long tournament, player, and player-list names in stored data and display column', async () => {
+    const store = createMemorySyncStore();
+    const alice = client(depsFor(ALICE, store), ALICE);
+
+    const overTournament = tournamentData('t-cap', `${'T'.repeat(MAX_SYNC_NAME_LENGTH - 1)}🏆extra`, {
+      players: [
+        { id: 'p1', name: 'P'.repeat(MAX_SYNC_NAME_LENGTH + 80), seed: 1 },
+        { id: 'p2', name: `${'Q'.repeat(MAX_SYNC_NAME_LENGTH - 1)}😀tail`, seed: 2 },
+      ],
+    });
+    const normalizedT = normalizeSyncData('tournaments', 't-cap', overTournament);
+    expect(normalizedT?.name).toBe('T'.repeat(MAX_SYNC_NAME_LENGTH - 1));
+    expect((normalizedT?.data as { name: string; players: Array<{ name: string }> }).name).toBe(
+      'T'.repeat(MAX_SYNC_NAME_LENGTH - 1)
+    );
+    expect((normalizedT?.data as { players: Array<{ name: string }> }).players.map((p) => p.name)).toEqual([
+      'P'.repeat(MAX_SYNC_NAME_LENGTH),
+      'Q'.repeat(MAX_SYNC_NAME_LENGTH - 1),
+    ]);
+
+    const createdT = await alice.put('tournaments', 't-cap', overTournament, null);
+    expect(createdT.status).toBe(201);
+    const storedT = await store.get('tournaments', ALICE, 't-cap');
+    expect(storedT?.name).toBe('T'.repeat(MAX_SYNC_NAME_LENGTH - 1));
+    expect((storedT?.data as { name: string }).name).toBe('T'.repeat(MAX_SYNC_NAME_LENGTH - 1));
+    expect((storedT?.data as { players: Array<{ name: string }> }).players.map((p) => p.name)).toEqual([
+      'P'.repeat(MAX_SYNC_NAME_LENGTH),
+      'Q'.repeat(MAX_SYNC_NAME_LENGTH - 1),
+    ]);
+
+    // Subsequent update with another over-long name also clamps stored data
+    const v1 = await revisionOf(createdT);
+    const updatedT = await alice.put(
+      'tournaments',
+      't-cap',
+      tournamentData('t-cap', 'U'.repeat(MAX_SYNC_NAME_LENGTH + 40), {
+        players: [
+          { id: 'p1', name: 'V'.repeat(MAX_SYNC_NAME_LENGTH + 40), seed: 1 },
+          { id: 'p2', name: 'Bob', seed: 2 },
+        ],
+      }),
+      v1
+    );
+    expect(updatedT.status).toBe(200);
+    const storedT2 = await store.get('tournaments', ALICE, 't-cap');
+    expect(storedT2?.name).toBe('U'.repeat(MAX_SYNC_NAME_LENGTH));
+    expect((storedT2?.data as { name: string }).name).toBe('U'.repeat(MAX_SYNC_NAME_LENGTH));
+    expect((storedT2?.data as { players: Array<{ name: string }> }).players[0].name).toBe('V'.repeat(MAX_SYNC_NAME_LENGTH));
+
+    const overList = {
+      ...playerListData('l-cap', 'L'.repeat(MAX_SYNC_NAME_LENGTH + 60)),
+      players: [
+        { name: `${'R'.repeat(MAX_SYNC_NAME_LENGTH - 1)}😀more` },
+        { name: 'S'.repeat(MAX_SYNC_NAME_LENGTH + 20) },
+      ],
+    };
+    const createdL = await alice.put('player-lists', 'l-cap', overList, null);
+    expect(createdL.status).toBe(201);
+    const storedL = await store.get('player-lists', ALICE, 'l-cap');
+    expect(storedL?.name).toBe('L'.repeat(MAX_SYNC_NAME_LENGTH));
+    expect((storedL?.data as { name: string }).name).toBe('L'.repeat(MAX_SYNC_NAME_LENGTH));
+    expect((storedL?.data as { players: Array<{ name: string }> }).players.map((p) => p.name)).toEqual([
+      'R'.repeat(MAX_SYNC_NAME_LENGTH - 1),
+      'S'.repeat(MAX_SYNC_NAME_LENGTH),
+    ]);
   });
 });
 

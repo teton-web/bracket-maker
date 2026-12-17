@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { parseBackupFile, restoreBackup, type BackupData } from '@/lib/backup';
+import { exportFullBackup, parseBackupFile, restoreBackup, type BackupData } from '@/lib/backup';
 import {
   importAll,
   importCandidateIds,
@@ -28,11 +28,18 @@ import {
 import {
   PLAYER_LISTS_STORAGE_KEY,
   STORAGE_KEY,
+  deletePlayerList,
   deleteTournament,
+  loadPlayerLists,
+  loadTournaments,
+  loadVisiblePlayerLists,
   loadVisibleTournaments,
+  savePlayerList,
+  saveTournament,
   storageKeyFor,
 } from '@/lib/storage';
 import type { LocalCollection } from '@/lib/sync/runner';
+import { MAX_NAME_LENGTH } from '@/lib/validators';
 import { inProcessApi, playerListData, tournamentData } from './helpers/sync';
 
 const T0 = Date.parse('2026-11-29T10:00:00.000Z');
@@ -468,5 +475,251 @@ describe('backup schema validation before storage writes', () => {
         expect(env.storage.getItem(PLAYER_LISTS_STORAGE_KEY)).toBe(existingListsRaw);
       }
     }
+  });
+
+  test('clamps over-long tournament, player, and player-list names during backup parse and restore', async () => {
+    const env = installStorageEnv();
+    activeCleanup = env.cleanup;
+
+    const clock = { now: T0 };
+    const store = createMemorySyncStore(() => new Date(clock.now));
+
+    const overTournament = tournamentData('t-long', `${'T'.repeat(MAX_NAME_LENGTH - 1)}🏆extra`, {
+      players: [
+        { id: 'p1', name: 'P'.repeat(MAX_NAME_LENGTH + 40), seed: 1 },
+        { id: 'p2', name: 'Bob', seed: 2 },
+      ],
+    });
+    const overList = {
+      ...playerListData('l-long', 'L'.repeat(MAX_NAME_LENGTH + 35)),
+      players: [{ name: `${'Q'.repeat(MAX_NAME_LENGTH - 1)}😀end` }, { name: 'Ann' }],
+    };
+
+    const rawBackup = {
+      version: 1,
+      exportedAt: new Date(T0).toISOString(),
+      appName: 'bracket-maker',
+      data: {
+        tournaments: [overTournament],
+        playerLists: [overList],
+      },
+    };
+
+    const parsed = parseBackupFile(JSON.stringify(rawBackup));
+    expect(parsed.data.tournaments[0].name).toBe('T'.repeat(MAX_NAME_LENGTH - 1));
+    expect(parsed.data.tournaments[0].players[0].name).toBe('P'.repeat(MAX_NAME_LENGTH));
+    expect(parsed.data.playerLists[0].name).toBe('L'.repeat(MAX_NAME_LENGTH));
+    expect(parsed.data.playerLists[0].players[0].name).toBe('Q'.repeat(MAX_NAME_LENGTH - 1));
+
+    // Also test restoreBackup directly with unclamped BackupData in both replace and merge modes
+    restoreBackup(rawBackup as unknown as BackupData, 'replace', 'alice', () => clock.now);
+    const storedTournaments = JSON.parse(
+      env.storage.getItem(storageKeyFor('tournaments', 'alice')) ?? '[]'
+    ) as Array<{ id: string; name: string; players: Array<{ name: string }> }>;
+    const storedLists = JSON.parse(
+      env.storage.getItem(storageKeyFor('player-lists', 'alice')) ?? '[]'
+    ) as Array<{ id: string; name: string; players: Array<{ name: string }> }>;
+    expect(storedTournaments[0].name).toBe('T'.repeat(MAX_NAME_LENGTH - 1));
+    expect(storedTournaments[0].players[0].name).toBe('P'.repeat(MAX_NAME_LENGTH));
+    expect(storedLists[0].name).toBe('L'.repeat(MAX_NAME_LENGTH));
+    expect(storedLists[0].players[0].name).toBe('Q'.repeat(MAX_NAME_LENGTH - 1));
+
+    // Restored clamped records sync to cloud cleanly
+    clock.now += 1000;
+    expect(await runSyncPass(accountSyncDeps(env.storage, store, 'alice', clock))).toBe('synced');
+    const serverT = await store.get('tournaments', 'alice', 't-long');
+    const serverL = await store.get('player-lists', 'alice', 'l-long');
+    expect(serverT?.name).toBe('T'.repeat(MAX_NAME_LENGTH - 1));
+    expect((serverT?.data as { players: Array<{ name: string }> }).players[0].name).toBe('P'.repeat(MAX_NAME_LENGTH));
+    expect(serverL?.name).toBe('L'.repeat(MAX_NAME_LENGTH));
+    expect((serverL?.data as { players: Array<{ name: string }> }).players[0].name).toBe('Q'.repeat(MAX_NAME_LENGTH - 1));
+
+    // Merge mode clamps newly merged entries as well
+    const mergedBackup = {
+      version: 1,
+      exportedAt: new Date(clock.now).toISOString(),
+      appName: 'bracket-maker',
+      data: {
+        tournaments: [tournamentData('t-merge-long', 'M'.repeat(MAX_NAME_LENGTH + 25))],
+        playerLists: [playerListData('l-merge-long', 'N'.repeat(MAX_NAME_LENGTH + 25))],
+      },
+    };
+    restoreBackup(mergedBackup as unknown as BackupData, 'merge', 'alice', () => clock.now + 1000);
+    const mergedTournaments = JSON.parse(
+      env.storage.getItem(storageKeyFor('tournaments', 'alice')) ?? '[]'
+    ) as Array<{ id: string; name: string }>;
+    const mergedLists = JSON.parse(
+      env.storage.getItem(storageKeyFor('player-lists', 'alice')) ?? '[]'
+    ) as Array<{ id: string; name: string }>;
+    expect(mergedTournaments.find((t) => t.id === 't-merge-long')?.name).toBe('M'.repeat(MAX_NAME_LENGTH));
+    expect(mergedLists.find((l) => l.id === 'l-merge-long')?.name).toBe('N'.repeat(MAX_NAME_LENGTH));
+  });
+
+  test('merge restore rebases untouched legacy over-long tracked records instead of marking them dirty', async () => {
+    const env = installStorageEnv();
+    activeCleanup = env.cleanup;
+
+    const clock = { now: T0 };
+    const store = createMemorySyncStore(() => new Date(clock.now));
+
+    const legacyT = tournamentData('t-legacy', 'L'.repeat(MAX_NAME_LENGTH + 40));
+    const legacyL = playerListData('l-legacy', 'R'.repeat(MAX_NAME_LENGTH + 40));
+    const rowT = await store.insert('tournaments', 'alice', {
+      id: legacyT.id,
+      name: legacyT.name.slice(0, MAX_NAME_LENGTH),
+      data: legacyT,
+    });
+    const rowL = await store.insert('player-lists', 'alice', {
+      id: legacyL.id,
+      name: legacyL.name.slice(0, MAX_NAME_LENGTH),
+      data: legacyL,
+    });
+
+    env.storage.setItem(storageKeyFor('tournaments', 'alice'), JSON.stringify([legacyT]));
+    env.storage.setItem(storageKeyFor('player-lists', 'alice'), JSON.stringify([legacyL]));
+    const meta = emptySyncMeta();
+    meta.collections.tournaments.tracked['t-legacy'] = {
+      version: rowT!.version,
+      createdAt: rowT!.createdAt,
+      hash: hashRecord(legacyT),
+    };
+    meta.collections['player-lists'].tracked['l-legacy'] = {
+      version: rowL!.version,
+      createdAt: rowL!.createdAt,
+      hash: hashRecord(legacyL),
+    };
+    saveSyncMeta(env.storage, 'alice', meta);
+
+    // Another device updates both records at T0 + 1000
+    clock.now = T0 + 1000;
+    await store.update(
+      'tournaments',
+      'alice',
+      { id: 't-legacy', name: 'Cloud Updated Cup', data: tournamentData('t-legacy', 'Cloud Updated Cup'), editedAt: new Date(clock.now) },
+      { version: rowT!.version, createdAt: rowT!.createdAt }
+    );
+    await store.update(
+      'player-lists',
+      'alice',
+      { id: 'l-legacy', name: 'Cloud Updated Roster', data: playerListData('l-legacy', 'Cloud Updated Roster'), editedAt: new Date(clock.now) },
+      { version: rowL!.version, createdAt: rowL!.createdAt }
+    );
+
+    // Merge-restore an unrelated record at T0 + 2000
+    clock.now = T0 + 2000;
+    const backup: BackupData = {
+      version: 1,
+      exportedAt: new Date(clock.now).toISOString(),
+      appName: 'bracket-maker',
+      data: {
+        tournaments: [tournamentData('t-new', 'Merged Cup') as BackupData['data']['tournaments'][number]],
+        playerLists: [playerListData('l-new', 'Merged Roster') as BackupData['data']['playerLists'][number]],
+      },
+    };
+    restoreBackup(backup, 'merge', 'alice', () => clock.now);
+
+    const afterMerge = loadSyncMeta(env.storage, 'alice');
+    expect(afterMerge.collections.tournaments.changes['t-legacy']).toBeUndefined();
+    expect(afterMerge.collections['player-lists'].changes['l-legacy']).toBeUndefined();
+
+    // Sync pulls the newer cloud updates instead of overwriting them
+    clock.now = T0 + 3000;
+    expect(await runSyncPass(accountSyncDeps(env.storage, store, 'alice', clock))).toBe('synced');
+    expect((await store.get('tournaments', 'alice', 't-legacy'))?.name).toBe('Cloud Updated Cup');
+    expect((await store.get('player-lists', 'alice', 'l-legacy'))?.name).toBe('Cloud Updated Roster');
+    expect((await store.get('tournaments', 'alice', 't-new'))?.name).toBe('Merged Cup');
+    expect((await store.get('player-lists', 'alice', 'l-new'))?.name).toBe('Merged Roster');
+  });
+
+  test('preserves unreadable future-format entries across backup export, empty merge restore, and collection writes', () => {
+    const env = installStorageEnv();
+    activeCleanup = env.cleanup;
+
+    const futureTournament = {
+      id: 'future-t1',
+      name: 'Future Format Cup',
+      format: 'ladder-v2',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      completedAt: null,
+    };
+    const futureList = {
+      id: 'future-l1',
+      name: 'Future Roster',
+      members: ['Alice', 'Bob'],
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    };
+    const validT = tournamentData('t-valid', 'Valid Cup');
+    const validL = playerListData('l-valid', 'Valid Roster');
+
+    env.storage.setItem(storageKeyFor('tournaments', 'alice'), JSON.stringify([futureTournament, null, validT]));
+    env.storage.setItem(storageKeyFor('player-lists', 'alice'), JSON.stringify([futureList, null, validL]));
+
+    // Typed loaders omit null and unreadable future-format entries
+    expect(loadTournaments('alice').map((t) => t.id)).toEqual(['t-valid']);
+    expect(loadVisibleTournaments('alice').map((t) => t.id)).toEqual(['t-valid']);
+    expect(loadPlayerLists('alice').map((l) => l.id)).toEqual(['l-valid']);
+    expect(loadVisiblePlayerLists('alice').map((l) => l.id)).toEqual(['l-valid']);
+
+    // Backup export includes unreadable future-format entries and omits null
+    const exported = JSON.parse(exportFullBackup('alice')) as {
+      data: { tournaments: Array<{ id?: string }>; playerLists: Array<{ id?: string }> };
+    };
+    expect(exported.data.tournaments.map((t) => t.id)).toEqual(['future-t1', 't-valid']);
+    expect(exported.data.playerLists.map((l) => l.id)).toEqual(['future-l1', 'l-valid']);
+
+    // Empty merge restore preserves unreadable future-format entries in storage
+    const emptyBackup: BackupData = {
+      version: 1,
+      exportedAt: new Date(T0).toISOString(),
+      appName: 'bracket-maker',
+      data: { tournaments: [], playerLists: [] },
+    };
+    restoreBackup(emptyBackup, 'merge', 'alice', () => T0);
+
+    const tournamentsAfterMerge = JSON.parse(
+      env.storage.getItem(storageKeyFor('tournaments', 'alice')) ?? '[]'
+    ) as Array<Record<string, unknown> | null>;
+    const listsAfterMerge = JSON.parse(
+      env.storage.getItem(storageKeyFor('player-lists', 'alice')) ?? '[]'
+    ) as Array<Record<string, unknown> | null>;
+    expect(tournamentsAfterMerge.some((e) => e?.id === 'future-t1')).toBe(true);
+    expect(listsAfterMerge.some((e) => e?.id === 'future-l1')).toBe(true);
+
+    // saveTournament / deleteTournament / savePlayerList / deletePlayerList preserve unreadable entries
+    const extraT = tournamentData('t-extra', 'Extra Cup');
+    saveTournament(
+      {
+        ...(extraT as unknown as Parameters<typeof saveTournament>[0]),
+        createdAt: new Date(extraT.createdAt),
+        completedAt: null,
+      },
+      'alice'
+    );
+    deleteTournament('t-extra', 'alice');
+    expect(
+      (JSON.parse(env.storage.getItem(storageKeyFor('tournaments', 'alice')) ?? '[]') as Array<{ id?: string } | null>).some(
+        (e) => e?.id === 'future-t1'
+      )
+    ).toBe(true);
+
+    expect(
+      savePlayerList(
+        {
+          id: 'l-extra',
+          name: 'Extra Roster',
+          players: [{ name: 'Zed' }],
+          createdAt: new Date(T0),
+          updatedAt: new Date(T0),
+        },
+        'alice'
+      )
+    ).toBe(true);
+    deletePlayerList('l-extra', 'alice');
+    expect(
+      (JSON.parse(env.storage.getItem(storageKeyFor('player-lists', 'alice')) ?? '[]') as Array<{ id?: string } | null>).some(
+        (e) => e?.id === 'future-l1'
+      )
+    ).toBe(true);
   });
 });

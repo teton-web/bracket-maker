@@ -2,6 +2,7 @@ import { expect, test } from '@playwright/test';
 import { addPlayers, createTournament, matchCards, resetApp, statusBadge } from '../fixtures/test-utils';
 import { PLAYERS_4 } from '../fixtures/players';
 import {
+  MAX_NAME_LENGTH,
   MAX_ROUND_ROBIN_PLAYERS,
   MAX_ROUND_ROBIN_ROUNDS,
   getMaxPlayersForFormat,
@@ -223,5 +224,53 @@ test.describe('Creating a tournament', () => {
     await page.reload();
     await expect(statusBadge(page)).toHaveText('Status: active', { timeout: 30_000 });
     await expect(page.getByRole('heading', { level: 1, name: 'Big Group Knockout' })).toBeVisible();
+  });
+
+  test('caps tournament, player, and save-as-list name inputs at MAX_NAME_LENGTH characters', async ({ page }) => {
+    const expectedTournamentName = 'T'.repeat(MAX_NAME_LENGTH);
+    const expectedPlayerName = 'P'.repeat(MAX_NAME_LENGTH);
+    const expectedListName = 'L'.repeat(MAX_NAME_LENGTH);
+
+    const tournamentInput = page.getByLabel('Tournament Name');
+    await expect(tournamentInput).toHaveAttribute('maxlength', String(MAX_NAME_LENGTH));
+    await tournamentInput.fill(`${expectedTournamentName}EXTRA`);
+    await expect(tournamentInput).toHaveValue(expectedTournamentName);
+
+    const playerInput = page.getByPlaceholder('Enter player name');
+    await expect(playerInput).toHaveAttribute('maxlength', String(MAX_NAME_LENGTH));
+    await playerInput.fill(`${expectedPlayerName}EXTRA`);
+    await expect(playerInput).toHaveValue(expectedPlayerName);
+    await page.getByRole('button', { name: 'Add player' }).click();
+
+    await addPlayers(page, ['Bob']);
+    await expect(page.getByTestId('player-name')).toHaveText([expectedPlayerName, 'Bob']);
+
+    await page.getByRole('button', { name: 'Save as List' }).click();
+    const listNameInput = page.getByLabel('List Name');
+    await expect(listNameInput).toHaveAttribute('maxlength', String(MAX_NAME_LENGTH));
+    await listNameInput.fill(`${expectedListName}EXTRA`);
+    await expect(listNameInput).toHaveValue(expectedListName);
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
+    await expect(page.getByText('Player list saved successfully!')).toBeVisible();
+
+    await page.getByRole('button', { name: 'Single Elimination' }).click();
+    await page.getByRole('button', { name: 'Create & Start Tournament' }).click();
+    await expect(page).toHaveURL(/\/tournament\/[^/]+$/);
+
+    const persisted = await page.evaluate(() => ({
+      tournaments: JSON.parse(window.localStorage.getItem('bracket-maker-tournaments') ?? '[]') as Array<{
+        name: string;
+        players: Array<{ name: string }>;
+      }>,
+      lists: JSON.parse(window.localStorage.getItem('bracket-maker-player-lists') ?? '[]') as Array<{
+        name: string;
+        players: Array<{ name: string }>;
+      }>,
+    }));
+
+    expect(persisted.tournaments[0].name).toBe(expectedTournamentName);
+    expect(persisted.tournaments[0].players[0].name).toBe(expectedPlayerName);
+    expect(persisted.lists[0].name).toBe(expectedListName);
+    expect(persisted.lists[0].players[0].name).toBe(expectedPlayerName);
   });
 });

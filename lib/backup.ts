@@ -12,11 +12,9 @@ import { loadSyncMeta, saveSyncMeta, type MetaStorage } from '@/lib/sync/meta';
 import type { SyncCollection } from '@/lib/sync/types';
 import { validatePlayerList, validateTournament } from '@/lib/validators';
 import {
-  loadTournaments,
-  loadVisibleTournaments,
+  loadVisibleEntriesForBackup,
+  mergeStoredCollection,
   saveTournaments,
-  loadPlayerLists,
-  loadVisiblePlayerLists,
   savePlayerLists,
 } from './storage';
 
@@ -49,24 +47,16 @@ export function exportFullBackup(userId?: string | null): string {
     throw new Error('Backup can only be created in browser environment');
   }
 
-  const tournaments = loadVisibleTournaments(userId);
-  const playerLists = loadVisiblePlayerLists(userId);
+  const tournaments = loadVisibleEntriesForBackup('tournaments', userId) as unknown as SerializedTournament[];
+  const playerLists = loadVisibleEntriesForBackup('player-lists', userId) as unknown as SerializedPlayerList[];
 
   const backup: BackupData = {
     version: 1,
     exportedAt: new Date().toISOString(),
     appName: 'bracket-maker',
     data: {
-      tournaments: tournaments.map((t) => ({
-        ...t,
-        createdAt: t.createdAt instanceof Date ? t.createdAt.toISOString() : String(t.createdAt),
-        completedAt: t.completedAt instanceof Date ? t.completedAt.toISOString() : (t.completedAt ? String(t.completedAt) : null),
-      })),
-      playerLists: playerLists.map((list) => ({
-        ...list,
-        createdAt: list.createdAt instanceof Date ? list.createdAt.toISOString() : String(list.createdAt),
-        updatedAt: list.updatedAt instanceof Date ? list.updatedAt.toISOString() : String(list.updatedAt),
-      })),
+      tournaments,
+      playerLists,
     },
   };
 
@@ -289,29 +279,13 @@ export function restoreBackup(
 
     if (mode === 'replace') {
       // Clear and replace all data for the active scope
-      savedTournaments = saveTournaments(tournaments, userId);
-      savedPlayerLists = savePlayerLists(playerLists, userId);
+      savedTournaments = saveTournaments(tournaments, userId, { preserveLegacy: false });
+      savedPlayerLists = savePlayerLists(playerLists, userId, { preserveLegacy: false });
     } else {
-      // Merge mode: keep existing, add new items (skip duplicates by ID)
-      const existingTournaments = loadTournaments(userId);
-      const existingPlayerLists = loadPlayerLists(userId);
-
-      const tournamentMap = new Map(existingTournaments.map((t) => [t.id, t]));
-      tournaments.forEach((t) => {
-        if (!tournamentMap.has(t.id)) {
-          tournamentMap.set(t.id, t);
-        }
-      });
-
-      const playerListMap = new Map(existingPlayerLists.map((l) => [l.id, l]));
-      playerLists.forEach((l) => {
-        if (!playerListMap.has(l.id)) {
-          playerListMap.set(l.id, l);
-        }
-      });
-
-      savedTournaments = saveTournaments(Array.from(tournamentMap.values()), userId);
-      savedPlayerLists = savePlayerLists(Array.from(playerListMap.values()), userId);
+      // Merge mode: keep existing (including unreadable future-format entries and untouched legacy
+      // records), add new items (skip duplicates by ID)
+      savedTournaments = mergeStoredCollection('tournaments', tournaments, userId);
+      savedPlayerLists = mergeStoredCollection('player-lists', playerLists, userId);
     }
 
     if (userId && (savedTournaments || savedPlayerLists)) {

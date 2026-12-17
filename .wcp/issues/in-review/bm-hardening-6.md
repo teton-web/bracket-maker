@@ -53,3 +53,5 @@ Verified locally on `bm-hardening-6` (in order):
 - 2026-12-16 08:25 MST: PR #18 merged into dev (c3f6539). Codex: no findings. CI green. Rerunning full checks on dev before release.
 
 - 2026-12-16 08:55 MST: full checks on dev c3f6539: lint 0, typechecks, 292 unit, build pass. e2e first run 106/107 (auth-pages.spec.ts:4 timed out while header showed Loading account); auth-pages rerun 8/8; full e2e rerun 107/107. No drizzle changes, no new env. Rollback target dpl_72HPpqbGYxAmRP9RGCBDKT1HMw39. Opening release PR.
+
+- 2026-12-16 08:52 MST: PR #19 "Release: dev to main" merged to main as 1b0fcfb. Prod deploy dpl_AWch1BTZbsazwLVCeViKGUsdPT1K Ready. Smoke: www 308, apex 200, sync/shares APIs 401 signed out, /t/missing 404 no LeetLytics and no backup buttons. Rollback target dpl_72HPpqbGYxAmRP9RGCBDKT1HMw39.

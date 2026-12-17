@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test';
 import { addPlayers, captureDownload, resetApp } from '../fixtures/test-utils';
-import { MAX_PLAYER_LIST_PLAYERS } from '../../lib/validators';
+import { MAX_NAME_LENGTH, MAX_PLAYER_LIST_PLAYERS } from '../../lib/validators';
 
 const savedList = (page: import('@playwright/test').Page, name: string) =>
   page.getByRole('button', { name: new RegExp(name) });
@@ -121,5 +121,61 @@ test.describe('Player lists', () => {
       `at most ${MAX_PLAYER_LIST_PLAYERS} players`
     );
     await expect(savedList(page, 'Full Roster')).toContainText(`${MAX_PLAYER_LIST_PLAYERS} players`);
+  });
+
+  test('caps list name, player name, and imported names at MAX_NAME_LENGTH characters', async ({ page }) => {
+    const expectedListName = 'L'.repeat(MAX_NAME_LENGTH);
+    const expectedRenamedList = 'R'.repeat(MAX_NAME_LENGTH);
+    const expectedPlayerName = 'P'.repeat(MAX_NAME_LENGTH);
+
+    const listInput = page.getByLabel('List Name');
+    await expect(listInput).toHaveAttribute('maxlength', String(MAX_NAME_LENGTH));
+    await listInput.fill(`${expectedListName}EXTRA`);
+    await expect(listInput).toHaveValue(expectedListName);
+
+    const playerInput = page.getByPlaceholder('Enter player name');
+    await expect(playerInput).toHaveAttribute('maxlength', String(MAX_NAME_LENGTH));
+    await playerInput.fill(`${expectedPlayerName}EXTRA`);
+    await expect(playerInput).toHaveValue(expectedPlayerName);
+    await page.getByRole('button', { name: 'Add player' }).click();
+
+    await page.getByRole('button', { name: 'Save List' }).click();
+    await savedList(page, expectedListName).click();
+    await page.getByRole('button', { name: 'Edit' }).click();
+
+    await listInput.fill(`${expectedRenamedList}OVERFLOW`);
+    await expect(listInput).toHaveValue(expectedRenamedList);
+    await page.getByRole('button', { name: 'Update List' }).click();
+
+    // Importing a JSON file with over-long names clamps both list and player names
+    const importedListName = 'J'.repeat(MAX_NAME_LENGTH);
+    const importedPlayerName = 'Q'.repeat(MAX_NAME_LENGTH);
+    await page.getByRole('button', { name: 'New List' }).click();
+    await page.locator('#import-file-input').setInputFiles({
+      name: 'long-roster.json',
+      mimeType: 'application/json',
+      buffer: Buffer.from(
+        JSON.stringify({
+          name: `${importedListName}TAIL`,
+          players: [`${importedPlayerName}TAIL`, 'Ana'],
+        })
+      ),
+    });
+    await expect(listInput).toHaveValue(importedListName);
+    await expect(page.getByTestId('player-name')).toHaveText([importedPlayerName, 'Ana']);
+    await page.getByRole('button', { name: 'Save List' }).click();
+
+    const stored = await page.evaluate(
+      () =>
+        JSON.parse(window.localStorage.getItem('bracket-maker-player-lists') ?? '[]') as Array<{
+          name: string;
+          players: Array<{ name: string }>;
+        }>
+    );
+    expect(stored).toHaveLength(2);
+    expect(stored[0].name).toBe(expectedRenamedList);
+    expect(stored[0].players[0].name).toBe(expectedPlayerName);
+    expect(stored[1].name).toBe(importedListName);
+    expect(stored[1].players[0].name).toBe(importedPlayerName);
   });
 });

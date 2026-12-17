@@ -1,6 +1,85 @@
 import { z } from 'zod';
 import type { BracketType, Match, Tournament, PlayerList, TournamentFormat, TournamentFormatConfig } from '@/types/tournament';
 
+/** Maximum length (UTF-16 code units) for tournament, player, and player-list names. */
+export const MAX_NAME_LENGTH = 200;
+
+/**
+ * Clamp a name to `maxLength` UTF-16 code units without leaving a trailing lone
+ * high surrogate when avoidable, and never returning an empty string for a
+ * non-empty input.
+ */
+export function clampName(name: string, maxLength: number = MAX_NAME_LENGTH): string {
+  if (typeof name !== 'string') return '';
+  const limit = Number.isFinite(maxLength) ? Math.max(1, Math.trunc(maxLength)) : MAX_NAME_LENGTH;
+  if (name.length <= limit) return name;
+  let end = limit;
+  while (end > 0) {
+    const code = name.charCodeAt(end - 1);
+    if (code < 0xd800 || code > 0xdbff) break;
+    end--;
+  }
+  return end > 0 ? name.slice(0, end) : name.slice(0, limit);
+}
+
+/** Trim user-supplied name input and clamp it to `maxLength` UTF-16 code units. */
+export function normalizeNameInput(name: string, maxLength: number = MAX_NAME_LENGTH): string {
+  if (typeof name !== 'string') return '';
+  return clampName(name.trim(), maxLength).trimEnd();
+}
+
+/**
+ * Return a copy of a tournament or player-list record with its top-level `name`
+ * and any `players[i].name` values clamped to `MAX_NAME_LENGTH`. Returns `data`
+ * unchanged when no name exceeds the cap.
+ */
+export function clampRecordNames<T>(data: T): T {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return data;
+  const record = data as Record<string, unknown>;
+  let changed = false;
+
+  let nextName = record.name;
+  if (typeof record.name === 'string') {
+    const clamped = clampName(record.name);
+    if (clamped !== record.name) {
+      nextName = clamped;
+      changed = true;
+    }
+  }
+
+  let nextPlayers = record.players;
+  if (Array.isArray(record.players)) {
+    let playersChanged = false;
+    const mappedPlayers = record.players.map((player) => {
+      if (
+        player &&
+        typeof player === 'object' &&
+        !Array.isArray(player) &&
+        typeof (player as { name?: unknown }).name === 'string'
+      ) {
+        const rawName = (player as { name: string }).name;
+        const clamped = clampName(rawName);
+        if (clamped !== rawName) {
+          playersChanged = true;
+          return { ...player, name: clamped };
+        }
+      }
+      return player;
+    });
+    if (playersChanged) {
+      nextPlayers = mappedPlayers;
+      changed = true;
+    }
+  }
+
+  if (!changed) return data;
+  return {
+    ...record,
+    ...('name' in record ? { name: nextName } : {}),
+    ...('players' in record ? { players: nextPlayers } : {}),
+  } as T;
+}
+
 /** Hard upper bound on any match round across all tournament formats. */
 export const MAX_MATCH_ROUND = 256;
 /** Hard upper bound on elimination winners-bracket rounds (supports up to 2^16 = 65,536 players). */
@@ -624,9 +703,11 @@ function boundedArray<T extends z.ZodType>(
   });
 }
 
+const NameSchema = z.string().min(1).transform((name) => clampName(name));
+
 export const PlayerSchema = z.object({
   id: z.string(),
-  name: z.string().min(1),
+  name: NameSchema,
   seed: z.number().int().positive(),
   wins: z.number().int().nonnegative().optional(),
   losses: z.number().int().nonnegative().optional(),
@@ -686,7 +767,7 @@ function createTournamentSchema(options: { allowLegacy: boolean }) {
   const objectSchema = z
     .object({
       id: z.string(),
-      name: z.string().min(1),
+      name: NameSchema,
       format: z.enum(['single-elimination', 'double-elimination', 'round-robin', 'swiss', 'group-knockout']).optional(),
       formatConfig: formatConfigSchema,
       status: z.enum(['draft', 'active', 'completed']),
@@ -893,11 +974,11 @@ function createTournamentSchema(options: { allowLegacy: boolean }) {
 export const TournamentSchema = createTournamentSchema({ allowLegacy: false });
 const StoredTournamentSchema = createTournamentSchema({ allowLegacy: true });
 
-export const PlayerListEntrySchema = z.object({ name: z.string().min(1) });
+export const PlayerListEntrySchema = z.object({ name: NameSchema });
 
 const PlayerListObjectSchema = z.object({
   id: z.string(),
-  name: z.string().min(1),
+  name: NameSchema,
   players: boundedArray(PlayerListEntrySchema, MAX_PLAYER_LIST_PLAYERS),
   createdAt: z.coerce.date(),
   updatedAt: z.coerce.date(),
